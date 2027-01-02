@@ -103,6 +103,21 @@ pub const MTHOP_SESSION_ACCOUNTS_MIN_MINOR: u16 = 18;
 /// [`ClientMessage::ReadAgentStates`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const PANE_WAITS_MIN_MINOR: u16 = 21;
 
+/// Minimum daemon protocol minor version that understands [`ClientMessage::AppPresence`]. Same
+/// rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const APP_PRESENCE_MIN_MINOR: u16 = 22;
+
+/// What an app tells the daemon about itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppPresence {
+    /// This connection is an app, which shows the terminals.
+    Join,
+    /// Only asks how many other apps there are.
+    Look,
+    /// Shut down if no other app is connected. Decided by the daemon in one step.
+    ShutdownIfLast,
+}
+
 /// What the program in a terminal last said about its own turn, over OSC 7501. The moments are
 /// the daemon's wall clock in Unix milliseconds, which counts the time the machine sleeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1284,6 +1299,10 @@ pub enum ClientMessage {
     /// [`DaemonMessage::AgentStates`]. Send only when the daemon's `Pong` reports at least
     /// [`PANE_WAITS_MIN_MINOR`].
     ReadAgentStates,
+    /// What an app says about itself, answered with [`DaemonMessage::AppPresence`]. Command line
+    /// and hook connections never send it, so they are not counted. Send only when the daemon's
+    /// `Pong` reports at least [`APP_PRESENCE_MIN_MINOR`].
+    AppPresence(AppPresence),
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1375,6 +1394,7 @@ impl fmt::Debug for ClientMessage {
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ReadAgentStates => f.write_str("ReadAgentStates"),
+            Self::AppPresence(ask) => f.debug_tuple("AppPresence").field(ask).finish(),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
             Self::SetDaemonSettings(settings) => {
                 f.debug_tuple("SetDaemonSettings").field(settings).finish()
@@ -1492,6 +1512,7 @@ impl ClientMessage {
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
             | Self::ReadAgentStates
+            | Self::AppPresence(_)
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings
@@ -1659,6 +1680,13 @@ pub enum DaemonMessage {
         reports: Vec<AgentReport>,
         waits: Vec<PaneWait>,
     },
+    /// Reply to [`ClientMessage::AppPresence`].
+    AppPresence {
+        /// The other apps connected now.
+        others: u32,
+        /// The daemon is shutting down because its last app asked.
+        shutting_down: bool,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1747,6 +1775,14 @@ impl fmt::Debug for DaemonMessage {
                 .field("encoded_key_mode_len", &encoded_key_mode.len())
                 .finish(),
             Self::ShutdownAck => f.write_str("ShutdownAck"),
+            Self::AppPresence {
+                others,
+                shutting_down,
+            } => f
+                .debug_struct("AppPresence")
+                .field("others", others)
+                .field("shutting_down", shutting_down)
+                .finish(),
             Self::PanePids { daemon_pid, panes } => f
                 .debug_struct("PanePids")
                 .field("daemon_pid", daemon_pid)
@@ -1889,6 +1925,7 @@ impl DaemonMessage {
             | Self::PaneTags { .. }
             | Self::AgentReports { .. }
             | Self::AgentStates { .. }
+            | Self::AppPresence { .. }
             | Self::DaemonSettings(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }

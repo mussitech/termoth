@@ -27,8 +27,8 @@ use termoth_daemon::{
 #[cfg(unix)]
 use termoth_protocol::FindStep;
 use termoth_protocol::{
-    ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane, MAX_FRAME_BYTES,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
+    AppPresence, ClientMessage, DaemonMessage, Envelope, EnvelopeHeader, FrameHeader, Lane,
+    MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, SpawnPaneRequest, TerminalSize,
 };
 use termoth_store::{NOT_KEPT, Store};
 use termoth_vt::{RenderDirtyKind, RenderFrameDelta};
@@ -934,6 +934,48 @@ async fn older_daemon_reports_no_version_and_keeps_the_connection() -> Result<()
     };
     assert_eq!(client.resume_mthop_session(session, size).await?, None);
     old_daemon.await??;
+    Ok(())
+}
+
+/// An app that quits must never take the terminals from another one; a command line client is
+/// not an app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_last_app_can_shut_the_daemon_down() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("apps")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let db_path = tmp.path().join("db").join("state.db");
+    let server = DaemonServer::bind(DaemonConfig::new(
+        endpoint.clone(),
+        StoreConfig::Path(db_path),
+    ))
+    .await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let command_line = DaemonClient::connect(&endpoint).await?;
+    command_line.ping().await?;
+    let first = DaemonClient::connect(&endpoint).await?;
+    let second = DaemonClient::connect(&endpoint).await?;
+    assert_eq!(
+        first.app_presence(AppPresence::Join).await?,
+        Some((0, false))
+    );
+    assert_eq!(
+        second.app_presence(AppPresence::Join).await?,
+        Some((1, false))
+    );
+
+    assert_eq!(
+        first.app_presence(AppPresence::ShutdownIfLast).await?,
+        Some((1, false))
+    );
+    command_line.ping().await?;
+
+    assert_eq!(
+        second.app_presence(AppPresence::ShutdownIfLast).await?,
+        Some((0, true))
+    );
+    server_task.await??;
     Ok(())
 }
 
