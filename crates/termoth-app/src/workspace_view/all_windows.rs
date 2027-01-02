@@ -56,7 +56,9 @@ fn layout_of<A>(
     }
     let trees = windows.layout_trees().into_iter();
     let parts = trees.map(|(slot, tree)| (slot, capture(&tree)));
-    Some(PersistedUiState::of_windows(parts.collect()))
+    let mut layout = PersistedUiState::of_windows(parts.collect());
+    layout.place_windows(windows.places());
+    Some(layout)
 }
 
 impl WorkspaceView {
@@ -156,7 +158,66 @@ mod tests {
     use termoth_redact::Redactor;
 
     use super::*;
-    use crate::state_persist::{UiStateSaver, load_ui_state};
+    use crate::state_persist::{PersistedWindow, UiStateSaver, load_ui_state, save_ui_state};
+    use crate::window_frame::{FrameState, RememberedSpot, Spot};
+
+    #[test]
+    fn a_window_comes_back_from_the_file_where_it_was_and_unmoved_it_asks_for_no_save()
+    -> Result<(), Box<dyn Error>> {
+        let redactor = Redactor::new()?;
+        let mut windows = Windows::default();
+        let key = windows.open(());
+        windows.edit_tree(key, |tree| {
+            tree.add_empty_project(ProjectId(1), "api", std::path::PathBuf::from("api"))
+        })?;
+        let place = PersistedWindow {
+            id: Windows::<()>::saved_id(key),
+            frame: Some([80, 60, 900, 600].into()),
+            display: Some("0a-1b".to_owned()),
+            sidebar_open: Some(false),
+            ..PersistedWindow::default()
+        };
+        // It opens 2 px to the right of what was asked, as on X11, and nobody touches it.
+        let asked = Spot {
+            frame: [80, 60, 900, 600].into(),
+            display: place.display.clone(),
+            state: FrameState::Windowed,
+        };
+        let reported = Spot {
+            frame: [82, 60, 900, 600].into(),
+            ..asked.clone()
+        };
+        let mut spot = RememberedSpot::new(Some(asked), reported.clone(), false);
+        for _ in 0..2 {
+            let kept = spot.observe(reported.clone(), &[]);
+            let seen = PersistedWindow {
+                frame: Some(kept.frame),
+                ..place.clone()
+            };
+            assert!(!windows.set_place(key, seen));
+        }
+        let layout = layout_of(&windows, |tree| {
+            PersistedUiState::capture(tree, Some(&redactor))
+        })
+        .ok_or("no layout")?;
+
+        let dir = env::temp_dir().join(format!("termoth-ui-place-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        save_ui_state(&path, &layout)?;
+        let read = load_ui_state(&path)?;
+        let _ = fs::remove_dir_all(dir);
+        let saved = PersistedWindow {
+            active_workspace: Some(0),
+            ..place.clone()
+        };
+        assert_eq!(read.windows, [saved]);
+        let moved = PersistedWindow {
+            frame: Some([81, 60, 900, 600].into()),
+            ..place
+        };
+        assert!(windows.set_place(key, moved));
+        Ok(())
+    }
 
     /// The quit writes once; windows going one by one after it leave nothing to write.
     #[test]

@@ -86,7 +86,7 @@ pub(super) fn lenient_windows<'de, D: Deserializer<'de>>(
 }
 
 impl PersistedUiState {
-    fn front_window(&self) -> Option<&PersistedWindow> {
+    pub(crate) fn front_window(&self) -> Option<&PersistedWindow> {
         self.windows.iter().min_by_key(|window| window.order)
     }
 
@@ -201,6 +201,26 @@ impl PersistedUiState {
             all.settle_windows();
         }
         all
+    }
+
+    /// Writes where each window is. A window alone has no entry until it has a place.
+    pub fn place_windows<'a>(&mut self, places: impl IntoIterator<Item = &'a PersistedWindow>) {
+        for place in places {
+            if self.windows.is_empty() {
+                for workspace in &mut self.workspaces {
+                    workspace.window = Some(place.id);
+                }
+                self.windows.push(PersistedWindow {
+                    active_workspace: self.workspaces.iter().position(|ws| ws.active),
+                    ..place.clone()
+                });
+            } else if let Some(window) = self.windows.iter_mut().find(|w| w.id == place.id) {
+                window.frame = place.frame;
+                window.state = place.state;
+                window.display.clone_from(&place.display);
+                window.sidebar_open = place.sidebar_open;
+            }
+        }
     }
 
     /// Forgets the window layout, leaving every workspace.

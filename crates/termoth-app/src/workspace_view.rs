@@ -38,6 +38,7 @@ mod text_keys;
 mod update_flow;
 mod window_effects;
 mod window_panes;
+mod window_place;
 mod window_state;
 mod window_sync;
 mod window_tree;
@@ -92,6 +93,8 @@ use self::settings_screen::SettingsScreen;
 pub(crate) use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
+use self::window_place::WindowPlace;
+pub use self::window_place::restore_window_place;
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
 use crate::app_model::{
@@ -617,6 +620,7 @@ impl WorkspaceView {
         // Runs on every change, drawn or not, so the exact command goes as soon as its card does.
         let exact_view_sub = cx.observe_self(|this, cx| {
             this.sync_exact_command(cx);
+            this.keep_place(cx);
             this.publish_choices(cx);
         });
 
@@ -667,6 +671,8 @@ impl WorkspaceView {
             (model.open_window(address), model.shared_state(cx))
         });
         shared.update(cx, |shared, _| shared.join_window(key));
+        let saved_window = model.read(cx).opened().front_window().cloned();
+        let place = WindowPlace::watch(saved_window.as_ref(), window, cx);
         let app = model.read(cx);
         let (git, git_snapshots) = (app.git(), app.git_snapshots());
         let (monitor, monitor_state) = (app.monitor(), app.monitor_state());
@@ -796,7 +802,8 @@ impl WorkspaceView {
                 update: UpdateFlow::default(),
                 hovered_sidebar_project: None,
                 hovered_sidebar_tab: None,
-                sidebar_open: true,
+                sidebar_open: saved_window.and_then(|saved| saved.sidebar_open) != Some(false),
+                place,
                 was_fullscreen: window.is_fullscreen() || window.is_simple_fullscreen(),
                 palette: PaletteState::default(),
                 find_bar: FindState::default(),
@@ -818,6 +825,7 @@ impl WorkspaceView {
             },
         };
         view.join_model(cx);
+        view.keep_place(cx);
         view
     }
 
