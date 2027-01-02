@@ -1,17 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
-    HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState,
-    MthopPeerLocation, MthopPeerSummary, MthopResumable, MthopSessionAccount, PaneId, PaneStatus,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
+    ApprovalDecider, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalRequest,
+    ApprovalRiskLevel, HookDetailKind, HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS,
+    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerLocation, MthopPeerSummary, MthopResumable,
+    MthopSessionAccount, PaneId, PaneStatus, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
 
+use crate::chrome::card_preview::hides_text;
 use crate::exact_view::ExactTarget;
 
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
@@ -140,6 +142,11 @@ pub struct PendingAsksHubState {
     pub expanded_ask_id: Option<String>,
     pub deny_reason_draft: String,
     pub last_feedback: Option<ResolutionFeedback>,
+    /// The selected ask the person decided here, and the approvals after it then (wrapped): the
+    /// first of them still there takes the selection.
+    follow: Option<(String, Vec<ApprovalId>)>,
+    /// The selection moved to the next ask and that card has not been drawn yet.
+    pub followed: bool,
 }
 
 impl fmt::Debug for PendingAsksHubState {
@@ -332,6 +339,8 @@ pub struct ControlPlaneState {
     pub timeline: Vec<TimelineEventSummary>,
     /// Newest first.
     pub hook_events: Vec<HookHistoryEntry>,
+    /// Who decided the approvals among them, by event id.
+    pub hook_deciders: HashMap<u64, ApprovalDecider>,
     /// The daemon run that listed the history; `None` for a daemon too old to say.
     pub hook_instance: Option<u64>,
     pub hook_cut: HistoryCut,
@@ -626,6 +635,16 @@ impl ControlPlaneState {
         self.trim_hook_events();
     }
 
+    /// Takes who decided, for the events of the reply about to be applied. A reply with only
+    /// what is new names only its own, so these add to what is held.
+    pub fn apply_decisions(&mut self, decisions: Vec<ApprovalDecisionRecord>) {
+        self.hook_deciders.extend(
+            decisions
+                .into_iter()
+                .map(|record| (record.hook_event_id, record.decider)),
+        );
+    }
+
     /// Applies a hook history reply. Returns whether the rows changed.
     pub fn apply_hook_history(&mut self, mut update: HookHistoryUpdate) -> bool {
         update.events_mut().iter_mut().for_each(bound_hook_entry);
@@ -660,6 +679,14 @@ impl ControlPlaneState {
             }
         }
         self.trim_hook_events();
+        if !self.hook_deciders.is_empty() {
+            let held: BTreeSet<u64> = self
+                .hook_events
+                .iter()
+                .map(|entry| entry.event.hook_event_id)
+                .collect();
+            self.hook_deciders.retain(|id, _| held.contains(id));
+        }
         self.bump_generation();
         true
     }
@@ -808,6 +835,17 @@ impl ControlPlaneState {
         if !self.in_flight_resolutions.insert(approval_id) {
             return None;
         }
+        let selected = self.asks_hub.selected_ask_id.as_deref() == Some(ask_id);
+        self.asks_hub.follow = self
+            .pending_asks
+            .iter()
+            .position(|ask| selected && ask.ask_id == ask_id)
+            .map(|at| {
+                let after = self.pending_asks.iter().skip(at + 1);
+                let wrapped = self.pending_asks.iter().take(at);
+                let next = after.chain(wrapped).filter_map(|ask| ask.approval_id);
+                (ask_id.to_owned(), next.collect())
+            });
 
         let reason = match decision {
             ApprovalDecision::Approve => {
@@ -960,6 +998,8 @@ impl ControlPlaneState {
                 }
             }
             ResolutionFeedbackKind::Failed => {
+                // The card is still there to be decided.
+                self.asks_hub.follow = None;
                 if !already_applied {
                     self.asks_hub.last_feedback = Some(ResolutionFeedback {
                         approval_id,
@@ -1033,6 +1073,7 @@ impl ControlPlaneState {
         self.mthop_bus = None;
         self.timeline.clear();
         self.hook_events.clear();
+        self.hook_deciders.clear();
         self.hook_instance = None;
         self.hook_cut = HistoryCut::None;
         self.hook_full_pending = self.hook_history_full;
@@ -1044,6 +1085,8 @@ impl ControlPlaneState {
         self.latest_event_seq = 0;
         self.last_snapshot_seq = None;
         self.asks_hub.selected_ask_id = None;
+        self.asks_hub.follow = None;
+        self.asks_hub.followed = false;
         self.asks_hub.expanded_ask_id = None;
         self.asks_hub.deny_reason_draft.clear();
         self.asks_hub.last_feedback = None;
@@ -1076,7 +1119,12 @@ impl ControlPlaneState {
     #[must_use]
     pub fn exact_target(&self, agent_view_expanded: Option<&str>) -> Option<ExactTarget> {
         let expanded = if self.asks_hub.open {
-            self.asks_hub.expanded_ask_id.as_deref()
+            // The selected card previews the exact command when its text hides part of it.
+            self.asks_hub.expanded_ask_id.as_deref().or_else(|| {
+                self.selected_ask()
+                    .filter(|ask| hides_text(&ask.detail))
+                    .map(|ask| ask.ask_id.as_str())
+            })
         } else if self.surface_mode == SurfaceMode::AgentView {
             agent_view_expanded
         } else {
@@ -1091,6 +1139,26 @@ impl ControlPlaneState {
             digest: ask.payload_sha256?,
             connection_generation: self.active_connection_generation?,
         })
+    }
+
+    /// The approval whose "Applied" band is up.
+    #[must_use]
+    pub fn applied_feedback(&self) -> Option<ApprovalId> {
+        self.asks_hub
+            .last_feedback
+            .as_ref()
+            .filter(|fb| fb.kind == ResolutionFeedbackKind::Applied)
+            .map(|fb| fb.approval_id)
+    }
+
+    /// Takes that band down, `true` when it was still the one of `approval_id`.
+    pub fn expire_applied_feedback(&mut self, approval_id: ApprovalId) -> bool {
+        let expired = self.applied_feedback() == Some(approval_id);
+        if expired {
+            self.asks_hub.last_feedback = None;
+            self.bump_generation();
+        }
+        expired
     }
 
     /// Returns the currently selected [`PendingAskSummary`], if any.
@@ -1185,6 +1253,8 @@ impl ControlPlaneState {
     /// Closes the Pending Asks Hub and resets transient inspect/draft state.
     pub fn close_asks_hub(&mut self) {
         self.asks_hub.open = false;
+        self.asks_hub.follow = None;
+        self.asks_hub.followed = false;
         self.asks_hub.expanded_ask_id = None;
         self.asks_hub.deny_reason_draft.clear();
     }
@@ -1380,8 +1450,24 @@ impl ControlPlaneState {
             if self.asks_hub.open {
                 // CAS anti-trap invariant: while the hub is already open, never silently
                 // auto-promote another ask under the user's cursor when the selected ask
-                // disappears or while selection is empty and new asks arrive.
-                self.asks_hub.selected_ask_id = None;
+                // disappears or while selection is empty and new asks arrive. The exception
+                // is an ask the person just decided here: the next one follows it, and the
+                // view's action guard keeps a second press off it.
+                let selected = self.asks_hub.selected_ask_id.take();
+                let follow = self
+                    .asks_hub
+                    .follow
+                    .take_if(|(decided, _)| Some(decided.as_str()) == selected.as_deref());
+                self.asks_hub.selected_ask_id = follow.and_then(|(_, next)| {
+                    next.iter()
+                        .find_map(|&id| {
+                            self.pending_asks
+                                .iter()
+                                .find(|ask| ask.approval_id == Some(id) && is_ask_resolvable(ask))
+                        })
+                        .map(|ask| ask.ask_id.clone())
+                });
+                self.asks_hub.followed = self.asks_hub.selected_ask_id.is_some();
                 self.asks_hub.deny_reason_draft.clear();
             } else {
                 let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
@@ -2500,6 +2586,7 @@ mod tests {
             300,
         );
 
+        let first = ask_a.clone();
         state.apply_pending_asks(vec![ask_a, ask_b.clone()], 1);
         state.open_asks_hub();
         assert_eq!(
@@ -2539,6 +2626,20 @@ mod tests {
             .ok_or("expected valid CAS approve request")?;
         assert_eq!(req.reason, None);
         assert!(state.asks_hub.deny_reason_draft.is_empty());
+
+        // A card the person decided here hands the selection to the next one.
+        let mut decided = ControlPlaneState::default();
+        decided.apply_pending_asks(vec![first.clone(), ask_b.clone()], 1);
+        decided.open_asks_hub();
+        decided
+            .begin_resolution("approval-101", ApprovalDecision::Approve)
+            .ok_or("expected valid CAS approve request")?;
+        let applied = ResolutionFeedbackKind::Applied;
+        decided.on_approval_resolution_outcome(ApprovalId(101), applied, None, None);
+        assert_eq!(
+            decided.asks_hub.selected_ask_id.as_deref(),
+            Some("approval-102")
+        );
 
         // Re-opening after closing with `None` selection explicitly selects the first ask.
         state.close_asks_hub();

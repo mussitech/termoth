@@ -5,7 +5,7 @@ use core::fmt;
 use serde::de::{Deserialize, Deserializer, Error as _, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeTuple, Serializer};
 
-use crate::{ApprovalRiskLevel, ClientMessage, ExactCommand, HookEventSummary};
+use crate::{ApprovalRiskLevel, AskContext, ClientMessage, ExactCommand, HookEventSummary};
 
 /// First `Pong` `proto_minor` of a daemon that answers [`ClientMessage::ListHookHistory`]. Same
 /// rule as [`crate::DAEMON_INFO_MIN_MINOR`].
@@ -52,19 +52,34 @@ pub struct ClientRequest {
     pub hook_detail: Option<HookDetail>,
     /// Only with [`ClientMessage::SubmitApproval`].
     pub exact: Option<ExactCommand>,
+    /// Only with [`ClientMessage::SubmitApproval`]. Sent after an empty command when there is
+    /// none.
+    pub context: Option<AskContext>,
 }
 
 impl Serialize for ClientRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let has_detail = self.hook_detail.is_some() || self.exact.is_some();
-        let len = 1 + usize::from(has_detail) + usize::from(self.exact.is_some());
+        let has_exact = self.exact.is_some() || self.context.is_some();
+        let has_detail = self.hook_detail.is_some() || has_exact;
+        let len = 1
+            + usize::from(has_detail)
+            + usize::from(has_exact)
+            + usize::from(self.context.is_some());
         let mut tuple = serializer.serialize_tuple(len)?;
         tuple.serialize_element(&self.message)?;
         if has_detail {
             tuple.serialize_element(&self.hook_detail.clone().unwrap_or_default())?;
         }
-        if let Some(exact) = &self.exact {
-            tuple.serialize_element(exact)?;
+        if has_exact {
+            let none = ExactCommand {
+                parts: Vec::new(),
+                missing_bytes: 0,
+                missing_words: 0,
+            };
+            tuple.serialize_element(self.exact.as_ref().unwrap_or(&none))?;
+        }
+        if let Some(context) = &self.context {
+            tuple.serialize_element(context)?;
         }
         tuple.end()
     }
@@ -95,9 +110,14 @@ impl<'de> Deserialize<'de> for ClientRequest {
                 } else {
                     None
                 };
-                let exact = if hook_detail.is_some()
+                let exact: Option<ExactCommand> = if hook_detail.is_some()
                     && matches!(message, ClientMessage::SubmitApproval(_))
                 {
+                    seq.next_element().ok().flatten()
+                } else {
+                    None
+                };
+                let context = if exact.is_some() {
                     seq.next_element().ok().flatten()
                 } else {
                     None
@@ -106,11 +126,12 @@ impl<'de> Deserialize<'de> for ClientRequest {
                     message,
                     hook_detail,
                     exact,
+                    context,
                 })
             }
         }
 
-        deserializer.deserialize_tuple(3, RequestVisitor)
+        deserializer.deserialize_tuple(4, RequestVisitor)
     }
 }
 

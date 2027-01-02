@@ -15,11 +15,13 @@ mod screen;
 use std::fmt;
 
 use gpui::{ScrollHandle, SharedString};
+use termoth_protocol::ApprovalLevel;
 
 pub use agents::{SettingsHookEventItem, TERMOTH_HOOK_SETUP_COMMAND, format_hook_timing};
 pub use registry::{SettingId, SettingKind, SettingsSection};
 pub use screen::{SettingsHit, render_settings_screen};
 
+use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{UiAction, UiCallback};
 use crate::daemon_settings::DaemonSettingsCommand;
@@ -42,16 +44,18 @@ pub enum SettingsCommand {
     Daemon(DaemonSettingsCommand),
     ForgetAge(ForgetAge),
     Updates(bool),
+    ApprovalLevel(ApprovalLevel),
+    AskBeforeClosing(AskBeforeClosing),
 }
 
 /// One choice of a control: `Off` and `On` of a switch, a segment, the `−`, value and `+` of a
-/// stepper, a line of a list, or the value of a read-only row.
+/// stepper, a line of a list or of the choices, or the value of a read-only row.
 #[derive(Debug, Clone)]
 pub struct SettingOption {
     pub label: SharedString,
     /// `None` only shows.
     pub command: Option<SettingsCommand>,
-    /// A dimmer text beside the label in a list.
+    /// A dimmer text beside the label in a list, under it in the choices.
     pub detail: Option<SharedString>,
     /// The label is drawn in the font of this name.
     pub own_font: bool,
@@ -82,6 +86,8 @@ impl SettingOption {
 pub struct RowState {
     pub options: Vec<SettingOption>,
     pub selected: Option<usize>,
+    /// The choice the arrows are on, where moving does not apply it.
+    pub highlighted: Option<usize>,
     /// Present while the value differs from the default.
     pub reset: Option<SettingsCommand>,
     /// A second line under the sentence.

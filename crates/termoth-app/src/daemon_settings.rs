@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use termoth_protocol::DaemonSettings;
+use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
 use crate::before_save::Before;
 use crate::state_persist::{StatePersistError, read_state_file_if_present, write_private_file};
@@ -30,6 +30,7 @@ pub enum DaemonSettingsCommand {
 pub struct DaemonUnsaved {
     history: Option<(u16, Before)>,
     approval_wait: Option<(u16, Before)>,
+    approval_level: Option<(ApprovalLevel, Before)>,
 }
 
 impl DaemonUnsaved {
@@ -42,6 +43,30 @@ impl DaemonUnsaved {
             DaemonSettingsCommand::ApprovalWait(secs) => {
                 self.approval_wait = failed.map(|before| (secs, before));
             }
+        }
+    }
+
+    /// Notes how saving the approval level went, as [`Self::note`] does.
+    pub fn note_level(&mut self, level: ApprovalLevel, failed: Option<Before>) {
+        self.approval_level = failed.map(|before| (level, before));
+    }
+
+    /// The approval level still to be saved.
+    #[must_use]
+    pub fn approval_level(&self) -> Option<ApprovalLevel> {
+        self.approval_level.as_ref().map(|(level, _)| *level)
+    }
+
+    /// The level to save again, by the rule of [`Self::due`].
+    pub fn due_level(&mut self) -> Option<ApprovalLevel> {
+        let (level, before) = self.approval_level.as_ref()?;
+        let level = *level;
+        match before.replaced()? {
+            true => {
+                self.approval_level = None;
+                None
+            }
+            false => Some(level),
         }
     }
 
@@ -136,6 +161,16 @@ impl DaemonSettingsChoice {
 
 const HISTORY_FILE: &str = "daemon-history";
 const APPROVAL_WAIT_FILE: &str = "daemon-approval-wait";
+const APPROVAL_LEVEL_FILE: &str = "daemon-approval-level";
+
+/// How each level is saved.
+const fn level_name(level: ApprovalLevel) -> &'static str {
+    match level {
+        ApprovalLevel::AskMe => "ask-me",
+        ApprovalLevel::RiskyOnly => "risky-only",
+        ApprovalLevel::Full => "full",
+    }
+}
 
 /// The saved value, `None` when there is none or it is not one offered. A file that cannot be
 /// read leaves the `known` one: it may hold a choice, which a default must not replace.
@@ -181,6 +216,47 @@ impl DaemonSettingsFiles {
         }
     }
 
+    /// The chosen approval level: the default when none was chosen, and
+    /// [`ApprovalLevel::AskMe`] when what was saved cannot be read.
+    #[must_use]
+    pub fn approval_level(&self) -> ApprovalLevel {
+        let path = self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE);
+        // No file is no choice, even in a folder the checked read would refuse, as on a first
+        // start before the folder is made private.
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return ApprovalLevel::default();
+        }
+        match read_state_file_if_present(&path) {
+            Ok(None) => ApprovalLevel::default(),
+            Ok(Some(raw)) => ApprovalLevel::ALL
+                .into_iter()
+                .find(|level| level_name(*level).as_bytes() == raw.trim_ascii())
+                .unwrap_or(ApprovalLevel::AskMe),
+            Err(err) => {
+                tracing::warn!(kind = err.kind(), "could not read the approval level");
+                ApprovalLevel::AskMe
+            }
+        }
+    }
+
+    /// What the file of the level is now, for a save of it that failed.
+    #[must_use]
+    pub fn level_before(&self) -> Before {
+        Before::of(self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE))
+    }
+
+    /// # Errors
+    ///
+    /// The file could not be replaced safely.
+    pub fn save_approval_level(&self, level: ApprovalLevel) -> Result<(), StatePersistError> {
+        write_private_file(
+            &self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE),
+            format!("{}\n", level_name(level)).as_bytes(),
+        )
+    }
+
     fn path(&self, command: DaemonSettingsCommand) -> PathBuf {
         self.ui_state_path.with_file_name(match command {
             DaemonSettingsCommand::History(_) => HISTORY_FILE,
@@ -203,5 +279,28 @@ impl DaemonSettingsFiles {
         let (DaemonSettingsCommand::History(value) | DaemonSettingsCommand::ApprovalWait(value)) =
             command;
         write_private_file(&self.path(command), format!("{value}\n").as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_that_cannot_be_read_asks_the_person() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("termoth-level-{}", std::process::id()));
+        let files = DaemonSettingsFiles::beside(dir.join("ui.json"));
+        // Before the folder exists, and once it does.
+        assert_eq!(files.approval_level(), ApprovalLevel::RiskyOnly);
+        std::fs::create_dir_all(&dir)?;
+        assert_eq!(files.approval_level(), ApprovalLevel::RiskyOnly);
+        // Saving makes the folder private, as the reader requires.
+        files.save_approval_level(ApprovalLevel::Full)?;
+        assert_eq!(files.approval_level(), ApprovalLevel::Full);
+        std::fs::write(dir.join(APPROVAL_LEVEL_FILE), "everything")?;
+        let unreadable = files.approval_level();
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(unreadable, ApprovalLevel::AskMe);
+        Ok(())
     }
 }

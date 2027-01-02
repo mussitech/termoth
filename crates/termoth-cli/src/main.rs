@@ -2,6 +2,7 @@
 
 mod pack;
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,10 +18,11 @@ use termoth_daemon::{
     shutdown_daemon_runtime,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
-    MthopPeerSummary, PaneId, PaneStatus, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, SHA256_HEX_LEN, SpawnPaneRequest, TerminalSize, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    ASK_ME_REFUSAL, ASK_ME_REFUSAL_FOR_COMMAND_LINE, ApprovalDecision, ApprovalId,
+    ApprovalRiskLevel, HookEventSummary, MthopPeerStatus, MthopPeerSummary, PaneId, PaneStatus,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SHA256_HEX_LEN,
+    SpawnPaneRequest, TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary,
+    decode_sha256_hex, encode_sha256_hex,
 };
 use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
 
@@ -96,6 +98,8 @@ enum AsksAction {
     /// List pending asks ordered P0..P3 (default when no subcommand is given).
     List,
     /// Approve a pending CAS approval request by ID and exact 64-hex SHA-256 digest.
+    ///
+    /// Refused at the "Ask me" level, and from the terminal that asked.
     Approve {
         /// Target approval ID (e.g. `1` or `approval-1`).
         #[arg(value_parser = parse_approval_id)]
@@ -218,6 +222,17 @@ enum CtlAction {
     },
     /// Request graceful shutdown of the running daemon and all its panes.
     Shutdown,
+}
+
+/// The command line is no old app, so it is not told to restart one.
+fn without_app_hint(error: DaemonError) -> DaemonError {
+    match error {
+        DaemonError::Remote { code, message } if message == ASK_ME_REFUSAL => DaemonError::Remote {
+            code,
+            message: ASK_ME_REFUSAL_FOR_COMMAND_LINE.to_owned(),
+        },
+        other => other,
+    }
 }
 
 fn parse_pane_id(raw: &str) -> Result<PaneId, String> {
@@ -420,9 +435,17 @@ async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
             approval_id,
             sha256,
         } => {
+            // Termoth sets it in every terminal of its own.
+            let pane = std::env::var("TERMOTH_PANE_ID")
+                .ok()
+                .and_then(|value| parse_pane_id(&value).ok());
+            if let Some(pane) = pane {
+                client.declare_pane(pane).await?;
+            }
             let ack = client
                 .resolve_approval(approval_id, sha256, ApprovalDecision::Approve, None)
-                .await?;
+                .await
+                .map_err(without_app_hint)?;
             if args.json {
                 print_json(&ResolveAskJson {
                     ok: true,
@@ -475,9 +498,24 @@ async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
     let endpoint = resolve_endpoint(args.socket.as_deref())?;
     let client = DaemonClient::connect(&endpoint).await?;
     let events = client.list_hook_events(Some(args.limit)).await?;
+    let decided: HashMap<u64, String> = client
+        .approval_decisions(args.limit)
+        .await?
+        .into_iter()
+        .map(|record| (record.hook_event_id, record.decider.label()))
+        .collect();
 
     if args.json {
-        let rows: Vec<HookEventJson> = events.into_iter().map(HookEventJson::from).collect();
+        let rows: Vec<HookEventJson> = events
+            .into_iter()
+            .map(|ev| {
+                let decided_by = decided.get(&ev.hook_event_id).cloned();
+                HookEventJson {
+                    decided_by,
+                    ..HookEventJson::from(ev)
+                }
+            })
+            .collect();
         print_json(&rows)?;
     } else if events.is_empty() {
         println!("no hook events");
@@ -492,6 +530,11 @@ async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
                 .map(sanitize_terminal_text)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".to_owned());
+            // Beside the outcome it belongs to, so the columns stay as they were.
+            let outcome = match decided.get(&ev.hook_event_id) {
+                Some(by) => format!("{outcome} ({by})"),
+                None => outcome,
+            };
             println!(
                 "{}\t{pane}\t{}\t{}\t{outcome}\t{}",
                 ev.created_at_ms,
@@ -967,6 +1010,7 @@ struct HookEventJson {
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
     created_at_ms: u64,
+    decided_by: Option<String>,
 }
 
 impl From<HookEventSummary> for HookEventJson {
@@ -981,6 +1025,7 @@ impl From<HookEventSummary> for HookEventJson {
             exit_code: ev.exit_code,
             duration_ms: ev.duration_ms,
             created_at_ms: ev.created_at_ms,
+            decided_by: None,
         }
     }
 }

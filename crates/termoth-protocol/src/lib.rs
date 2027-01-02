@@ -7,6 +7,7 @@
 //! bounded strictly by [`MAX_FRAME_BYTES`] (16 MiB) and validated against
 //! [`MAGIC`] (`TMTH`) and [`PROTOCOL_MAJOR`] before deserializing `T`.
 
+mod approval_policy;
 mod exact;
 mod find;
 mod frame;
@@ -15,6 +16,11 @@ mod messages;
 mod process_names;
 mod settings;
 
+pub use approval_policy::{
+    APPROVAL_POLICY_MIN_MINOR, ASK_ME_REFUSAL, ASK_ME_REFUSAL_FOR_COMMAND_LINE, ApprovalDecider,
+    ApprovalDecisionRecord, ApprovalLevel, ApprovalPolicyRequest, AskContext, FileEdit,
+    QUESTION_TOOLS,
+};
 pub use exact::{
     EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
     MAX_EXACT_WORDS,
@@ -687,6 +693,7 @@ mod tests {
         let request = ClientRequest {
             exact: None,
             message: submit.clone(),
+            context: None,
             hook_detail: Some(HookDetail {
                 kind: HookDetailKind::Command,
                 tool: Some("Bash".to_owned()),
@@ -858,7 +865,7 @@ mod tests {
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
         // The next free one, with bytes enough that only the discriminant can be refused.
-        assert!(postcard::from_bytes::<ClientMessage>(&[46, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[48, 0, 0, 0, 0, 0, 0, 0]).is_err());
         let join = ClientMessage::AppPresence(AppPresence::Join);
         assert_eq!(postcard::to_allocvec(&join)?, [45, 0]);
         let presence = DaemonMessage::AppPresence {
@@ -867,6 +874,23 @@ mod tests {
         };
         assert_eq!(postcard::to_allocvec(&presence)?.first(), Some(&39));
         assert_eq!(APP_PRESENCE_MIN_MINOR, 22);
+        let policy =
+            ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::SetLevel(ApprovalLevel::AskMe));
+        assert_eq!(postcard::to_allocvec(&policy)?, [46, 0, 0]);
+        let resolve = ClientMessage::ResolveApprovalAsPerson {
+            approval_id: ApprovalId(1),
+            expected_payload_sha256: [0; 32],
+            decision: ApprovalDecision::Approve,
+            reason: None,
+        };
+        assert_eq!(postcard::to_allocvec(&resolve)?.first(), Some(&47));
+        let reply = DaemonMessage::ApprovalLevelSet(ApprovalLevel::AskMe);
+        assert_eq!(postcard::to_allocvec(&reply)?, [40, 0]);
+        let reply = DaemonMessage::ApprovalDecisions(Vec::new());
+        assert_eq!(postcard::to_allocvec(&reply)?, [41, 0]);
+        let told = DaemonMessage::ApprovalLevelChanged(ApprovalLevel::AskMe);
+        assert_eq!(postcard::to_allocvec(&told)?, [42, 0]);
+        assert_eq!(APPROVAL_POLICY_MIN_MINOR, 23);
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;

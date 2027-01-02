@@ -301,8 +301,19 @@ impl RiskClassifier {
 
         let mut findings = Vec::new();
         let mut highest = RiskLevel::Normal;
+        // A backup copy holds what the file holds: each rule also reads the name without it.
+        let bare_name = without_backup_endings(&normalized.file_name);
+        let cut = normalized.file_name.len() - bare_name.len();
+        let bare_path = normalized
+            .path
+            .get(..normalized.path.len().saturating_sub(cut))
+            .unwrap_or(&normalized.path);
+        let names = [
+            (normalized.path.as_str(), normalized.file_name.as_str()),
+            (bare_path, bare_name),
+        ];
 
-        if is_sensitive_env_file(&normalized.file_name) {
+        if names.iter().any(|(_, name)| is_sensitive_env_file(name)) {
             push_finding(
                 &mut findings,
                 &mut highest,
@@ -312,7 +323,7 @@ impl RiskClassifier {
             );
         }
 
-        if is_ssh_path(&normalized.path, &normalized.file_name) {
+        if names.iter().any(|(path, name)| is_ssh_path(path, name)) {
             push_finding(
                 &mut findings,
                 &mut highest,
@@ -322,7 +333,10 @@ impl RiskClassifier {
             );
         }
 
-        if is_cloud_or_credential_store(&normalized.path, &normalized.file_name) {
+        if names
+            .iter()
+            .any(|(path, name)| is_cloud_or_credential_store(path, name))
+        {
             push_finding(
                 &mut findings,
                 &mut highest,
@@ -332,7 +346,10 @@ impl RiskClassifier {
             );
         }
 
-        if is_key_material_extension(&normalized.file_name) {
+        if names
+            .iter()
+            .any(|(_, name)| is_key_material_extension(name))
+        {
             push_finding(
                 &mut findings,
                 &mut highest,
@@ -3559,6 +3576,51 @@ fn normalize_path(raw: &str) -> NormalizedPath {
     };
 
     NormalizedPath { path, file_name }
+}
+
+/// `file_name` without the endings of a backup copy, however many: `.bak`, `.old`, `.orig`,
+/// `.backup`, `.save`, `.copy` and `~`, also numbered or dated, as `.bak1` or `.bak-2030-01-31`.
+/// A word, never a bare number, also counts after `-` or `_`, as `-bak` or `_old`.
+#[must_use]
+pub fn without_backup_endings(file_name: &str) -> &str {
+    let mut name = file_name;
+    loop {
+        let mut bare = name.trim_end_matches('~');
+        if let Some((head, ending)) = bare.rsplit_once('.')
+            && !head.is_empty()
+            && is_backup_ending(ending)
+        {
+            bare = head;
+        } else if let Some((at, _)) = bare.rmatch_indices(['-', '_']).find(|&(at, _)| {
+            bare.get(at + 1..).is_some_and(|ending| {
+                let ending = ending.to_ascii_lowercase();
+                BACKUP_WORDS.iter().any(|word| ending.starts_with(word))
+                    && is_backup_ending(&ending)
+            })
+        }) && at > 0
+        {
+            bare = bare.get(..at).unwrap_or(bare);
+        }
+        if bare.is_empty() || bare == name {
+            return name;
+        }
+        name = bare;
+    }
+}
+
+const BACKUP_WORDS: [&str; 6] = ["backup", "bak", "old", "orig", "save", "copy"];
+
+fn is_backup_ending(ending: &str) -> bool {
+    let ending = ending.to_ascii_lowercase();
+    let word = BACKUP_WORDS
+        .iter()
+        .find_map(|word| ending.strip_prefix(word));
+    let rest = word.unwrap_or(&ending);
+    // Without a word, only a number or a date.
+    (word.is_some() || rest.bytes().any(|b| b.is_ascii_digit()))
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b't' | b'z' | b'~'))
 }
 
 fn is_sensitive_env_file(file_name: &str) -> bool {

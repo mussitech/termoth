@@ -662,6 +662,24 @@ pub async fn connect_endpoint(endpoint: &IpcEndpoint) -> Result<IpcStream, Daemo
     connect_stream(endpoint).await.map(IpcStream)
 }
 
+/// The process at the other end of an accepted stream, `None` when the OS will not say.
+pub(crate) fn peer_pid(stream: &LocalSocketStream) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsFd as _;
+        let LocalSocketStream::UdSocket(socket) = stream;
+        crate::sys::peer_pid(socket.as_fd())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        u32::try_from(stream.peer_creds().ok()?.pid()?).ok()
+    }
+    #[cfg(windows)]
+    {
+        stream.peer_creds().ok()?.pid()
+    }
+}
+
 #[cfg(unix)]
 fn verify_unix_peer_uid(stream: &LocalSocketStream) -> io::Result<()> {
     let expected_uid = crate::sys::effective_uid();

@@ -1,9 +1,10 @@
 //! Keeps the daemon on the saved settings, over every connection.
 
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
 
-use termoth_daemon::DaemonClient;
-use termoth_protocol::DaemonSettings;
+use termoth_daemon::{ApprovalLevelInForce, DaemonClient};
+use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
 use crate::before_save::Before;
 use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
@@ -17,8 +18,14 @@ pub(crate) struct SettingsLink {
     changed: StdMutex<DaemonSettings>,
     /// Whether the daemon last told takes them; `None` before any was.
     takes: StdMutex<Option<bool>>,
+    /// What the newest connection's daemon says it is on.
+    level_in_force: StdMutex<ApprovalLevelInForce>,
+    /// Whether that daemon is too old to have levels.
+    no_levels: StdMutex<bool>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
+    /// The newest connection: its generation, and the address of its client.
+    newest: StdMutex<(u64, usize)>,
 }
 
 impl SettingsLink {
@@ -54,6 +61,95 @@ impl SettingsLink {
         changed.history_bytes = wire.history_bytes.or(changed.history_bytes);
         changed.approval_wait_ms = wire.approval_wait_ms.or(changed.approval_wait_ms);
         Ok(())
+    }
+
+    /// The level chosen here. With nowhere to save one, the strictest.
+    pub(crate) fn approval_level(&self) -> ApprovalLevel {
+        self.files
+            .as_ref()
+            .map_or(ApprovalLevel::AskMe, DaemonSettingsFiles::approval_level)
+    }
+
+    pub(crate) fn level_in_force(&self) -> Option<ApprovalLevel> {
+        lock(&self.level_in_force).get()
+    }
+
+    pub(crate) fn daemon_has_no_levels(&self) -> bool {
+        *lock(&self.no_levels)
+    }
+
+    /// Says which client is connected now, so that an older one no longer says what is in force.
+    pub(crate) fn connected(&self, generation: u64, client: &DaemonClient) {
+        let mut newest = lock(&self.newest);
+        if generation >= newest.0 {
+            *newest = (generation, std::ptr::from_ref(client).addr());
+            *lock(&self.level_in_force) = client.approval_level_in_force();
+            *lock(&self.no_levels) = false;
+        }
+    }
+
+    /// Saves the level for [`Self::send_level`].
+    ///
+    /// # Errors
+    ///
+    /// It could not be saved: what was saved then, `None` when there is nowhere to save.
+    pub(crate) fn choose_level(&self, level: ApprovalLevel) -> Result<(), Option<Before>> {
+        let Some(files) = &self.files else {
+            return Err(None);
+        };
+        // shortcut: a few bytes written on the UI thread, move off it if a slow disk shows.
+        if let Err(err) = files.save_approval_level(level) {
+            tracing::warn!(kind = err.kind(), "failed to save the approval level");
+            return Err(Some(files.level_before()));
+        }
+        Ok(())
+    }
+
+    /// Tells the daemon the saved level. Until it takes one, it keeps what it had, and a
+    /// daemon that was never told asks the person. `true` when the send failed and is worth
+    /// trying again.
+    pub(crate) async fn send_level(&self, client: &DaemonClient) -> bool {
+        let _order = self.order.lock().await;
+        let level = self.approval_level();
+        let sent = tokio::time::timeout(
+            crate::runtime::RPC_TIMEOUT,
+            client.set_approval_level(level),
+        )
+        .await;
+        let (no_levels, failed) = match sent {
+            Ok(Ok(true)) => (false, false),
+            // A daemon too old to have levels.
+            Ok(Ok(false)) => (true, false),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "approval level not taken by the daemon");
+                (false, true)
+            }
+            Err(_) => {
+                tracing::warn!("approval level not answered in time");
+                (false, true)
+            }
+        };
+        let (_, newest) = *lock(&self.newest);
+        // A retry of an old connection says nothing about the new one.
+        if newest != 0 && newest != std::ptr::from_ref(client).addr() {
+            return false;
+        }
+        *lock(&self.no_levels) = no_levels;
+        failed
+    }
+
+    /// [`Self::send_level`] until the daemon takes it, waiting longer each time. Until then
+    /// [`Self::level_in_force`] differs from [`Self::approval_level`].
+    ///
+    /// shortcut: gives up after about a minute; the next connection or choice sends it again.
+    pub(crate) async fn keep_level_sent(&self, client: &DaemonClient) {
+        for wait_secs in [1, 2, 4, 8, 16, 32] {
+            if !self.send_level(client).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+        }
+        self.send_level(client).await;
     }
 
     pub(crate) fn taken(&self) -> Option<bool> {
@@ -97,5 +193,25 @@ impl SettingsLink {
             Ok(Err(err)) => tracing::debug!(error = %err, "daemon settings not sent"),
             Err(_) => tracing::debug!("daemon settings not answered in time"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_that_was_not_saved_is_not_the_chosen_one() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("termoth-unsaved-{}", std::process::id()));
+        // A folder where the file goes makes the save fail.
+        std::fs::create_dir_all(dir.join("daemon-approval-level"))?;
+        let link = SettingsLink::new(Some(DaemonSettingsFiles::beside(dir.join("ui.json"))));
+        let chosen = link.choose_level(ApprovalLevel::Full);
+        let level = link.approval_level();
+        std::fs::remove_dir_all(&dir)?;
+        assert!(chosen.is_err());
+        assert_ne!(level, ApprovalLevel::Full);
+        Ok(())
     }
 }

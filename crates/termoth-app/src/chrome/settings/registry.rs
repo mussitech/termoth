@@ -1,9 +1,11 @@
 //! Every setting, once. A new one takes a line here, and in the view its state and its command.
 
 use gpui::SharedString;
+use termoth_protocol::ApprovalLevel;
 use termoth_ui::MONO_FONT_FAMILY;
 
 use super::{AttentionCommand, SettingsCommand};
+use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::daemon_settings::{DEFAULT_APPROVAL_WAIT, DEFAULT_HISTORY, DaemonSettingsCommand};
 use crate::new_terminals::{NewTerminalCommand, ShellChoice, StartFolder};
@@ -85,6 +87,8 @@ pub enum SettingId {
     TextSize,
     ReducedMotion,
     History,
+    AskBeforeClosing,
+    ApprovalLevel,
     ApprovalWait,
     ForgetAge,
     Notify,
@@ -100,6 +104,8 @@ pub enum SettingKind {
     Segmented,
     Stepper,
     Select,
+    /// One of a few, each with what it does.
+    Choices,
     ReadOnly,
 }
 
@@ -206,6 +212,19 @@ pub const SETTINGS: &[Setting] = &[
         default: None,
     },
     Setting {
+        id: SettingId::AskBeforeClosing,
+        key: "settings-ask-before-closing",
+        section: SettingsSection::WindowsTabs,
+        name: "Ask before closing",
+        sentence: "Whether closing and quitting ask first. With Never, everything that runs ends \
+                   without a question.",
+        words: "close quit exit confirm warn running",
+        kind: SettingKind::Segmented,
+        default: Some(SettingsCommand::AskBeforeClosing(
+            AskBeforeClosing::WhenRunning,
+        )),
+    },
+    Setting {
         id: SettingId::Font,
         key: "settings-font",
         section: SettingsSection::Appearance,
@@ -250,6 +269,16 @@ pub const SETTINGS: &[Setting] = &[
         default: Some(SettingsCommand::Daemon(DaemonSettingsCommand::History(
             DEFAULT_HISTORY,
         ))),
+    },
+    Setting {
+        id: SettingId::ApprovalLevel,
+        key: "settings-approval-level",
+        section: SettingsSection::Agents,
+        name: "Approval level",
+        sentence: "What runs alone and what waits for you.",
+        words: "approve permission automation auto allow risky",
+        kind: SettingKind::Choices,
+        default: Some(SettingsCommand::ApprovalLevel(ApprovalLevel::RiskyOnly)),
     },
     Setting {
         id: SettingId::ApprovalWait,

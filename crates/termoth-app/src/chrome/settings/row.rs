@@ -6,7 +6,7 @@ use gpui::{
 };
 use termoth_ui::TermothTheme;
 
-use super::controls::{asks, segmented, select_list, stepper, switch};
+use super::controls::{asks, choices, segmented, select_list, stepper, switch};
 use super::registry::{Setting, SettingKind};
 use super::{RowState, SettingsCommand};
 use crate::chrome::{
@@ -269,7 +269,7 @@ pub(super) fn setting_row(
         SettingKind::Stepper => {
             Some(stepper(theme, setting, state, focused, on_command).into_any_element())
         }
-        SettingKind::Select => None,
+        SettingKind::Select | SettingKind::Choices => None,
         SettingKind::ReadOnly => state
             .options
             .first()
@@ -290,15 +290,10 @@ pub(super) fn setting_row(
     let header = header.child(right.children(control));
 
     let card = card(theme).child(header);
-    if setting.kind == SettingKind::Select {
-        card.child(
-            div()
-                .w_full()
-                .px(px(10.0))
-                .pb(px(10.0))
-                .child(select_list(theme, setting, state, focused, on_command)),
-        )
-    } else {
-        card
-    }
+    let below = match setting.kind {
+        SettingKind::Select => select_list(theme, setting, state, focused, on_command),
+        SettingKind::Choices => choices(theme, setting, state, focused, on_command),
+        _ => return card,
+    };
+    card.child(div().w_full().px(px(10.0)).pb(px(10.0)).child(below))
 }

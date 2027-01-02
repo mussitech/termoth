@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, FontWeight, InteractiveElement, IntoElement,
+    Animation, AnimationExt, AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Stateful, StatefulInteractiveElement, Styled, div, ease_out_quint,
     px,
 };
@@ -21,6 +21,15 @@ use crate::chrome::{
 const LIST_ROW_HEIGHT: f32 = 28.0;
 /// What a list adds to its rows: the ring, the hairline and the padding, above and below.
 const LIST_CHROME: f32 = 8.0;
+
+/// A detail line reads at 4.5:1 or more, also on the tint of the chosen option.
+fn detail_color(theme: &TermothTheme, chosen: bool) -> Hsla {
+    if chosen {
+        theme.colors.texto
+    } else {
+        theme.colors.apagado
+    }
+}
 
 /// A border that is always there, so that focus moves nothing.
 fn focus_ring(theme: &TermothTheme, focused: bool) -> Div {
@@ -83,6 +92,99 @@ pub(super) fn segmented(
             }),
         on_command,
     )
+}
+
+/// A few choices one under the other, each with what it does in full.
+pub(super) fn choices(
+    theme: &TermothTheme,
+    setting: &Setting,
+    state: &RowState,
+    focused: bool,
+    on_command: &UiCallback<SettingsCommand>,
+) -> Div {
+    let (body_font, body_size, body_lh) = ui_body_font(theme);
+    let hover_bg = theme.colors.papel.alpha(0.06);
+    let lines = state.options.iter().enumerate().map(|(index, option)| {
+        let chosen = state.selected == Some(index);
+        let mark = div()
+            .w(px(12.0))
+            .h(px(12.0))
+            .mt(px(3.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.geometry.radius_pill)
+            .border_1()
+            .border_color(if chosen {
+                theme.colors.asa
+            } else {
+                theme.colors.apagado
+            })
+            .children(chosen.then(|| {
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(theme.geometry.radius_pill)
+                    .bg(theme.colors.asa)
+            }));
+        let text = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(body_size)
+                    .line_height(body_lh)
+                    .text_color(theme.colors.papel)
+                    .child(option.label.clone()),
+            )
+            .children(option.detail.clone().map(|detail| {
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(detail_color(theme, chosen))
+                    .child(detail)
+            }));
+        let line = div()
+            .id((setting.key, index))
+            .w_full()
+            .px(px(8.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(8.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(if focused && state.highlighted == Some(index) {
+                theme.colors.asa
+            } else {
+                theme.colors.asa.alpha(0.0)
+            })
+            .font(body_font.clone())
+            .cursor_pointer()
+            .child(mark)
+            .child(text);
+        let line = if chosen {
+            line.bg(theme.colors.dobra.alpha(0.55))
+        } else {
+            line.hover(move |s| s.bg(hover_bg))
+        };
+        match option.command.clone() {
+            Some(command) => asks(line, command, on_command),
+            None => line,
+        }
+    });
+    focus_ring(theme, focused)
+        .w_full()
+        .p(px(2.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .children(lines)
 }
 
 /// `−`, the value, `+`. A step with no command is drawn faded.
@@ -196,7 +298,7 @@ pub(super) fn select_list(
                     .font(cap_font.clone())
                     .text_size(cap_size)
                     .line_height(cap_lh)
-                    .text_color(theme.colors.apagado)
+                    .text_color(detail_color(theme, state.selected == Some(index)))
                     .child(detail),
             );
         }

@@ -158,6 +158,16 @@ CREATE INDEX IF NOT EXISTS idx_hook_events_ts_seq
     ON hook_events (timestamp_ms DESC, seq DESC);
 "#;
 
+/// Who decided each approval event. A table of its own, created whatever the schema version:
+/// an older daemon ignores it, and its rows go with their event.
+const DECIDERS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS approval_deciders (
+    seq INTEGER PRIMARY KEY REFERENCES hook_events(seq) ON DELETE CASCADE,
+    decider TEXT NOT NULL,
+    pane_id INTEGER
+) STRICT;
+"#;
+
 /// Configures connection PRAGMAs and applies transactional migrations.
 ///
 /// Checks `PRAGMA user_version` read-only before changing `journal_mode` so a
@@ -196,6 +206,7 @@ pub(crate) fn configure_and_migrate(
     conn.pragma_update(None, "synchronous", "NORMAL")?;
 
     if precheck_version >= TABLES_VERSION {
+        conn.execute_batch(DECIDERS_SQL)?;
         return Ok(());
     }
 
@@ -223,8 +234,9 @@ pub(crate) fn configure_and_migrate(
             TABLES_VERSION
         };
         tx.pragma_update(None, "user_version", reached)?;
-        tx.commit()?;
     }
+    tx.execute_batch(DECIDERS_SQL)?;
+    tx.commit()?;
 
     Ok(())
 }

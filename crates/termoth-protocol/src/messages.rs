@@ -3,7 +3,8 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DaemonSettings, ExactCommand, FindOutcome, FindStep, HookHistory, HookHistoryQuery, Lane,
+    ApprovalDecisionRecord, ApprovalLevel, ApprovalPolicyRequest, DaemonSettings, ExactCommand,
+    FindOutcome, FindStep, HookHistory, HookHistoryQuery, Lane,
 };
 
 /// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
@@ -1303,6 +1304,18 @@ pub enum ClientMessage {
     /// and hook connections never send it, so they are not counted. Send only when the daemon's
     /// `Pong` reports at least [`APP_PRESENCE_MIN_MINOR`].
     AppPresence(AppPresence),
+    /// Reads or sets the approval policy. Send only when the daemon's `Pong` reports at least
+    /// [`crate::APPROVAL_POLICY_MIN_MINOR`].
+    ApprovalPolicy(ApprovalPolicyRequest),
+    /// The person's own answer, from the app: [`ClientMessage::ResolveApproval`] is what every
+    /// other caller sends. Refused for an approval from a process inside a terminal, or one the
+    /// daemon cannot identify. Same minor as [`ClientMessage::ApprovalPolicy`].
+    ResolveApprovalAsPerson {
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1395,6 +1408,20 @@ impl fmt::Debug for ClientMessage {
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ReadAgentStates => f.write_str("ReadAgentStates"),
             Self::AppPresence(ask) => f.debug_tuple("AppPresence").field(ask).finish(),
+            Self::ApprovalPolicy(request) => {
+                f.debug_tuple("ApprovalPolicy").field(request).finish()
+            }
+            Self::ResolveApprovalAsPerson {
+                approval_id,
+                decision,
+                reason,
+                ..
+            } => f
+                .debug_struct("ResolveApprovalAsPerson")
+                .field("approval_id", approval_id)
+                .field("decision", decision)
+                .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
             Self::SetDaemonSettings(settings) => {
                 f.debug_tuple("SetDaemonSettings").field(settings).finish()
@@ -1474,6 +1501,8 @@ impl ClientMessage {
             Self::FrameAck { .. } => Lane::RenderDelta,
             Self::ResolveApproval { .. }
             | Self::ResolveApprovalWithReason { .. }
+            | Self::ResolveApprovalAsPerson { .. }
+            | Self::ApprovalPolicy(_)
             | Self::EmitHookEvent(_)
             | Self::SubmitApproval(_)
             | Self::ListHookEvents { .. }
@@ -1687,6 +1716,13 @@ pub enum DaemonMessage {
         /// The daemon is shutting down because its last app asked.
         shutting_down: bool,
     },
+    /// Reply to [`crate::ApprovalPolicyRequest::SetLevel`]: the level now in force.
+    ApprovalLevelSet(ApprovalLevel),
+    /// Reply to [`crate::ApprovalPolicyRequest::ListDecisions`], newest first.
+    ApprovalDecisions(Vec<ApprovalDecisionRecord>),
+    /// Unsolicited: the level in force, once a connection of at least
+    /// [`crate::APPROVAL_POLICY_MIN_MINOR`] sends its first request, and again on each change.
+    ApprovalLevelChanged(ApprovalLevel),
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1863,6 +1899,16 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
                 .finish(),
+            Self::ApprovalLevelSet(level) => {
+                f.debug_tuple("ApprovalLevelSet").field(level).finish()
+            }
+            Self::ApprovalLevelChanged(level) => {
+                f.debug_tuple("ApprovalLevelChanged").field(level).finish()
+            }
+            Self::ApprovalDecisions(decisions) => f
+                .debug_struct("ApprovalDecisions")
+                .field("len", &decisions.len())
+                .finish(),
             Self::DaemonSettings(settings) => {
                 f.debug_tuple("DaemonSettings").field(settings).finish()
             }
@@ -1927,6 +1973,9 @@ impl DaemonMessage {
             | Self::AgentStates { .. }
             | Self::AppPresence { .. }
             | Self::DaemonSettings(_)
+            | Self::ApprovalLevelSet(_)
+            | Self::ApprovalLevelChanged(_)
+            | Self::ApprovalDecisions(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }
             | Self::ShutdownAck => Lane::ControlInput,

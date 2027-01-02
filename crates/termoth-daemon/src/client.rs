@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
-    AGENT_REPORTS_MIN_MINOR, APP_PRESENCE_MIN_MINOR, AgentReport, AppPresence, ApprovalDecision,
-    ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage,
-    DaemonSettings, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome,
-    FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory,
+    AGENT_REPORTS_MIN_MINOR, APP_PRESENCE_MIN_MINOR, APPROVAL_POLICY_MIN_MINOR, AgentReport,
+    AppPresence, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalLevel,
+    ApprovalPolicyRequest, ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR,
+    DaemonMessage, DaemonSettings, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR,
+    FindOutcome, FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory,
     HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
     MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
     MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput,
@@ -114,6 +115,7 @@ pub struct DaemonClient {
     daemon_minor: OnceLock<u16>,
     events: Option<DaemonEventStream>,
     lagged_events: Arc<AtomicU64>,
+    level: ApprovalLevelInForce,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
 }
@@ -125,6 +127,28 @@ impl fmt::Debug for DaemonClient {
             .field("lagged_events", &self.lagged_event_count())
             .field("events_detached", &self.events.is_none())
             .finish_non_exhaustive()
+    }
+}
+
+/// The approval level the daemon of one connection last said it is on: `None` before it says,
+/// from a daemon too old to say, and once the connection is over.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalLevelInForce(Arc<StdMutex<Option<ApprovalLevel>>>);
+
+impl ApprovalLevelInForce {
+    #[must_use]
+    pub fn get(&self) -> Option<ApprovalLevel> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, level: Option<ApprovalLevel>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = level;
     }
 }
 
@@ -152,6 +176,7 @@ impl Drop for DaemonClient {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
+        self.level.set(None);
     }
 }
 
@@ -196,6 +221,8 @@ impl DaemonClient {
 
         let reader_pending = Arc::clone(&pending);
         let reader_lagged = Arc::clone(&lagged_events);
+        let level = ApprovalLevelInForce::default();
+        let reader_level = level.clone();
         let reader_task = tokio::spawn(async move {
             while let Ok(Some((_lane, env))) = read_framed::<_, DaemonMessage>(&mut reader).await {
                 if env.req_id != 0 {
@@ -214,6 +241,10 @@ impl DaemonClient {
                         );
                     }
                     continue;
+                }
+                // Kept here too, so that a full event queue cannot lose it.
+                if let DaemonMessage::ApprovalLevelChanged(level) = env.payload {
+                    reader_level.set(Some(level));
                 }
                 if let Some(event) = daemon_message_to_event(env.payload) {
                     // Never block `reader_task` on `events_tx.send().await`; doing so would starve
@@ -236,6 +267,7 @@ impl DaemonClient {
                 }
             }
 
+            reader_level.set(None);
             // Fail all in-flight RPC callers immediately on disconnect and stop the writer task.
             {
                 let mut state = reader_pending
@@ -259,6 +291,7 @@ impl DaemonClient {
             daemon_minor: OnceLock::new(),
             events: Some(event_stream),
             lagged_events,
+            level,
             reader_task,
             writer_task,
         })
@@ -276,6 +309,12 @@ impl DaemonClient {
     /// Returns `None` if the event stream was already taken.
     pub fn take_events(&mut self) -> Option<DaemonEventStream> {
         self.events.take()
+    }
+
+    /// The level this connection's daemon says it is on, kept up to date.
+    #[must_use]
+    pub fn approval_level_in_force(&self) -> ApprovalLevelInForce {
+        self.level.clone()
     }
 
     /// Returns the total number of server-pushed events dropped due to a full client event queue.
@@ -534,6 +573,47 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
     }
 
+    /// Sets how much the daemon approves on its own, which it takes only from the app. `false`
+    /// from a daemon too old to have levels.
+    pub async fn set_approval_level(&self, level: ApprovalLevel) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return Ok(false);
+        }
+        let request = ApprovalPolicyRequest::SetLevel(level);
+        match self.request(ClientMessage::ApprovalPolicy(request)).await? {
+            DaemonMessage::ApprovalLevelSet(set) if set == level => Ok(true),
+            other => Err(unexpected_reply("ApprovalLevelSet", &other)),
+        }
+    }
+
+    /// Says which pane this process's environment names, before it answers an approval, so the
+    /// daemon does not let a pane answer its own. Nothing is sent to a daemon without levels.
+    pub async fn declare_pane(&self, pane: PaneId) -> Result<(), DaemonError> {
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return Ok(());
+        }
+        let request = ApprovalPolicyRequest::FromPane(pane);
+        match self.request(ClientMessage::ApprovalPolicy(request)).await? {
+            DaemonMessage::Ack => Ok(()),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
+    /// Who decided the newest approvals, by hook event. Empty from a daemon too old to say.
+    pub async fn approval_decisions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ApprovalDecisionRecord>, DaemonError> {
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return Ok(Vec::new());
+        }
+        let request = ApprovalPolicyRequest::ListDecisions { limit };
+        match self.request(ClientMessage::ApprovalPolicy(request)).await? {
+            DaemonMessage::ApprovalDecisions(decisions) => Ok(decisions),
+            other => Err(unexpected_reply("ApprovalDecisions", &other)),
+        }
+    }
+
     /// Sets the values given; the daemon keeps the absent ones. `false` from a daemon too old to
     /// take them.
     pub async fn set_daemon_settings(&self, settings: DaemonSettings) -> Result<bool, DaemonError> {
@@ -713,6 +793,7 @@ impl DaemonClient {
     }
 
     /// Resolves a pending CAS approval request using its exact 32-byte `expected_payload_sha256`.
+    /// The daemon takes it as a command line's or an agent's answer, and may refuse an approval.
     pub async fn resolve_approval(
         &self,
         approval_id: ApprovalId,
@@ -733,6 +814,33 @@ impl DaemonClient {
                 decision,
             },
         };
+        self.resolved(msg).await
+    }
+
+    /// The person's own answer, which only the app gives.
+    pub async fn resolve_approval_as_person(
+        &self,
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    ) -> Result<ApprovalResolutionAck, DaemonError> {
+        // A daemon from before the levels takes any answer.
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return self
+                .resolve_approval(approval_id, expected_payload_sha256, decision, reason)
+                .await;
+        }
+        self.resolved(ClientMessage::ResolveApprovalAsPerson {
+            approval_id,
+            expected_payload_sha256,
+            decision,
+            reason,
+        })
+        .await
+    }
+
+    async fn resolved(&self, msg: ClientMessage) -> Result<ApprovalResolutionAck, DaemonError> {
         match self.request(msg).await? {
             DaemonMessage::ApprovalResolved {
                 approval_id,
@@ -1103,7 +1211,12 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::AppPresence { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
-        | DaemonMessage::DaemonSettings(_) => None,
+        | DaemonMessage::DaemonSettings(_)
+        | DaemonMessage::ApprovalLevelSet(_)
+        | DaemonMessage::ApprovalDecisions(_) => None,
+        DaemonMessage::ApprovalLevelChanged(level) => {
+            Some(DaemonEvent::ApprovalLevelChanged(level))
+        }
     }
 }
 
@@ -1149,6 +1262,9 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
         DaemonMessage::FindResult { .. } => "FindResult",
         DaemonMessage::DaemonSettings(_) => "DaemonSettings",
+        DaemonMessage::ApprovalLevelSet(_) => "ApprovalLevelSet",
+        DaemonMessage::ApprovalLevelChanged(_) => "ApprovalLevelChanged",
+        DaemonMessage::ApprovalDecisions(_) => "ApprovalDecisions",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

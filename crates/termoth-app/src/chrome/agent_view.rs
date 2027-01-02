@@ -2807,6 +2807,7 @@ fn render_inline_approvals_strip(
                 ExactSurface::AgentView,
                 action_row,
                 None,
+                false,
             ));
         } else {
             content = content.child(action_row);

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::ptr;
@@ -18,6 +18,7 @@ use termoth_redact::{
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 
+use crate::context::{file_path_key, is_file_field};
 use crate::exact::EVENT_KEYS;
 
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
@@ -30,7 +31,7 @@ const AGY_HOOK_TIMEOUT_MS: u64 = 25_000;
 
 pub(crate) const COMMAND_KEYS: [&str; 5] =
     ["command", "cmd", "script", "bash_command", "shell_command"];
-const PATH_KEYS: [&str; 7] = [
+const PATH_KEYS: [&str; 8] = [
     "file_path",
     "filePath",
     "path",
@@ -38,6 +39,8 @@ const PATH_KEYS: [&str; 7] = [
     "targetPath",
     "filename",
     "destination",
+    // Antigravity's.
+    "Path",
 ];
 /// Root-level path keys; the other [`PATH_KEYS`] are only read inside the tool input.
 const ROOT_PATH_KEY_COUNT: usize = 5;
@@ -110,14 +113,24 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
         read_only: true,
     },
     KnownTool {
-        names: &["Write", "Edit", "MultiEdit"],
-        options: &[],
+        names: &[
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "write_file",
+            "edit_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+        ],
+        options: &["CodeMarkupLanguage", "TargetLintErrorIds"],
         switches: &[],
         read_only: false,
     },
 ];
 /// What a file tool writes: announced, without raising risk if there is a path and no command.
-const BULK_KEYS: [&str; 8] = [
+const BULK_KEYS: [&str; 16] = [
     "content",
     "contents",
     "old_string",
@@ -126,6 +139,15 @@ const BULK_KEYS: [&str; 8] = [
     "newString",
     "replace_all",
     "edits",
+    // Antigravity's.
+    "Content",
+    "Target",
+    "Replacement",
+    "new_source",
+    "CodeContent",
+    "ReplacementContent",
+    "TargetContent",
+    "ReplacementChunks",
 ];
 /// Parts of a key, folded, whose value is never shown as an option.
 const SECRET_KEY_PARTS: [&str; 17] = [
@@ -1040,8 +1062,24 @@ fn holds_marker(text: &str) -> bool {
     })
 }
 
+/// The one rule for the agent's text on a card: a string or key is shown as the normal strip and
+/// redaction of its raw value, never as an escaped copy of it. The notice says what was removed,
+/// which it reads on the raw values ([`has_hidden_characters`], [`breaks_url`]).
 fn redact_text(redactor: &Redactor, text: &str) -> String {
     redactor.redact_and_sanitize(text, false, usize::MAX)
+}
+
+/// [`redact_text`] for an address, which is one line: a line break or tab in it is removed too.
+fn shown_url(redactor: &Redactor, url: &str) -> String {
+    redact_text(redactor, url)
+        .replace(['\n', '\t'], "")
+        .trim()
+        .to_owned()
+}
+
+/// Whether [`shown_url`] removes a line break or tab from within `url`.
+fn breaks_url(url: &str) -> bool {
+    url.trim().contains(['\n', '\t'])
 }
 
 // The daemon redacts each approval text whole, so a "secret" opened in one part could close in a
@@ -1057,45 +1095,62 @@ fn joins_cleanly(redactor: &Redactor, parts: &[&str], separator: &str) -> bool {
     redact_text(redactor, &parts.join(separator)) == alone.join(separator)
 }
 
-/// `value` serialized with every key and scalar redacted alone, for the same check on JSON.
-fn redact_json_parts(redactor: &Redactor, value: &Value) -> String {
+/// `value` with each key and string as shown, which comes before serializing: JSON would write what
+/// is stripped, and what splits a secret, as an escape that the redactor does not read past.
+fn redact_strings(redactor: &Redactor, value: &Value) -> Value {
     match value {
+        Value::String(text) => Value::String(redact_text(redactor, text)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_strings(redactor, item))
+                .collect(),
+        ),
         Value::Object(map) => {
-            let fields: Vec<String> = map
-                .iter()
-                .map(|(key, item)| {
-                    let key = redact_text(redactor, &Value::from(key.as_str()).to_string());
-                    format!("{key}:{}", redact_json_parts(redactor, item))
-                })
-                .collect();
-            format!("{{{}}}", fields.join(","))
+            let mut redacted = Map::new();
+            // The last number given to keys that redact alike, so that a forged input stays linear.
+            let mut numbered: HashMap<String, usize> = HashMap::new();
+            for (key, item) in map {
+                let shown = redact_text(redactor, key);
+                let mut name = shown.clone();
+                // Two keys that redact alike must not drop a field.
+                if redacted.contains_key(&name) {
+                    let number = numbered.entry(shown.clone()).or_insert(1);
+                    while redacted.contains_key(&name) {
+                        *number += 1;
+                        name = format!("{shown}?{number}");
+                    }
+                }
+                let item = match item {
+                    Value::String(url) if key == "url" => Value::String(shown_url(redactor, url)),
+                    _ => redact_strings(redactor, item),
+                };
+                redacted.insert(name, item);
+            }
+            Value::Object(redacted)
         }
-        Value::Array(items) => {
-            let items: Vec<String> = items
-                .iter()
-                .map(|item| redact_json_parts(redactor, item))
-                .collect();
-            format!("[{}]", items.join(","))
-        }
-        _ => redact_text(redactor, &value.to_string()),
+        _ => value.clone(),
     }
 }
 
-/// Drops the rule name of each redaction marker, keeping what was hidden: its place and hash. One
-/// token can match one rule inside the whole input and another alone.
-fn without_marker_kinds(text: &str) -> String {
-    let mut pieces = text.split("[REDACTED:");
-    let mut out = pieces.next().unwrap_or_default().to_owned();
-    for piece in pieces {
-        out.push_str("[REDACTED:");
-        out.push_str(match piece.split_once(':') {
-            Some((kind, rest)) if kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
-                rest
+/// Every key and string of `value` as received, and whether an address among them is broken.
+fn raw_strings<'a>(value: &'a Value, strings: &mut Vec<&'a str>, broken_url: &mut bool) {
+    match value {
+        Value::String(text) => strings.push(text),
+        Value::Array(items) => {
+            for item in items {
+                raw_strings(item, strings, broken_url);
             }
-            _ => piece,
-        });
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                strings.push(key);
+                *broken_url |= key == "url" && item.as_str().is_some_and(breaks_url);
+                raw_strings(item, strings, broken_url);
+            }
+        }
+        _ => {}
     }
-    out
 }
 
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
@@ -1192,6 +1247,8 @@ fn prepare_reading(
     let root = root_value
         .as_object()
         .ok_or(HookPayloadError::NotJsonObject)?;
+    let called = name_tool_call(root);
+    let root = called.as_ref().unwrap_or(root);
 
     let mut extracted = extract_fields(root, read_command_line);
     let has_command_line = extracted.has_command_line;
@@ -1233,28 +1290,14 @@ fn prepare_reading(
         .map(|cmd| cmd.format_redacted_display(redactor));
     let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
 
-    // A whole input is rated before redaction. It is dropped if redacting it as one text differs
-    // from redacting its parts, or if redacting the shown text again would change it.
+    // A whole input that names something to run is rated before redaction.
     if extracted.command.is_none()
         && extracted.target_path.is_none()
         && let Some(input) = &extracted.fallback_input
+        && names_something_to_run(input)
     {
-        let text = input.to_string();
-        let whole = redact_text(redactor, &text);
-        let shown = escape_untrusted(&whole, redactor);
-        let joins = without_marker_kinds(&whole)
-            == without_marker_kinds(&redact_json_parts(redactor, input))
-            && redact_text(redactor, &shown) == shown;
-        if names_something_to_run(input) {
-            extracted
-                .omissions
-                .rated
-                .push((true, ExtractedCommand::ShellString(text)));
-        }
-        if !joins {
-            extracted.fallback_input = None;
-            extracted.omissions.hide("input");
-        }
+        let text = ExtractedCommand::ShellString(input.to_string());
+        extracted.omissions.rated.push((true, text));
     }
 
     let redacted_cmd_display = extracted
@@ -1348,9 +1391,15 @@ fn prepare_reading(
             > 0
     });
     // The shell still runs what sanitizing removes from the text.
-    let whole_input = (extracted.command.is_none() && extracted.target_path.is_none())
-        .then(|| extracted.fallback_input.as_ref().map(Value::to_string))
-        .flatten();
+    // A whole input is checked as received: what is shown of it no longer holds what was removed.
+    let mut whole_input = Vec::new();
+    let mut broken_url = false;
+    if extracted.command.is_none()
+        && extracted.target_path.is_none()
+        && let Some(input) = &extracted.fallback_input
+    {
+        raw_strings(input, &mut whole_input, &mut broken_url);
+    }
     let removes_text = extracted
         .command
         .iter()
@@ -1361,24 +1410,25 @@ fn prepare_reading(
                 &extracted.tool_name,
                 &extracted.target_path,
                 &extracted.explicit_summary,
-                &whole_input,
             ]
             .into_iter()
             .flatten(),
         )
         .chain(&omissions.shown)
         .chain(&omissions.hidden)
-        .any(|part| strips_printable_text(part));
+        .map(String::as_str)
+        .chain(whole_input.iter().copied())
+        .any(strips_printable_text);
     // Sanitizing leaves no trace of a hidden character, so it is said. Read on the text as received.
     let shown_text = extracted
         .command
         .iter()
         .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
         .flat_map(ExtractedCommand::words)
-        .chain(&whole_input)
         .chain(&omissions.shown)
         .chain(&omissions.hidden)
         .map(String::as_str)
+        .chain(whole_input.iter().copied())
         .chain(untrimmed(
             root,
             [
@@ -1394,7 +1444,12 @@ fn prepare_reading(
         .iter()
         .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
         .any(|cmd| trim_drops_more_than_blanks(&cmd.unchanged_display().replace("\r\n", "\n")));
-    if shown_text || trimmed_away {
+    // A path is shown on one line, where a tab or a line break reads as a space.
+    let broken_path = extracted
+        .target_path
+        .as_deref()
+        .is_some_and(|path| path.contains(['\t', '\n']));
+    if shown_text || trimmed_away || broken_url || broken_path {
         omissions.hidden_characters = true;
     }
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
@@ -1509,8 +1564,14 @@ fn prepare_reading(
     }
     // A cut patch, file or whole input is only announced. A cut command, option or `CommandLine` is
     // also raised.
+    // A prompt or address that is cut cannot be read whole by another agent.
+    let reaching = matches!(
+        extracted.tool_name.as_deref(),
+        Some("Task" | "Agent" | "WebFetch" | "WebSearch")
+    );
     let command_cut = texts.command_cut
-        && (!omissions.shown.is_empty()
+        && (reaching
+            || !omissions.shown.is_empty()
             || extracted.command.is_some()
                 && (extracted.command_line_promoted
                     || extracted.tool_name.as_deref() != Some("apply_patch")));
@@ -1563,6 +1624,8 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
     let input_key = INPUT_KEYS.into_iter().find(|key| root.contains_key(*key));
     let tool_input_val = input_key.and_then(|key| root.get(key));
 
+    // A file tool is titled by its file, whatever else the call says or in which order.
+    let path_key = tool_name.as_deref().and_then(file_path_key);
     let mut command = None;
     let mut target_path = None;
     let mut explicit_summary = None;
@@ -1572,7 +1635,9 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         match input_val {
             Value::Object(input_map) => {
                 command = first_command_value(input_map, &COMMAND_KEYS);
-                target_path = first_non_empty_str(input_map, &PATH_KEYS);
+                target_path = path_key
+                    .and_then(|key| first_non_empty_str(input_map, &[key]))
+                    .or_else(|| first_non_empty_str(input_map, &PATH_KEYS));
                 explicit_summary =
                     first_non_empty_str(input_map, &["description", "summary", "title", "message"]);
                 if command.is_none() && target_path.is_none() && !input_map.is_empty() {
@@ -1611,6 +1676,10 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         );
     }
 
+    if path_key.is_some() && target_path.is_some() {
+        explicit_summary = None;
+    }
+
     let command_unconfirmed = !command_from_root
         && matches!(tool_input_val, Some(Value::String(_) | Value::Array(_)))
         && !tool_name.as_deref().is_some_and(is_shell_tool);
@@ -1640,6 +1709,8 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
                 .as_deref()
                 .and_then(|name| KNOWN_TOOLS.iter().find(|tool| tool.names.contains(&name))),
             target_path: target_path.as_deref(),
+            path_key,
+            tool_name: tool_name.as_deref(),
             summary: explicit_summary.as_deref(),
             read_command_line,
             // Without a tool or a path, the root is an event such as a notification, not a call.
@@ -1684,6 +1755,34 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         command_line_promoted: command_line.is_some(),
         command_lines: read_command_line.then_some(command_lines),
     }
+}
+
+/// Antigravity names the tool and its arguments inside `toolCall`: they are read as `tool_name`
+/// and `tool_input`. `None`, and the request as it is, for a payload that has either already, or a
+/// `toolCall` holding anything else, which is then announced as not shown.
+fn name_tool_call(root: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let named = ["tool_name", "toolName", "tool"];
+    if named
+        .iter()
+        .chain(&INPUT_KEYS)
+        .any(|key| root.contains_key(*key))
+    {
+        return None;
+    }
+    let call = root.get("toolCall")?.as_object()?;
+    if !call
+        .keys()
+        .all(|key| matches!(key.as_str(), "name" | "args" | "id"))
+    {
+        return None;
+    }
+    let name = call.get("name").filter(|name| name.is_string())?;
+    let args = call.get("args").filter(|args| args.is_object())?;
+    let mut renamed = root.clone();
+    renamed.remove("toolCall");
+    renamed.insert("tool_name".to_owned(), name.clone());
+    renamed.insert("tool_input".to_owned(), args.clone());
+    Some(renamed)
 }
 
 /// Antigravity's name for the command field, in any letter case.
@@ -2011,11 +2110,20 @@ fn note_other_inputs(
 struct Call<'a> {
     tool: Option<&'static KnownTool>,
     target_path: Option<&'a str>,
+    /// The field a file tool names its file in.
+    path_key: Option<&'static str>,
+    tool_name: Option<&'a str>,
     summary: Option<&'a str>,
     /// [`CommandLines`] reads the `CommandLine` fields.
     read_command_line: bool,
     /// Flat shape: the fields of the call are the root's own.
     flat: bool,
+}
+
+impl Call<'_> {
+    fn shapes_a_write(&self, key: &str) -> bool {
+        self.tool_name.is_some_and(|tool| is_file_field(tool, key))
+    }
 }
 
 /// How an undisplayed field is reported.
@@ -2028,9 +2136,10 @@ enum FieldEffect {
 
 fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) -> FieldEffect {
     let default_value = match key {
-        "dangerouslyDisableSandbox" | "with_escalated_permissions" => {
-            value.as_bool() == Some(false)
-        }
+        "dangerouslyDisableSandbox"
+        | "with_escalated_permissions"
+        | "BypassSandbox"
+        | "IsDaemon" => value.as_bool() == Some(false),
         "sandbox_permissions" => value.as_str() == Some("use_default"),
         "shell" => value
             .as_str()
@@ -2085,10 +2194,12 @@ fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) ->
         }
     }
     // Beside a path or in the flat shape, and no command, one unshown string is rated instead of
-    // raising by itself.
+    // raising by itself. A known field of a file tool never runs, whatever its name says.
     let harmless = !has_command
         && (call.target_path.is_some() || call.flat)
-        && if value.is_string() {
+        && if call.shapes_a_write(key) {
+            true
+        } else if value.is_string() {
             !names_runner(key)
         } else {
             written
@@ -2323,7 +2434,7 @@ fn note_omissions(
         let displayed =
             (has_command && COMMAND_KEYS.contains(&key) && command_value(value).is_some())
                 || (has_command && ARG_KEYS.contains(&key) && !value.is_object())
-                || (PATH_KEYS.contains(&key)
+                || ((PATH_KEYS.contains(&key) || call.path_key == Some(key))
                     && value
                         .as_str()
                         .is_some_and(|p| Some(p.trim()) == call.target_path));
@@ -2346,8 +2457,10 @@ fn note_omissions(
             && TEXT_KEYS.contains(&key)
             && value.as_str().map(str::trim) == call.summary;
         // What is announced instead of shown is still rated.
+        // What a file tool writes, or says about it, is no path.
         if matches!(effect, FieldEffect::Announce | FieldEffect::Raise)
             && (!has_command || is_secret_key(key))
+            && !call.shapes_a_write(key)
             && let Some(text) = value.as_str()
         {
             rate_as_path(key, text, omissions);
@@ -2360,7 +2473,7 @@ fn note_omissions(
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_owned);
                 omissions.shown.push(format!("{key}={value}"));
-                if !read && fold_key(key) != "exclude" {
+                if !read && fold_key(key) != "exclude" && !call.shapes_a_write(key) {
                     rate_as_path(key, &value, omissions);
                 }
             }
@@ -2423,7 +2536,7 @@ fn fold_key(key: &str) -> String {
         .collect()
 }
 
-fn is_dir_key(key: &str) -> bool {
+pub(crate) fn is_dir_key(key: &str) -> bool {
     DIR_KEYS.contains(&fold_key(key).as_str())
 }
 
@@ -3084,6 +3197,12 @@ fn build_summary(
     } else {
         HookDetailKind::Command
     };
+    let prose = prose_fields(extracted, redactor);
+    let url = prose
+        .as_ref()
+        .filter(|_| extracted.tool_name.as_deref() == Some("WebFetch"))
+        .and_then(|lines| lines.first())
+        .map(String::as_str);
     let (head, subject, kind) = match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
@@ -3104,11 +3223,14 @@ fn build_summary(
             path,
             HookDetailKind::Unknown,
         ),
-        (Some(tool), None, None, None) => (
-            Some(event.as_str().to_owned()),
-            tool,
-            HookDetailKind::Unknown,
-        ),
+        (Some(tool), None, None, None) => match url {
+            Some(url) => (Some(tool.to_owned()), url, HookDetailKind::Unknown),
+            None => (
+                Some(event.as_str().to_owned()),
+                tool,
+                HookDetailKind::Unknown,
+            ),
+        },
         (None, None, None, None) => (
             Some(agent.as_str().to_owned()),
             event.as_str(),
@@ -3150,6 +3272,49 @@ fn quote_before_options(path: String, extracted: &ExtractedPayload) -> String {
     quoted
 }
 
+/// The lines of a `WebFetch` or a plan whose input holds nothing else, shown as text, not JSON.
+fn prose_fields(extracted: &ExtractedPayload, redactor: &Redactor) -> Option<Vec<String>> {
+    let (first, second, label, opener) = match extracted.tool_name.as_deref()? {
+        "WebFetch" => ("url", "prompt", "prompt: ", "prompt:"),
+        "ExitPlanMode" => ("plan", "planFilePath", "plan file: ", "planfile:"),
+        _ => return None,
+    };
+    let input = extracted.fallback_input.as_ref()?.as_object()?;
+    let raw = input.get(first)?.as_str()?;
+    let mut lines = vec![if first == "url" {
+        shown_url(redactor, raw)
+    } else {
+        mark_label_lines(&redact_text(redactor, raw), opener, false)
+    }];
+    if let Some(value) = input.get(second) {
+        let shown = redact_text(redactor, value.as_str()?);
+        lines.push(format!("{label}{}", mark_label_lines(&shown, opener, true)));
+    }
+    if input.len() != lines.len() {
+        return None;
+    }
+    let parts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    joins_cleanly(redactor, &parts, "\n").then_some(lines)
+}
+
+/// `text`, already stripped, with a backslash before each line that reads like the card's `opener`
+/// label, so that it never looks like that field. `skip_first` leaves the first line, which follows
+/// Termoth's own label.
+fn mark_label_lines(text: &str, opener: &str, skip_first: bool) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            if !(skip_first && index == 0) && opens_with(line, &[opener]) {
+                format!("\\{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
 /// The command text in two parts: what leads it, with its name if it can be left out, and the rest.
 fn command_parts(
     extracted: &ExtractedPayload,
@@ -3169,7 +3334,14 @@ fn command_parts(
             (tool.map(|tool| (line(tool), "tool name")), line(path))
         }
         (None, None) => {
-            let input = extracted.fallback_input.as_ref().map(Value::to_string);
+            let input = prose_fields(extracted, redactor)
+                .map(|lines| lines.join("\n"))
+                .or_else(|| {
+                    extracted
+                        .fallback_input
+                        .as_ref()
+                        .map(|input| redact_strings(redactor, input).to_string())
+                });
             let fallback = input
                 .as_deref()
                 .or(extracted.explicit_summary.as_deref())

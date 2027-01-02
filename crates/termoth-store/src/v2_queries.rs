@@ -2,9 +2,9 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use crate::queries::clamp_limit;
 use crate::{
-    AgentTag, ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, HookEventRecord, HookPoint,
-    HookSource, NOT_KEPT, NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord, Store,
-    StoreError, TimelineActor, TimelineDiffOrigin, TimelineEventRecord, ToolName,
+    AgentTag, ApprovalOutcome, ApprovalRecord, ApprovalRiskLevel, Decider, HookEventRecord,
+    HookPoint, HookSource, NOT_KEPT, NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord,
+    Store, StoreError, TimelineActor, TimelineDiffOrigin, TimelineEventRecord, ToolName,
 };
 
 /// Maximum number of pending approval records returned in a single [`Store::list_pending_approvals`] call.
@@ -687,6 +687,46 @@ impl Store {
             ..HookEventQuery::default()
         };
         Ok(self.query_hook_events(query)?.events)
+    }
+
+    /// Keeps who decided the approval behind the hook event `seq`.
+    pub fn record_decider(&self, seq: i64, decider: Decider) -> Result<(), StoreError> {
+        let (name, pane) = decider.columns();
+        let pane = pane
+            .map(|id| u64_to_i64(id, "pane_id exceeds SQLite integer range"))
+            .transpose()?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO approval_deciders (seq, decider, pane_id)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![seq, name, pane])?;
+        Ok(())
+    }
+
+    /// Who decided the newest approval events, by hook event `seq`, newest first.
+    pub fn list_deciders(&self, limit: usize) -> Result<Vec<(u64, Decider)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, decider, pane_id FROM approval_deciders ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![clamp_limit(limit.min(MAX_HOOK_EVENTS))], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        let mut deciders = Vec::new();
+        for row in rows {
+            let (seq, name, pane) = row?;
+            let pane = pane.and_then(|id| u64::try_from(id).ok());
+            if let (Ok(seq), Some(decider)) =
+                (u64::try_from(seq), Decider::from_columns(&name, pane))
+            {
+                deciders.push((seq, decider));
+            }
+        }
+        Ok(deciders)
     }
 
     /// Lists hook events, newest first: by time, or by insertion when `after_seq` is still kept.
