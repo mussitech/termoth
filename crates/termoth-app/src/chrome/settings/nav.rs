@@ -20,6 +20,8 @@ use crate::chrome::{chrome_hairline, format_primary_shortcut, text_tooltip};
 const WIDTH: f32 = 236.0;
 const COMPACT_WIDTH: f32 = 64.0;
 const PAD_TOP: f32 = 24.0;
+/// Less, so that the next icon of a short window shows under the fade.
+const COMPACT_PAD_TOP: f32 = 10.0;
 const SEARCH_HEIGHT: f32 = 34.0;
 const GROUP_GAP: f32 = 20.0;
 const COMPACT_GROUP_GAP: f32 = 12.0;
@@ -64,7 +66,7 @@ pub fn bring_into_view(scroll: &ScrollHandle, section: SettingsSection, compact:
         return false;
     }
     let above = if compact {
-        PAD_TOP
+        COMPACT_PAD_TOP
     } else {
         PAD_TOP + SEARCH_HEIGHT + GROUP_GAP
     };
@@ -346,8 +348,8 @@ pub(super) fn nav(
         .track_scroll(&model.nav_scroll)
         .size_full()
         .overflow_y_scroll()
-        .pt(px(PAD_TOP))
-        .pb(px(PAD_TOP))
+        .pt(px(if compact { COMPACT_PAD_TOP } else { PAD_TOP }))
+        .pb(px(if compact { COMPACT_PAD_TOP } else { PAD_TOP }))
         .px(px(if compact { 10.0 } else { 14.0 }))
         .flex()
         .flex_col()
