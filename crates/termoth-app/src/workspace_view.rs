@@ -699,7 +699,7 @@ impl WorkspaceView {
                 key,
                 focus_handle,
                 handle: None,
-                control_plane: ControlPlaneView::default(),
+                control_plane: ControlPlaneView::for_window(key),
                 workspace: WorkspaceTree::new(),
                 daemon_restart_dialog: None,
                 notices: FooterNotices::default(),
