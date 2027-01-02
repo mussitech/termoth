@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::fmt;
 use std::ops::Range;
@@ -334,6 +335,23 @@ fn is_harmless_assignment(input: &str, value_start: usize, value: &str) -> bool 
         is_one_of(PASSWORD_SWITCH_NAMES)
             && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"))
     }
+}
+
+/// Whether the line of `text` that ends at `line_end` is closed by a harmless assignment.
+fn ends_in_harmless_assignment(text: &str, line_end: usize) -> bool {
+    let window = text.floor_char_boundary(line_end.saturating_sub(ASSIGNMENT_LOOKBACK_BYTES));
+    let Some(line) = text.get(window..line_end) else {
+        return false;
+    };
+    let line = line
+        .trim_end_matches([' ', '\t'])
+        .trim_end_matches(['"', '\'']);
+    let Some((name, rest)) = line.rsplit_once('=') else {
+        return false;
+    };
+    let value = rest.trim_start().trim_start_matches(['"', '\'']);
+    let value_start = window + name.len() + 1 + (rest.len() - value.len());
+    is_harmless_assignment(text, value_start, value)
 }
 
 /// A caller-supplied secret detection rule.
@@ -788,6 +806,31 @@ impl Redactor {
     /// cannot consume the keyword prefix of a following secret rule, then overlapping spans are
     /// merged in linear time `O(R * n)`.
     pub fn redact_collapsed_with_report<'a>(&self, input: &'a str) -> RedactionReport<'a> {
+        self.redact_collapsed_where(input, &|start, value| {
+            is_harmless_assignment(input, start, value)
+        })
+    }
+
+    /// The findings of a view collapsed from `pre`. Whether an assignment is harmless is read in
+    /// `pre`, where its name is not glued to the line before it.
+    fn redact_view(&self, pre: &str, view: &str, collapse: Collapse) -> Vec<RedactionFinding> {
+        let starts = OnceCell::new();
+        self.redact_collapsed_where(view, &|at, value| {
+            let starts =
+                starts.get_or_init(|| build_collapsed_to_pre_maps(pre, view.len(), collapse).0);
+            starts.get(at).is_some_and(|&start| {
+                pre.get(start..).is_some_and(|rest| rest.starts_with(value))
+                    && is_harmless_assignment(pre, start, value)
+            })
+        })
+        .findings
+    }
+
+    fn redact_collapsed_where<'a>(
+        &self,
+        input: &'a str,
+        is_harmless: &dyn Fn(usize, &str) -> bool,
+    ) -> RedactionReport<'a> {
         if input.is_empty()
             || self
                 .prefilter
@@ -848,7 +891,7 @@ impl Redactor {
                         && let Some(secret_text) = input.get(range.start..range.end)
                         && !is_already_redacted(secret_text)
                         && !(is_builtin_env_secret(rule_index, &rule.kind)
-                            && is_harmless_assignment(input, range.start, secret_text))
+                            && is_harmless(range.start, secret_text))
                     {
                         raw_spans.push((range.start, range.end, rule_index, rule.kind.as_str()));
                     }
@@ -1024,16 +1067,17 @@ impl Redactor {
 
         let (has_collapsed_controls, collapsed_len, report_collapsed_findings) = {
             let collapsed = build_collapsed_view(&pre_cleaned, Collapse::Controls);
-            let has_controls = matches!(collapsed, Cow::Owned(_));
+            // Not `collapsed != pre_cleaned`: a view may keep line breaks that a single line drops.
+            let has_controls = pre_cleaned.chars().any(is_unsafe_invisible_or_control);
             let len = collapsed.len();
-            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            let findings = self.redact_view(&pre_cleaned, &collapsed, Collapse::Controls);
             (has_controls, len, findings)
         };
 
         // A pass of its own, so that it can only add to what the others hide.
         let (joined_len, report_joined_findings) = if pre_cleaned.contains("\\\n") {
             let joined = build_collapsed_view(&pre_cleaned, Collapse::ContinuedLines);
-            let findings = self.redact_collapsed_with_report(&joined).findings;
+            let findings = self.redact_view(&pre_cleaned, &joined, Collapse::ContinuedLines);
             (joined.len(), findings)
         } else {
             (0, Vec::new())
@@ -1233,7 +1277,7 @@ impl Redactor {
 
         let (intra_collapsed_len, report_intra_collapsed) = {
             let collapsed = build_collapsed_view(&lf_clean, Collapse::ControlsButLineFeed);
-            let findings = self.redact_collapsed_with_report(&collapsed).findings;
+            let findings = self.redact_view(&lf_clean, &collapsed, Collapse::ControlsButLineFeed);
             (collapsed.len(), findings)
         };
 
@@ -1763,7 +1807,7 @@ fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
 /// What a collapsed view leaves out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Collapse {
-    /// Every control and invisible character.
+    /// Every control and invisible character, but for a `\n` that ends a harmless assignment.
     Controls,
     /// The same, but `\n` stays as the boundary between document lines.
     ControlsButLineFeed,
@@ -1783,7 +1827,7 @@ fn continues_line(pre: &str, at: usize) -> bool {
 /// The characters of `pre` that `collapse` keeps, each with its byte offset.
 fn collapsed_chars(pre: &str, collapse: Collapse) -> impl Iterator<Item = (usize, char)> {
     pre.char_indices().filter(move |&(at, ch)| match ch {
-        '\n' if collapse == Collapse::ControlsButLineFeed => true,
+        '\n' => collapse == Collapse::ControlsButLineFeed || ends_in_harmless_assignment(pre, at),
         '\\' if collapse == Collapse::ContinuedLines => !continues_line(pre, at),
         _ => !is_unsafe_invisible_or_control(ch),
     })
@@ -2233,6 +2277,8 @@ mod tests {
             "llm --pad-token='<|endoftext|>'",
             "generate --max_token=4096",
             "docker run -e MYSQL_ALLOW_EMPTY_PASSWORD=true mysql",
+            "export MYSQL_ALLOW_EMPTY_PASSWORD=true\ndocker compose up",
+            "cd app\nmax_token=4096 run",
         ] {
             assert_eq!(redactor.redact(shown), shown);
             assert_eq!(redactor.redact_and_sanitize(shown, false, 1024), shown);
