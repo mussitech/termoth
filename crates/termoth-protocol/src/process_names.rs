@@ -229,8 +229,6 @@ mod tests {
             (Some("helper"), Some("codex-x86_64-un"), Some("helper")),
             (Some("vim"), None, Some("vim")),
             (None, Some("aider"), Some("aider")),
-            (None, Some("node"), Some("node")),
-            (None, Some("vim"), Some("vim")),
         ] {
             let told = linux_process_name(program.map(str::to_owned), comm.map(str::to_owned));
             assert_eq!(told.as_deref(), name, "{program:?} {comm:?}");

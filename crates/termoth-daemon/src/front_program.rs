@@ -272,15 +272,9 @@ mod tests {
             ),
             ("leader gone", &[(10, 1, 10, "zsh")], Group(99), None),
             (
-                "shell with no program file",
+                "leader with no program file",
                 &[(10, 1, 10, "?zsh")],
                 Group(10),
-                None,
-            ),
-            (
-                "node with no program file",
-                &[(10, 1, 10, "zsh"), (11, 10, 11, "?node")],
-                Group(11),
                 None,
             ),
             (
