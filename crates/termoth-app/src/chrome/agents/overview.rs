@@ -17,12 +17,21 @@ use crate::chrome::settings::row::card;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{chrome_hairline, format_primary_shortcut, session_badge_with_status, srgb};
 
-const fn status_word(state: CursorState) -> &'static str {
+pub(super) const fn status_word(state: CursorState) -> &'static str {
     match state {
         CursorState::Working => "Working",
         CursorState::NeedsYou => "Needs you",
         CursorState::Stuck => "Stuck",
         CursorState::Idle => "Idle",
+    }
+}
+
+pub(super) fn status_color(theme: &TermothTheme, state: CursorState) -> Hsla {
+    match state {
+        CursorState::Working => theme.colors.luz,
+        CursorState::NeedsYou => theme.colors.cursor,
+        CursorState::Stuck => theme.colors.erro,
+        CursorState::Idle => theme.colors.apagado,
     }
 }
 
@@ -43,7 +52,7 @@ fn lead(model: &AgentViewModel) -> String {
 }
 
 /// A card of one line: an icon, what it says and the way into Pending Asks.
-fn hub_card(
+pub(super) fn hub_card(
     theme: &TermothTheme,
     mark: AnyElement,
     (title, title_color): (String, Hsla),
@@ -113,10 +122,12 @@ fn terminal_row(
     session: &AgentSessionItem,
     (first, last): (bool, bool),
     tiny: bool,
+    cursor: Option<AnyElement>,
     actions: &AgentViewActions,
 ) -> Stateful<Div> {
     let pane_id = session.pane_id;
-    let bg = if session.is_timeline_filtered {
+    let selected = session.is_timeline_filtered || cursor.is_some();
+    let bg = if selected {
         theme.colors.grafite
     } else {
         theme.colors.carvao
@@ -130,13 +141,8 @@ fn terminal_row(
         meta.push_str(" · ");
         meta.push_str(&session.cwd_basename);
     }
-    let word_color = match session.cursor_state {
-        CursorState::Working => theme.colors.luz,
-        CursorState::NeedsYou => theme.colors.cursor,
-        CursorState::Stuck => theme.colors.erro,
-        CursorState::Idle => theme.colors.apagado,
-    };
-    let on_show = Rc::clone(&actions.on_show_terminal_activity);
+    let word_color = status_color(theme, session.cursor_state);
+    let on_show = Rc::clone(&actions.on_show_terminal);
     let on_jump = Rc::clone(&actions.on_jump_to_pane);
     let hover_bg = srgb(0x23, 0x25, 0x28);
     let mut row = pressed(
@@ -147,6 +153,7 @@ fn terminal_row(
         actions,
         move |window, cx| on_show(pane_id, window, cx),
     )
+    .relative()
     .w_full()
     .min_h(px(48.0))
     .pl(px(if tiny { 10.0 } else { 16.0 }))
@@ -157,6 +164,8 @@ fn terminal_row(
     .items_center()
     .gap(px(12.0))
     .bg(bg)
+    // Notes where the row lands, to bring the one the arrows are on into view.
+    .children(cursor)
     .child(session_badge_with_status(
         theme,
         session.badge,
@@ -222,7 +231,7 @@ fn terminal_row(
         )
         // A row pushed down by an arriving ask takes no click meant for another.
         .child(steady_press())
-        .child("Open ↵"),
+        .child("Open"),
     );
     if !first {
         row = row.border_t_1().border_color(chrome_hairline(theme));
@@ -233,7 +242,7 @@ fn terminal_row(
         // The card does not clip to its corners.
         row = row.rounded_b(px(13.0));
     }
-    if !session.is_timeline_filtered {
+    if !selected {
         row = row.hover(move |s| s.bg(hover_bg));
     }
     row
@@ -259,7 +268,7 @@ pub(super) fn overview(
         )
         .into_any_element(),
     ];
-    let (cards, decision_bar) = waiting(theme, model, (narrow, compact), scroll, actions);
+    let (cards, decision_bar) = waiting(theme, model, None, (narrow, compact), scroll, actions);
     let answerable = model
         .inline_approvals
         .iter()
@@ -344,7 +353,9 @@ pub(super) fn overview(
     }
     terminals = terminals.children(model.sessions.iter().enumerate().map(|(index, session)| {
         let ends = (index == 0, index + 1 == model.sessions.len());
-        terminal_row(theme, session, ends, tiny, actions)
+        let cursor =
+            (model.row_cursor == Some(session.pane_id)).then(|| model.row_view.probe(scroll));
+        terminal_row(theme, session, ends, tiny, cursor, actions)
     }));
     parts.push(terminals.into_any_element());
 

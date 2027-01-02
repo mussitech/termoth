@@ -7,6 +7,7 @@ use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
     Styled, div, px,
 };
+use termoth_protocol::PaneId;
 use termoth_ui::{TermothTheme, ui_font};
 
 use super::widgets::{action_button, button, caption, caption_text, pressed};
@@ -171,11 +172,17 @@ trait NarrowPadding: Styled + Sized {
 
 impl<T: Styled> NarrowPadding for T {}
 
+/// Whether a request of `pane` shows on the page of `only`; Overview, with none, shows all.
+pub(super) fn of_page(only: Option<PaneId>, pane: Option<PaneId>) -> bool {
+    only.is_none_or(|only| pane == Some(only))
+}
+
 /// The caption and the cards, and the buttons of the opened card, which the caller keeps under
 /// the page. Nothing when no approval can be answered here.
 pub(super) fn waiting(
     theme: &TermothTheme,
     model: &AgentViewModel,
+    only: Option<PaneId>,
     (narrow, compact): (bool, bool),
     scroll: &ScrollHandle,
     actions: &AgentViewActions,
@@ -183,7 +190,7 @@ pub(super) fn waiting(
     let items: Vec<&AsksHubAskItem> = model
         .inline_approvals
         .iter()
-        .filter(|item| item.resolvable)
+        .filter(|item| item.resolvable && of_page(only, item.pane_id))
         .collect();
     if items.is_empty() {
         return (Vec::new(), None);

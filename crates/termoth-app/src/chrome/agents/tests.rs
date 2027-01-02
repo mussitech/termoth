@@ -146,6 +146,7 @@ fn agent_view_models_redact_all_free_text_in_debug_output() {
         pane_id: PaneId(7),
         title: SharedString::from(format!("title-{canary}")),
         cwd_basename: SharedString::from(format!("dir-{canary}")),
+        workspace: "".into(),
         badge: SessionBadgeKind::Claude,
         cursor_state: CursorState::Working,
         has_hook_capability: true,
@@ -183,6 +184,9 @@ fn agent_view_models_redact_all_free_text_in_debug_output() {
     let model = AgentViewModel {
         page: AgentsPage::Peers,
         page_from: None,
+        page_counts: AgentPageCounts::default(),
+        row_cursor: None,
+        row_view: PeerCursorView::default(),
         approval_level: None,
         total_panes: 1,
         total_peers: 1,
@@ -431,4 +435,11 @@ fn a_page_is_compact_when_it_runs_out_of_width_or_of_height() {
     assert!(is_compact(306.0, 354.0));
     assert!(is_compact(306.0, 800.0));
     assert!(!is_compact(548.0, 600.0));
+}
+
+#[test]
+fn the_page_of_a_closed_terminal_offers_no_other_terminals_request() {
+    let (closed, other) = (PaneId(1), PaneId(2));
+    assert!(!approvals::of_page(Some(closed), Some(other)));
+    assert!(!approvals::of_page(Some(closed), None));
 }

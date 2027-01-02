@@ -117,14 +117,6 @@ pub(super) fn activity(
     (width, compact): (f32, bool),
     actions: &AgentViewActions,
 ) -> Vec<AnyElement> {
-    let (body_font, _, _) = ui_body_font(theme);
-    let (cap_font, _, _) = caption_font(theme);
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
-
-    let row_hover_bg = srgb(0x23, 0x25, 0x28);
-    let ghost_hover_bg = theme.colors.papel.alpha(0.10);
-    let ghost_hover_fg = theme.colors.papel;
-
     let narrow = width < NARROW_PX;
     let segments = filter_segments(theme, model, narrow, actions);
     let mut parts = vec![
@@ -166,6 +158,25 @@ pub(super) fn activity(
         parts.push(empty.into_any_element());
         return parts;
     }
+
+    parts.push(timeline_card(theme, model, true, actions).into_any_element());
+    parts
+}
+
+/// The events held in `model`, in one card; `jumps` puts the way to each one's terminal on it.
+pub(super) fn timeline_card(
+    theme: &TermothTheme,
+    model: &AgentViewModel,
+    jumps: bool,
+    actions: &AgentViewActions,
+) -> Div {
+    let (body_font, _, _) = ui_body_font(theme);
+    let (cap_font, _, _) = caption_font(theme);
+    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+
+    let row_hover_bg = srgb(0x23, 0x25, 0x28);
+    let ghost_hover_bg = theme.colors.papel.alpha(0.10);
+    let ghost_hover_fg = theme.colors.papel;
 
     let mut section = card(theme).overflow_hidden();
     for (idx, item) in model.timeline.iter().enumerate() {
@@ -262,7 +273,7 @@ pub(super) fn activity(
             .items_center()
             .gap(px(6.0));
 
-        if let Some(pane_id) = item.pane_id {
+        if let Some(pane_id) = item.pane_id.filter(|_| jumps) {
             let pane_label = item
                 .pane_label
                 .clone()
@@ -445,6 +456,5 @@ pub(super) fn activity(
         section = section.child(row);
     }
 
-    parts.push(section.into_any_element());
-    parts
+    section
 }

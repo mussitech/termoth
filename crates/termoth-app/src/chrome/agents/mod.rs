@@ -1,6 +1,7 @@
 //! Agents: a menu of pages beside the page, with the message box docked under it.
 
 mod activity;
+mod agent_page;
 mod approvals;
 mod composer;
 mod composer_bar;
@@ -24,6 +25,7 @@ use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle,
     Size, StatefulInteractiveElement, Styled, WindowTextSystem, div, px,
 };
+use termoth_protocol::PaneId;
 use termoth_ui::TermothTheme;
 
 pub use composer::{
@@ -32,7 +34,8 @@ pub use composer::{
     validate_composer_send_target,
 };
 pub use model::{
-    AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewModel, filter_inline_approvals,
+    AgentPageCounts, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewModel,
+    filter_inline_approvals,
 };
 pub use peer_model::{
     AgentPeerItem, AskedQuestion, PeerAction, PeerGroups, PeerLink, clickable_peer_keys,
@@ -75,25 +78,36 @@ pub enum AgentsPage {
     Overview,
     Activity,
     Peers,
+    /// One terminal's page, under Overview in the menu.
+    Agent(PaneId),
 }
 
 impl AgentsPage {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
+            Self::Overview | Self::Agent(_) => "Overview",
             Self::Activity => "Activity",
             Self::Peers => "Peers",
+        }
+    }
+
+    /// The entry of the menu that stays selected on this page.
+    #[must_use]
+    pub const fn entry(self) -> Self {
+        match self {
+            Self::Agent(_) => Self::Overview,
+            page => page,
         }
     }
 
     /// The page `back` or forward from this one in the menu, going round at the ends.
     #[must_use]
     pub const fn step(self, back: bool) -> Self {
-        match (self, back) {
+        match (self.entry(), back) {
             (Self::Overview, false) | (Self::Peers, true) => Self::Activity,
             (Self::Activity, false) | (Self::Overview, true) => Self::Peers,
-            (Self::Peers, false) | (Self::Activity, true) => Self::Overview,
+            (Self::Peers, false) | (Self::Activity, true) | (Self::Agent(_), _) => Self::Overview,
         }
     }
 }
@@ -126,7 +140,7 @@ pub fn hides_peer_filter(region: f32, peers: usize) -> bool {
 /// Whether the page fades its edges. Not over an open exact command: its last line may be the
 /// dangerous one, and the block says how much of it is shown.
 fn fades_page(page: AgentsPage, mut cards_open: impl Iterator<Item = bool>) -> bool {
-    page != AgentsPage::Overview || !cards_open.any(|open| open)
+    matches!(page, AgentsPage::Activity | AgentsPage::Peers) || !cards_open.any(|open| open)
 }
 
 /// Renders Agents inside the main workspace region, between the command header and the status
@@ -161,6 +175,9 @@ pub fn render_agent_view(
     let (parts, decision_bar) = match model.page {
         AgentsPage::Overview => {
             overview::overview(theme, model, (width, compact), page_scroll, actions)
+        }
+        AgentsPage::Agent(pane) => {
+            agent_page::agent_page(theme, model, pane, (width, compact), page_scroll, actions)
         }
         AgentsPage::Activity => (
             activity::activity(theme, model, (width, compact), actions),

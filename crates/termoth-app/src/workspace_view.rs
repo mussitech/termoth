@@ -1,4 +1,5 @@
 mod agent_bar;
+mod agent_drafts;
 mod agents_keys;
 mod all_windows;
 mod app_activate;
@@ -763,6 +764,10 @@ impl WorkspaceView {
                 sidebar_scroll: ScrollHandle::new(),
                 sidebar_reveal: None,
                 agent_composer_draft: String::new(),
+                agent_drafts: Default::default(),
+                agent_row_cursor: None,
+                agent_row_view: PeerCursorView::default(),
+                agent_page_listed: false,
                 agent_composer_target: None,
                 agent_composer_notice: None,
                 settings: SettingsScreen::default(),
@@ -863,17 +868,8 @@ impl WorkspaceView {
         self.win.agent_composer_notice = None;
     }
 
-    /// The draft keeps its text and loses its terminal; it cannot be sent until the composer
-    /// is focused again.
-    fn release_agent_composer_target(&mut self) {
-        self.win.agent_composer_focused = false;
-        self.win.agent_composer_target = None;
-        self.win.agent_composer_notice = None;
-    }
-
-    /// A reconnect never discards the draft. It stays on its terminal while the same daemon
-    /// still has it. Otherwise it follows the active terminal, and cannot be sent until the
-    /// user focuses the composer again.
+    /// A reconnect keeps the draft on its terminal while the same daemon still has it. One
+    /// written for a terminal that is gone goes with it, so that no other receives it.
     fn carry_agent_composer_draft(
         &mut self,
         pinned: Option<PaneId>,
@@ -882,11 +878,17 @@ impl WorkspaceView {
         cx: &mut App,
     ) {
         self.blur_agent_composer();
+        if !same_daemon {
+            self.win.agent_drafts.clear();
+        }
         self.win.agent_composer_target =
             carried_draft_target(pinned, same_daemon, live).filter(|target| {
                 !self.win.agent_composer_draft.is_empty()
                     && self.edit_tree(cx, |tree| tree.select_pane(*target)).is_ok()
             });
+        if pinned.is_some() && self.win.agent_composer_target.is_none() {
+            self.win.agent_composer_draft.clear();
+        }
     }
 
     fn reconcile_agent_composer_target(&mut self, cx: &App) {
@@ -897,11 +899,14 @@ impl WorkspaceView {
         ) {
             return;
         }
+        if let Some(page) = self.agent_page_pane(cx) {
+            self.move_agent_draft(Some(page));
+        }
         let pinned = self.win.agent_composer_target;
         let lives = pinned.is_some_and(|pane| self.tree(cx).contains_pane(pane));
         match draft_target(pinned, self.resolve_agent_composer_target_pane(cx), lives) {
             DraftTarget::Discard => self.clear_agent_composer(),
-            DraftTarget::Pinned(None) if pinned.is_some() => self.release_agent_composer_target(),
+            DraftTarget::Pinned(None) if pinned.is_some() => self.clear_agent_composer(),
             DraftTarget::Pinned(_) => {}
         }
     }
@@ -936,9 +941,17 @@ impl WorkspaceView {
     /// The window's part of a terminal that is gone; `before` is the order of the blocking asks
     /// while it was there.
     fn after_pane_forgotten(&mut self, pane_id: PaneId, before: &[String], cx: &App) {
-        // A restarted terminal is still in the tree here, so the reconcile cannot tell.
-        if self.win.agent_composer_target == Some(pane_id) {
-            self.release_agent_composer_target();
+        // A restarted terminal is still in the tree here, so the reconcile cannot tell. Its
+        // draft waits for the composer to be focused again; a closed one's is gone.
+        if self.tree(cx).contains_pane(pane_id) {
+            if self.win.agent_composer_target == Some(pane_id) {
+                self.move_agent_draft(None);
+            }
+        } else {
+            self.win.agent_drafts.forget(pane_id);
+            if self.win.agent_composer_target == Some(pane_id) {
+                self.clear_agent_composer();
+            }
         }
         if self
             .win
@@ -2290,10 +2303,13 @@ impl WorkspaceView {
     }
 
     fn resolve_agent_composer_target_pane(&self, cx: &App) -> Option<PaneId> {
-        self.win
-            .control_plane
-            .timeline_filter_pane
-            .filter(|pid| self.tree(cx).contains_pane(*pid))
+        self.agent_page_pane(cx)
+            .or_else(|| {
+                self.win
+                    .control_plane
+                    .timeline_filter_pane
+                    .filter(|pid| self.tree(cx).contains_pane(*pid))
+            })
             .or_else(|| {
                 self.tree(cx)
                     .active_pane()
@@ -2324,6 +2340,8 @@ impl WorkspaceView {
         {
             self.clear_agent_composer();
         }
+        // Brings back what was set aside for this terminal.
+        self.move_agent_draft(Some(target));
         self.win.agent_peer_filter_focused = false;
         // `Enter` is the composer's from here, also after it loses focus on its own.
         self.win.agent_peer_cursor = None;
@@ -3098,8 +3116,9 @@ impl WorkspaceView {
             if trigger == JumpTrigger::Enter {
                 self.win.enter_repeat_guard.arm(Instant::now());
             }
+            let name = self.session_name_in(pane_id, cx);
             self.win.peer_notice = Some(PeerNotice {
-                text: "That pane has closed".into(),
+                text: naming(name, "That pane has closed").into(),
                 expiry: None,
             });
             self.shared.read(cx).daemon.list_mthop_peers();
@@ -3199,7 +3218,7 @@ impl WorkspaceView {
     fn find_unheard_resume(&mut self, cx: &mut App) {
         if self.shared.read(cx).daemon.accepts_pane_ops() {
             self.shared.read(cx).daemon.list_panes();
-            self.say_about_resume("Reconnected while resuming: a tab appears if it opened", cx);
+            self.say_about_resume(RECONNECTED_RESUMING, cx);
         } else {
             self.shared
                 .update(cx, |shared, _| shared.resume_unheard = true);
@@ -3238,7 +3257,7 @@ impl WorkspaceView {
     /// only if the person is still there.
     fn show_resumed(
         &mut self,
-        asked: PersonAt,
+        PendingResume { key, asked, .. }: PendingResume,
         pane_id: PaneId,
         pane: ResumedPane,
         window: &mut Window,
@@ -3258,12 +3277,17 @@ impl WorkspaceView {
             let summary = match pane {
                 ResumedPane::Listed(summary) => summary,
                 ResumedPane::Gone => {
-                    self.say_about_resume("That pane has closed", cx);
+                    let name = self.session_name(key, cx);
+                    self.say_about_resume(naming(name, "That pane has closed"), cx);
                     return;
                 }
                 ResumedPane::Unlisted | ResumedPane::Lost => {
                     self.shared.read(cx).daemon.list_panes();
-                    self.say_about_resume("Could not look up the resumed terminal", cx);
+                    let name = self.session_name(key, cx);
+                    self.say_about_resume(
+                        naming(name, "Could not look up the resumed terminal"),
+                        cx,
+                    );
                     return;
                 }
             };
@@ -6060,7 +6084,7 @@ impl WorkspaceView {
             }
         }
 
-        if in_agent_view && self.handle_agents_page_key(&event.keystroke, cx) {
+        if in_agent_view && self.handle_agents_page_key(event, window, cx) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -6636,6 +6660,7 @@ impl WorkspaceView {
                         ),
                         badge: self.pane_badge(pane_id, cx),
                         cursor_state: pane_status_to_cursor_state(status),
+                        workspace: SharedString::from(shared.sanitize(&project.name)),
                         has_hook_capability: self.pane_has_hook_capability(pane_id, cx),
                         is_active_pane: active_pane == Some(pane_id),
                         is_timeline_filtered: timeline_filter_pane == Some(pane_id),
@@ -6655,7 +6680,8 @@ impl WorkspaceView {
 
         let redactor_available = self.redactor.is_some();
         // The held timeline is the whole one while the windows filter differently.
-        let filter = self.win.control_plane.timeline_filter_pane;
+        let page_pane = self.agent_page_pane(cx);
+        let filter = page_pane.or(self.win.control_plane.timeline_filter_pane);
         let timeline: Vec<AgentTimelineItem> = shared
             .control_plane
             .timeline
@@ -6729,6 +6755,11 @@ impl WorkspaceView {
         AgentViewModel {
             page: self.win.agents_page,
             page_from: self.win.agents_page_from,
+            page_counts: page_pane
+                .map(|pane| self.agent_page_counts(pane, cx))
+                .unwrap_or_default(),
+            row_cursor: self.win.agent_row_cursor,
+            row_view: self.win.agent_row_view.clone(),
             approval_level: shared.daemon.approval_level_in_force(),
             total_panes: sessions.len(),
             total_peers: peers.len(),
@@ -7485,12 +7516,12 @@ impl WorkspaceView {
                     });
                 })
             },
-            on_show_terminal_activity: {
+            on_show_terminal: {
                 let view = view.clone();
                 Rc::new(move |pane_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.show_terminal_activity(pane_id, cx);
+                        this.show_terminal_page(pane_id, cx);
                         cx.notify();
                     });
                 })
@@ -7622,9 +7653,10 @@ impl WorkspaceView {
             },
             on_dismiss_peer_notice: {
                 let view = view.clone();
+                let shown = self.peer_list_notice();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.win.peer_notice = None;
+                        this.dismiss_peer_notice(shown.as_ref());
                         cx.notify();
                     });
                 })
@@ -7665,6 +7697,7 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_hook_pane_labels(cx);
+        self.sync_agent_page(cx);
         self.sync_exact_command(cx);
         self.sync_resume_commands(cx);
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
@@ -9355,6 +9388,15 @@ impl Render for WorkspaceView {
 
 const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect first.";
 const STILL_RESUMING: &str = "Still resuming: the tab appears when ready";
+const RECONNECTED_RESUMING: &str = "Reconnected while resuming: a tab appears if it opened";
+
+/// What went wrong with a resume, after the session's name when one is known.
+fn naming(name: Option<SharedString>, reason: &str) -> String {
+    match name {
+        Some(name) => format!("{name}: {reason}"),
+        None => reason.to_owned(),
+    }
+}
 
 /// What becomes of the composer draft's terminal after the terminals or the selection changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
