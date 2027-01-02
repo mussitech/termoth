@@ -614,6 +614,9 @@ pub fn look_at_bundle(bundle: &Path) -> Option<BundleLook> {
     })
 }
 
+/// How long the helper waits for this process to end before it gives up, as its script counts.
+pub const RELAUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Opens `bundle` again once this process has ended, giving up if it has not after about 30 s. The
 /// paths are arguments, never part of the script, and of the app's environment only where the home,
 /// state and runtime folders are reaches it.

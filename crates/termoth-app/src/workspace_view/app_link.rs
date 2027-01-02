@@ -66,7 +66,8 @@ impl WorkspaceView {
                 keyless,
             } => {
                 if *home == self.win.key {
-                    self.show_placed(*keyless, window, cx);
+                    let keyless = self.reselect_dropped(cx).or(*keyless);
+                    self.show_placed(keyless, window, cx);
                 }
             }
             ModelEvent::Show { window: home, pane } => {

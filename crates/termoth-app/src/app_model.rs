@@ -155,6 +155,8 @@ pub struct AppModel {
     saver: Option<Rc<UiStateSaver>>,
     /// The layout as read when the app started.
     opened: PersistedUiState,
+    /// The saved windows no window has taken yet, the front one last.
+    unclaimed: Vec<PersistedWindow>,
     choices: Choices,
     /// Whether a window has told what it shows.
     joined: bool,
@@ -229,9 +231,16 @@ impl AppModel {
                 None
             }
         };
+        let mut windows = windows::Windows::default();
+        let mut unclaimed = opened.windows.clone();
+        unclaimed.sort_by_key(|window| std::cmp::Reverse(window.order));
+        for window in &unclaimed {
+            windows.reserve(window.id);
+        }
         Self {
             saver: saver.map(Rc::new),
             opened,
+            unclaimed,
             choices,
             joined: false,
             redactor,
@@ -239,7 +248,7 @@ impl AppModel {
             daemon,
             live: live::Live::default(),
             update,
-            windows: windows::Windows::default(),
+            windows,
             connected: None,
         }
     }
@@ -285,8 +294,25 @@ impl AppModel {
         shared
     }
 
-    pub(crate) fn open_window(&mut self, address: WindowAddress) -> WindowKey {
-        self.windows.open(address)
+    /// A new window, with the saved one it brings back: the front one of those left.
+    pub(crate) fn open_window(
+        &mut self,
+        address: WindowAddress,
+    ) -> (WindowKey, Option<PersistedWindow>) {
+        let Some(saved) = self.unclaimed.pop() else {
+            return (self.windows.open(address), None);
+        };
+        (self.windows.restore(address, &saved), Some(saved))
+    }
+
+    /// The saved window the next window to open brings back.
+    pub(crate) fn next_restored(&self) -> Option<&PersistedWindow> {
+        self.unclaimed.last()
+    }
+
+    /// The saved workspaces are in windows now: a later window brings nothing back.
+    pub(crate) fn forget_unclaimed(&mut self) {
+        self.unclaimed.clear();
     }
 
     pub(crate) fn close_window(&mut self, key: WindowKey) {

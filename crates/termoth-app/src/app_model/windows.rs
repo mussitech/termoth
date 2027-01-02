@@ -9,6 +9,9 @@ use termoth_ui::layout::{ProjectId, ProjectState, WorkspaceTree};
 
 use crate::state_persist::PersistedWindow;
 
+/// Restored windows count as used before any that is used now.
+const RESTORED: u64 = 1 << 32;
+
 /// One window, for the life of the process: never given out again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowKey(u64);
@@ -43,6 +46,8 @@ pub enum Audience {
 #[derive(Debug)]
 struct WindowEntry<A> {
     key: WindowKey,
+    /// What names it in the layout file.
+    saved: u32,
     /// Where it is reached.
     address: A,
     /// Its workspaces, tabs and splits. Shared only with who is reading it: a change made while
@@ -64,6 +69,8 @@ pub struct Windows<A> {
     open: Vec<WindowEntry<A>>,
     last: u64,
     activations: u64,
+    /// The highest id of the layout file taken.
+    last_saved: u32,
     /// Workspaces of windows that went without closing them. Still saved while others are open.
     left: Vec<Rc<WorkspaceTree>>,
 }
@@ -74,6 +81,7 @@ impl<A> Default for Windows<A> {
             open: Vec::new(),
             last: 0,
             activations: 0,
+            last_saved: 0,
             left: Vec::new(),
         }
     }
@@ -81,23 +89,46 @@ impl<A> Default for Windows<A> {
 
 impl<A> Windows<A> {
     pub fn open(&mut self, address: A) -> WindowKey {
-        self.last = self.last.saturating_add(1);
-        let key = WindowKey(self.last);
-        self.open.push(WindowEntry {
-            key,
-            address,
-            tree: Rc::new(WorkspaceTree::new()),
-            last_active: 0,
-            place: None,
-        });
+        self.last_saved = self.last_saved.saturating_add(1);
+        let key = self.add(address, self.last_saved);
         // A window opens in front.
         self.activated(key);
         key
     }
 
+    /// Opens the window the layout file holds as `entry`: under its id, and behind the windows
+    /// used since, as far from the front as it was.
+    pub fn restore(&mut self, address: A, entry: &PersistedWindow) -> WindowKey {
+        self.reserve(entry.id);
+        let key = self.add(address, entry.id);
+        if let Some(opened) = self.open.last_mut() {
+            opened.last_active = RESTORED.saturating_sub(entry.order.into());
+        }
+        key
+    }
+
+    fn add(&mut self, address: A, saved: u32) -> WindowKey {
+        self.last = self.last.saturating_add(1);
+        let key = WindowKey(self.last);
+        self.open.push(WindowEntry {
+            key,
+            saved,
+            address,
+            tree: Rc::new(WorkspaceTree::new()),
+            last_active: 0,
+            place: None,
+        });
+        key
+    }
+
+    /// No window that is not restored takes `id` or one below it.
+    pub fn reserve(&mut self, id: u32) {
+        self.last_saved = self.last_saved.max(id);
+    }
+
     /// The window `key` came to the front.
     pub fn activated(&mut self, key: WindowKey) {
-        let next = self.activations.saturating_add(1);
+        let next = self.activations.max(RESTORED).saturating_add(1);
         if let Some(entry) = self.open.iter_mut().find(|entry| entry.key == key) {
             entry.last_active = next;
             self.activations = next;
@@ -105,10 +136,11 @@ impl<A> Windows<A> {
     }
 
     /// Takes where the window `key` is. `true` when it differs from where it was.
-    pub fn set_place(&mut self, key: WindowKey, place: PersistedWindow) -> bool {
+    pub fn set_place(&mut self, key: WindowKey, mut place: PersistedWindow) -> bool {
         let Some(entry) = self.open.iter_mut().find(|entry| entry.key == key) else {
             return false;
         };
+        place.id = entry.saved;
         let moved = entry.place.as_ref().is_some_and(|was| *was != place);
         entry.place = Some(place);
         moved
@@ -177,10 +209,10 @@ impl<A> Windows<A> {
         self.left.clear();
     }
 
-    /// What names the window `key` in the layout file.
+    /// What names the window `key` in the layout file; `None` once it is closed.
     #[must_use]
-    pub fn saved_id(key: WindowKey) -> u32 {
-        u32::try_from(key.0).unwrap_or(u32::MAX)
+    pub fn saved_id(&self, key: WindowKey) -> Option<u32> {
+        self.entry(key).map(|entry| entry.saved)
     }
 
     /// Each tree the layout file holds: the open windows in the order they opened, then what
@@ -192,7 +224,7 @@ impl<A> Windows<A> {
             u32::try_from(before.count()).unwrap_or(u32::MAX)
         };
         let open = self.open.iter().map(|entry| {
-            let slot = (Self::saved_id(entry.key), place(entry));
+            let slot = (entry.saved, place(entry));
             (Some(slot), Rc::clone(&entry.tree))
         });
         let left = self.left.iter().map(|tree| (None, self.without_held(tree)));
@@ -399,5 +431,25 @@ mod tests {
         assert_eq!(held(&windows), [2, 1]);
         windows.close(second);
         assert!(held(&windows).is_empty());
+    }
+
+    #[test]
+    fn a_restored_window_keeps_its_id_and_its_order_of_use() {
+        let saved = |id, order| PersistedWindow {
+            id,
+            order,
+            ..PersistedWindow::default()
+        };
+        let mut windows = Windows::default();
+        windows.reserve(9);
+        // Opened front first, and still the one in front afterwards.
+        let front = windows.restore((), &saved(5, 0));
+        let back = windows.restore((), &saved(9, 1));
+        assert_eq!(windows.last_active(), Some(front));
+        assert_eq!(windows.saved_id(back), Some(9));
+        // One that brings nothing back takes no saved window's id, and is in front.
+        let new = windows.open(());
+        assert_eq!(windows.saved_id(new), Some(10));
+        assert_eq!(windows.last_active(), Some(new));
     }
 }

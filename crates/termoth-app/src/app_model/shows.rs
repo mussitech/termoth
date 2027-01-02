@@ -78,11 +78,9 @@ pub(crate) trait ShowsChoices: Sized + 'static {
             return;
         }
         let fields = self.choice_fields(cx);
-        // A border being dragged here is published when it is let go.
+        // A border being dragged here is published when it is let go, and it alone.
         let dragging = fields.panels.dragged().is_some();
-        if !dragging {
-            fields.panels.widths = choices.panels;
-        }
+        fields.panels.take(choices.panels);
         *fields.forget_age = choices.forget_age;
         *fields.reduced_motion = choices.reduced_motion;
         *fields.system_motion = choices.system_motion;
@@ -94,7 +92,7 @@ pub(crate) trait ShowsChoices: Sized + 'static {
         *fields.clipboard_write = choices.clipboard_write;
         self.apply_choices(&mine, &choices, cx);
         let mut now = self.shown_choices(cx);
-        // The dragged width is not told yet.
+        // The dragged width is not told yet; the others are as taken.
         if dragging {
             now.panels = choices.panels;
         }

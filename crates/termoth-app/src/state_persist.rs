@@ -395,7 +395,6 @@ impl PersistedUiState {
         let workspaces = workspace
             .projects()
             .iter()
-            .take(MAX_PERSISTED_WORKSPACES)
             .map(|project| {
                 let name = sanitize_persisted_label(redactor, &project.name);
                 let root_path = sanitize_display_text_opt(
@@ -901,16 +900,33 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
 /// [`save_ui_state`], returning the bytes now in the file.
 fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
     let redactor = shared_redactor()?;
-    let payload = encode_ui_state(state.clone().normalized_with_redactor(redactor))?;
+    let (payload, _) = encode_ui_state(state.clone().normalized_with_redactor(redactor))?;
 
     write_private_file(path, &payload)?;
     Ok(payload)
 }
 
-/// The bytes of the file. The window layout is given up before a save is refused.
-fn encode_ui_state(mut state: PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
+/// What the person is told of the limits of the file, which hold for all windows together.
+fn over_limit(state: &PersistedUiState) -> Option<&'static str> {
+    if state.workspaces.len() > MAX_PERSISTED_WORKSPACES {
+        return Some("Not all workspaces are saved: the limit is 128");
+    }
+    match encode_ui_state(state.clone().normalized()) {
+        Ok((_, false)) => None,
+        Ok((_, true)) => Some("Window places are not saved: layout too large"),
+        Err(StatePersistError::FileTooLarge { .. }) => {
+            Some("Tabs are not being saved: layout too large")
+        }
+        Err(_) => None,
+    }
+}
+
+/// The bytes of the file, and whether the window layout was given up, which is done before a
+/// save is refused.
+fn encode_ui_state(mut state: PersistedUiState) -> Result<(Vec<u8>, bool), StatePersistError> {
     let mut payload = serde_json::to_vec_pretty(&state)?;
-    if payload.len() > MAX_UI_STATE_BYTES && !state.windows.is_empty() {
+    let gives_up = payload.len() > MAX_UI_STATE_BYTES && !state.windows.is_empty();
+    if gives_up {
         state.drop_windows();
         payload = serde_json::to_vec_pretty(&state)?;
     }
@@ -919,7 +935,7 @@ fn encode_ui_state(mut state: PersistedUiState) -> Result<Vec<u8>, StatePersistE
             max: MAX_UI_STATE_BYTES,
         });
     }
-    Ok(payload)
+    Ok((payload, gives_up))
 }
 
 /// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
@@ -1106,6 +1122,8 @@ struct SaverState {
     stopped: bool,
     /// Why the file is being left alone instead of saved over.
     hold: Option<set_aside::Hold>,
+    /// What the last write left out, or why it wrote nothing.
+    over_limit: Option<&'static str>,
     /// An earlier layout kept under this name when a hold ended, until the person is told.
     kept: Option<PathBuf>,
     /// The worker thread has not finished yet.
@@ -1267,7 +1285,8 @@ impl UiStateSaver {
     /// What to tell the person while the layout is not being saved.
     #[must_use]
     pub fn hold_notice(&self) -> Option<&'static str> {
-        lock(&self.shared.state).hold.map(set_aside::Hold::notice)
+        let state = lock(&self.shared.state);
+        state.hold.map(set_aside::Hold::notice).or(state.over_limit)
     }
 
     /// What to tell the person, once, when saving went on after an earlier layout was kept.
@@ -1549,6 +1568,8 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
             return;
         }
     }
+    let left_out = over_limit(&state);
+    lock(&shared.state).over_limit = left_out;
     match write_state_file(path, &state) {
         Ok(written) => {
             *file = Some(written);
@@ -2220,8 +2241,25 @@ mod tests {
             });
         }
         assert!(size(&windowed)? > MAX_UI_STATE_BYTES);
-        let written: PersistedUiState = serde_json::from_slice(&encode_ui_state(windowed)?)?;
+        let written: PersistedUiState = serde_json::from_slice(&encode_ui_state(windowed)?.0)?;
         assert_eq!(written, state);
         Ok(())
+    }
+
+    #[test]
+    fn the_limit_on_workspaces_counts_every_window_and_is_said() {
+        let window = |count| PersistedUiState {
+            workspaces: vec![PersistedWorkspace::default(); count],
+            ..PersistedUiState::default()
+        };
+        let of = |first, second| {
+            let slots = [
+                (Some((1, 0)), window(first)),
+                (Some((2, 1)), window(second)),
+            ];
+            PersistedUiState::of_windows(slots.into())
+        };
+        assert_eq!(over_limit(&of(64, 64)), None);
+        assert!(over_limit(&of(64, 65)).is_some());
     }
 }

@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::WorkspaceView;
-use crate::app_model::{AppModel, Windows};
+use crate::app_model::AppModel;
 use crate::state_persist::PersistedWindow;
 use crate::window_frame::{self, Frame, FrameState, RememberedSpot, Screen, Spot};
 
@@ -106,8 +106,8 @@ impl WorkspaceView {
     /// Gives the model this window's place, and saves when it differs from the one it had.
     pub(super) fn keep_place(&self, cx: &mut Context<Self>) {
         let kept = self.win.place.spot.saved();
+        // The model names it.
         let record = PersistedWindow {
-            id: Windows::<()>::saved_id(self.win.key),
             frame: Some(kept.frame),
             state: kept.state,
             display: kept.display.clone(),
@@ -125,25 +125,30 @@ impl WorkspaceView {
     }
 }
 
-/// Opens the first window where the file says it was, on a screen there is now. Without a saved
-/// place, `options` stay as they are.
+/// Opens the next restored window where the file says it was, on a screen there is now. Without
+/// a saved place, `options` stay as they are.
 pub fn restore_window_place(options: &mut WindowOptions, cx: &mut App) {
     let model = AppModel::shared(cx);
-    let Some(saved) = model.read(cx).opened().front_window().cloned() else {
+    let app = model.read(cx);
+    let Some(saved) = app.next_restored().cloned() else {
         return;
     };
+    // Placed all together, the front one first, so that none is put on another.
+    let mut all = app.opened().windows.clone();
+    all.sort_by_key(|window| window.order);
     let Some(default_size) = options.window_bounds.map(|bounds| {
         let frame = frame_of(bounds.get_bounds());
         (frame.width, frame.height)
     }) else {
         return;
     };
-    if saved.frame.is_none() {
+    if saved.frame.is_none() && all.len() == 1 {
         return;
     }
     let (ids, screens): (Vec<DisplayId>, Vec<Screen>) = displays_now(cx).into_iter().unzip();
-    let placements = window_frame::place(&[saved], &screens, default_size);
-    let Some(placed) = placements.first() else {
+    let placements = window_frame::place(&all, &screens, default_size);
+    let mine = all.iter().position(|window| window.id == saved.id);
+    let Some(placed) = mine.and_then(|at| placements.get(at)) else {
         return;
     };
     let Frame {
