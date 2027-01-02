@@ -15,7 +15,9 @@ use gpui::{
     ListOffset, ListState, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size,
     StatefulInteractiveElement, Styled, div, ease_out_quint, list, px,
 };
-use termoth_protocol::{ApprovalRiskLevel, HookDetailKind, HookHistoryEntry, PaneId};
+use termoth_protocol::{
+    ApprovalDecider, ApprovalRiskLevel, HookDetailKind, HookHistoryEntry, PaneId,
+};
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
@@ -40,6 +42,10 @@ const DETAIL_MIN_HEIGHT: f32 = 80.0;
 const DETAIL_MAX_HEIGHT: f32 = 280.0;
 /// How far one `Shift` arrow moves the open detail.
 const DETAIL_SCROLL_STEP: f32 = 48.0;
+/// The decision and who took it.
+const DECISION_WIDTH: f32 = 112.0;
+/// Above and below the detail's text, outside what scrolls.
+const DETAIL_PADDING: f32 = 8.0;
 
 /// The decision the daemon stored for an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +397,8 @@ impl InspectorFocus {
 #[derive(Debug)]
 pub struct HookInspectorState {
     rows: Rc<Vec<Rc<InspectorRow>>>,
+    /// Who decided each approval, by event id.
+    deciders: Rc<HashMap<u64, ApprovalDecider>>,
     visible: Rc<Vec<usize>>,
     /// Titles of the open panes that the rows name.
     pane_labels: Rc<HashMap<PaneId, SharedString>>,
@@ -411,6 +419,7 @@ impl Default for HookInspectorState {
     fn default() -> Self {
         Self {
             rows: Rc::default(),
+            deciders: Rc::default(),
             visible: Rc::default(),
             pane_labels: Rc::default(),
             named_panes: BTreeSet::new(),
@@ -522,6 +531,13 @@ impl HookInspectorState {
         let kept = |id: &u64| self.rows.iter().any(|row| row.id == *id);
         self.selected = self.selected.filter(kept);
         self.expanded = self.expanded.filter(kept);
+    }
+
+    /// Takes who decided the approvals, as read with the history.
+    pub fn set_decisions(&mut self, decisions: &HashMap<u64, ApprovalDecider>) {
+        if *self.deciders != *decisions {
+            self.deciders = Rc::new(decisions.clone());
+        }
     }
 
     /// Takes the current pane titles, which the text filter also searches.
@@ -979,7 +995,7 @@ fn table_line(columns: Columns, cells: Cells) -> gpui::Div {
     if columns.risk {
         line = line.child(fixed(56.0, cells.risk));
     }
-    line = line.child(fixed(84.0, cells.decision));
+    line = line.child(fixed(DECISION_WIDTH, cells.decision));
     if columns.wait {
         line = line.child(fixed(64.0, cells.wait).text_right());
     }
@@ -1138,7 +1154,7 @@ fn render_filter_bar(
 
 /// The stored text under a heading that says what it is: only a command is shown as one.
 fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let (metric_font, metric_size, _) = mono_metric_font(theme);
     if row.detail.is_empty() {
         return div()
             .text_color(theme.colors.apagado)
@@ -1156,10 +1172,10 @@ fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
     if mono {
         text = text
             .font(metric_font)
-            .text_size(metric_size)
-            .line_height(metric_lh);
+            // The detail's own line height keeps every line on one grid.
+            .text_size(metric_size);
     }
-    let mut kept = div().flex().flex_col().gap(px(2.0)).child(heading);
+    let mut kept = div().flex().flex_col().child(heading);
     // The hook sends a description or a path as one line; say so, or it reads as what was run.
     // Not of a command: its line breaks are kept, though an older hook, which the event does not
     // tell apart, sent it as one line too.
@@ -1172,6 +1188,7 @@ fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
 fn render_detail(
     theme: &TermothTheme,
     row: &InspectorRow,
+    decided_by: Option<ApprovalDecider>,
     pane: &PaneRef,
     scroll: &ScrollHandle,
     max_height: f32,
@@ -1187,6 +1204,17 @@ fn render_detail(
             decision.label()
         ),
     };
+    // Said first, so that it is read without scrolling.
+    let decided = decided_by.map(|by| {
+        let automatic = matches!(
+            by,
+            ApprovalDecider::ReadOnlyCommand | ApprovalDecider::FullAutomation
+        );
+        let how = if automatic { " (automatic)" } else { "" };
+        div()
+            .text_color(theme.colors.texto)
+            .child(format!("Decided by: {}{how}", by.label()))
+    });
     let exit = row
         .exit_code
         .map_or_else(String::new, |code| format!(" · Exit code {code}"));
@@ -1220,7 +1248,8 @@ fn render_detail(
     let mut body = div()
         .id("hook-inspector-detail")
         .w_full()
-        .max_h(px(max_height))
+        // Whole lines, so that none is cut in half.
+        .max_h(line_height * ((px(max_height - 2.0 * DETAIL_PADDING) / line_height).floor()))
         .overflow_y_scroll()
         .track_scroll(scroll)
         // The list under it scrolls only once the detail is at its end.
@@ -1241,21 +1270,20 @@ fn render_detail(
                 }
             }
         })
-        .px(px(12.0))
-        .py(px(8.0))
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .bg(theme.colors.noite)
         .font(cap_font)
         .text_size(size)
         .line_height(line_height)
         .text_color(theme.colors.apagado)
+        .children(decided)
         .child(render_kept_text(theme, row))
         .child(facts)
         .child(decision)
         .child(
             div()
+                .h(line_height * 2.0)
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1266,7 +1294,24 @@ fn render_detail(
     if let Some(note) = pane.note {
         body = body.child(note);
     }
-    body.into_any_element()
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(DETAIL_PADDING))
+        .bg(theme.colors.noite)
+        .child(body)
+        .into_any_element()
+}
+
+/// Who decided, in the few letters a row has room for.
+fn decided_tag(by: ApprovalDecider) -> &'static str {
+    match by {
+        ApprovalDecider::Person => "you",
+        ApprovalDecider::ReadOnlyCommand | ApprovalDecider::FullAutomation => "auto",
+        ApprovalDecider::AgentInPane(_) => "agent",
+        ApprovalDecider::CommandLine => "CLI",
+        ApprovalDecider::UnknownCaller => "?",
+    }
 }
 
 /// How a row's pane is named, and the pane it links to if that is still open.
@@ -1340,6 +1385,7 @@ fn render_table(
 ) -> AnyElement {
     let state = model.state;
     let rows = Rc::clone(&state.rows);
+    let deciders = Rc::clone(&state.deciders);
     let visible = Rc::clone(&state.visible);
     let labels = Rc::clone(&state.pane_labels);
     let instance = state.instance;
@@ -1416,9 +1462,13 @@ fn render_table(
         } else {
             row.decision.ink(theme)
         };
+        // A person's decision reads apart from an automatic one.
         let decision = div().text_color(decision_ink).child(match row.decision {
-            Decision::None => NOT_RECORDED,
-            decision => decision.label(),
+            Decision::None => SharedString::from(NOT_RECORDED),
+            decision => match deciders.get(&id) {
+                Some(by) => format!("{} · {}", decision.label(), decided_tag(*by)).into(),
+                None => decision.label().into(),
+            },
         });
         let hover = theme.colors.papel.alpha(0.06);
         let on_toggle = Rc::clone(&on_toggle);
@@ -1469,6 +1519,7 @@ fn render_table(
             item = item.child(render_detail(
                 theme,
                 row,
+                deciders.get(&row.id).copied(),
                 &pane,
                 &detail_scroll,
                 detail_height,

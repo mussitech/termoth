@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use termoth_store::{
-    ApprovalOutcome as StoreApprovalOutcome, HookEventQuery, HookEventRecord, NewApprovalRecord,
-    NewCommandBlock, NewHookEventRecord, NewNotification, NewPane, NewProject,
+    ApprovalOutcome as StoreApprovalOutcome, Decider, HookEventQuery, HookEventRecord,
+    NewApprovalRecord, NewCommandBlock, NewHookEventRecord, NewNotification, NewPane, NewProject,
     NewTimelineEventRecord, NewWorkspace, PaneStatus as StorePaneStatus, RowId, Store, StoreError,
     TimelineEventRecord, default_db_path,
 };
@@ -81,7 +81,12 @@ enum StoreOp {
         outcome: StoreApprovalOutcome,
         resolved_at_ms: u64,
         decided_at: Instant,
+        decider: Option<Decider>,
         reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    ListDeciders {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<(u64, Decider)>, StoreError>>,
     },
     InsertTimelineEvent {
         record: NewTimelineEventRecord,
@@ -306,6 +311,22 @@ impl StoreHandle {
         res.map_err(DaemonError::Store)
     }
 
+    pub(crate) async fn list_deciders(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(u64, Decider)>, DaemonError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(StoreOp::ListDeciders {
+                limit,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| DaemonError::InternalClosed)?;
+        let res = reply_rx.await.map_err(|_| DaemonError::InternalClosed)?;
+        res.map_err(DaemonError::Store)
+    }
+
     /// Drops the text held for an approval that will never be resolved. A full queue skips it:
     /// [`MAX_LIVE_PENDING`] still bounds the map.
     pub(crate) fn forget_wait(&self, approval_id: u64) {
@@ -329,6 +350,25 @@ impl StoreHandle {
         outcome: StoreApprovalOutcome,
         resolved_at_ms: u64,
     ) -> Result<bool, DaemonError> {
+        self.resolve_approval_decided(
+            approval_id,
+            expected_payload_sha256,
+            outcome,
+            resolved_at_ms,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::resolve_approval_cas`] that also keeps who decided.
+    pub(crate) async fn resolve_approval_decided(
+        &self,
+        approval_id: u64,
+        expected_payload_sha256: [u8; 32],
+        outcome: StoreApprovalOutcome,
+        resolved_at_ms: u64,
+        decider: Option<Decider>,
+    ) -> Result<bool, DaemonError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(StoreOp::ResolveApprovalCas {
@@ -337,6 +377,7 @@ impl StoreHandle {
                 outcome,
                 resolved_at_ms,
                 decided_at: Instant::now(),
+                decider,
                 reply: reply_tx,
             })
             .await
@@ -588,6 +629,7 @@ fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
             outcome,
             resolved_at_ms,
             decided_at,
+            decider,
             reply,
         } => {
             let waited_ms = state.pending_waits.get(&approval_id).and_then(|wait| {
@@ -614,6 +656,15 @@ fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
                             "failed to record approval hook event"
                         );
                     }
+                    if let (Some(seq), Some(decider)) = (commit.event_seq, decider)
+                        && let Err(err) = store.record_decider(seq, decider)
+                    {
+                        tracing::warn!(
+                            approval_id,
+                            error = %sanitize_ipc_error_message(&DaemonError::Store(err)),
+                            "failed to record who decided an approval"
+                        );
+                    }
                     if let Some(seq) = commit.event_seq
                         && let Some(wait) = state.pending_waits.remove(&approval_id)
                     {
@@ -626,6 +677,9 @@ fn execute_store_op(store: &Store, state: &mut WorkerState, op: StoreOp) {
                 state.pending_waits.remove(&approval_id);
             }
             let _ = reply.send(res);
+        }
+        StoreOp::ListDeciders { limit, reply } => {
+            let _ = reply.send(store.list_deciders(limit));
         }
         StoreOp::InsertTimelineEvent { record, reply } => {
             let res = store.insert_timeline_event(&record);

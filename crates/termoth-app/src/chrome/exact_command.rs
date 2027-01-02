@@ -27,6 +27,8 @@ const MIN_HEIGHT_PX: f32 = 132.0;
 const MAX_HEIGHT_PX: f32 = 280.0;
 /// Window height left to the rest of the card and the modal around it.
 const HEIGHT_KEPT_FOR_CARD_PX: f32 = 300.0;
+/// Below this the open card takes the room of what only repeats or explains.
+const SHORT_WINDOW_PX: f32 = 560.0;
 const STATUS_LINE_PX: f32 = 14.0;
 const BORDER_PX: f32 = 1.0;
 const PADDING_PX: f32 = 8.0;
@@ -36,6 +38,12 @@ const GAP_PX: f32 = 4.0;
 const SIDES_PX: f32 = 18.0;
 const NUMBER_GUTTER_PX: f32 = 34.0;
 const GUTTER_GAP_PX: f32 = 6.0;
+
+/// Whether the command needs the room more than the rest of the card does.
+#[must_use]
+pub(crate) fn short_window(height: f32) -> bool {
+    height < SHORT_WINDOW_PX
+}
 
 /// Draws `content` for the card open on `surface`, inside the scrolling `list`.
 pub(crate) fn render_exact_command_block(
@@ -255,7 +263,10 @@ fn chrome_height(lines: &ExactLines, window: &Window) -> f32 {
     } else {
         0.0
     };
-    frame_height(window) + notice + 2.0 * snapped(window, STATUS_LINE_PX)
+    // A short window says what is out of view once, under the rows.
+    let short = short_window(f32::from(window.viewport_size().height));
+    let status_lines = if short { 1.0 } else { 2.0 };
+    frame_height(window) + notice + status_lines * snapped(window, STATUS_LINE_PX)
 }
 
 fn wrapped_rows(
@@ -308,6 +319,11 @@ fn block_height(
     let height = wanted.clamp(MIN_HEIGHT_PX, most);
     // Zero until the list was drawn once.
     let list_height = f32::from(list.bounds().size.height);
+    let short = short_window(f32::from(window.viewport_size().height));
+    if short && list_height > 0.0 && matches!(content, ExactContent::Ready(_)) {
+        // All of the list.
+        return wanted.min(list_height).max(least);
+    }
     if list_height > 0.0 && list_height < MIN_HEIGHT_PX {
         height.min(list_height.max(least))
     } else {
@@ -468,7 +484,7 @@ impl Element for ExactBlock {
             )
         } else if hidden > 0 {
             (
-                format!("{hidden} more {unit} below, scroll to read · PgDn"),
+                format!("▼ {hidden} more {unit} below, scroll to read · PgDn"),
                 style.warning,
             )
         } else if rows.len() > shown {
@@ -528,6 +544,7 @@ impl Element for ExactBlock {
         .h(px(viewport))
         .flex_shrink_0();
 
+        let short = short_window(f32::from(window.viewport_size().height));
         let mut block = block
             .child(
                 style
@@ -535,7 +552,7 @@ impl Element for ExactBlock {
                     .h(status_height)
                     .truncate(),
             )
-            .child(scroll_status())
+            .children((!short).then(scroll_status))
             .child(div().h(px(GAP_PX)).flex_shrink_0())
             .child(list);
         if longer {

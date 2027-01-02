@@ -234,6 +234,12 @@ pub struct PreparedApproval {
 }
 
 impl PreparedApproval {
+    /// The rating the ask will be listed with.
+    #[must_use]
+    pub fn risk_level(&self) -> ApprovalRiskLevel {
+        self.risk_level
+    }
+
     /// Returns the sanitized `agent_kind` tag.
     #[must_use]
     pub fn agent_kind(&self) -> &str {

@@ -46,4 +46,5 @@ pub mod system;
 pub mod tab_recall;
 pub mod terminal_font;
 pub mod updates;
+pub mod window_frame;
 pub mod workspace_view;

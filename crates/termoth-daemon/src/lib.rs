@@ -19,6 +19,7 @@
 //!   blocks, OSC 9/777 notifications, and hook notices pass through `termoth-redact` before
 //!   persistence or broadcast.
 
+mod approval_policy;
 mod apps;
 mod client;
 mod control_plane;
@@ -37,12 +38,19 @@ mod pane_input;
 mod pane_mouse;
 mod pane_scroll;
 mod pane_start;
+mod patch_paths;
 mod peer_pane;
 mod program_turn;
+mod project;
+mod project_root;
+mod read_only;
+mod read_tools;
 mod scan_monitor;
+mod secret_names;
 mod server;
 mod settings;
 mod store_worker;
+mod worktrees;
 // Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly
 // isolated to `sys.rs`.
 #[allow(unsafe_code)]
@@ -58,8 +66,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ApprovalRequest, HookEventNotice, PaneId, PaneStatusUpdate,
-    PaneSummary, ProtocolError,
+    ApprovalId, ApprovalLevel, ApprovalOutcome, ApprovalRequest, HookEventNotice, PaneId,
+    PaneStatusUpdate, PaneSummary, ProtocolError,
 };
 use termoth_pty::{DEFAULT_GRACE_PERIOD_MS, PtyError};
 use termoth_redact::RedactError;
@@ -72,7 +80,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
-pub use client::{DaemonClient, DaemonEventStream, DaemonIdentity};
+pub use client::{ApprovalLevelInForce, DaemonClient, DaemonEventStream, DaemonIdentity};
 pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
     sanitize_ipc_error_message,
@@ -414,6 +422,7 @@ pub enum DaemonEvent {
         pane_id: PaneId,
         key_mode: KeyModeState,
     },
+    ApprovalLevelChanged(ApprovalLevel),
     PaneStatusUpdate(PaneStatusUpdate),
     PaneClosed {
         pane_id: PaneId,
@@ -455,6 +464,9 @@ impl fmt::Debug for DaemonEvent {
                 .field("pane_id", pane_id)
                 .field("key_mode", key_mode)
                 .finish(),
+            Self::ApprovalLevelChanged(level) => {
+                f.debug_tuple("ApprovalLevelChanged").field(level).finish()
+            }
             Self::PaneStatusUpdate(update) => f
                 .debug_struct("PaneStatusUpdate")
                 .field("pane_id", &update.pane_id)

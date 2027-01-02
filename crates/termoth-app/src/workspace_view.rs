@@ -4,7 +4,9 @@ mod close_stake;
 mod daemon_settings;
 mod deny_field;
 mod dismiss;
+mod feedback_expiry;
 mod find;
+mod followed_ask;
 mod held_keys;
 mod local_files;
 mod mthop_notice;
@@ -158,7 +160,7 @@ use crate::runtime::{
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
-    default_ui_state_path, layout_for_connection, load_ui_state_or_default,
+    default_ui_state_path, layout_for_connection,
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
@@ -459,6 +461,12 @@ struct DaemonNotice {
 struct FooterNotices {
     /// What a resume answered.
     resume: Option<String>,
+    /// Why the layout is not being saved.
+    layout: Option<&'static str>,
+    /// The reason closed with the `×`, not said again while it lasts.
+    layout_closed: Option<&'static str>,
+    /// Where an earlier layout went when saving went on.
+    kept: Option<String>,
     /// A resume is taking long; not true once it is answered.
     resume_slow: bool,
     /// Why a restart to update did not happen.
@@ -474,6 +482,21 @@ struct FooterNotices {
 }
 
 impl FooterNotices {
+    /// The `×`.
+    fn dismiss(&mut self) {
+        *self = Self {
+            layout_closed: self.layout.or(self.layout_closed),
+            ..Self::default()
+        };
+    }
+
+    /// Takes why the layout is not being saved; `true` when what is said changed.
+    fn layout_held(&mut self, held: Option<&'static str>) -> bool {
+        self.layout_closed = self.layout_closed.filter(|closed| held == Some(*closed));
+        let said = held.filter(|_| self.layout_closed.is_none());
+        std::mem::replace(&mut self.layout, said) != said
+    }
+
     /// A failed restart and a later error are both said.
     fn daemon_failed(&mut self, notice: DaemonNotice) {
         if notice.important {
@@ -504,6 +527,8 @@ impl FooterNotices {
 
     fn text(&self) -> Option<String> {
         let said = [
+            self.layout,
+            self.kept.as_deref(),
             self.resume.as_deref(),
             self.resume_slow.then_some(STILL_RESUMING),
             self.update.as_deref(),
@@ -617,6 +642,8 @@ pub struct WorkspaceView {
     /// A press went to a pane: the rest of its click sequence must not reach that terminal.
     swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
+    /// The key that decided an ask, whose repeats must not decide the next one.
+    decision_key: EnterRepeatGuard,
     arrow_down: ArrowDown,
     /// Whether `Cmd` was down at the latest change of the modifiers.
     command_down: bool,
@@ -760,6 +787,7 @@ impl WorkspaceView {
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.enter_repeat_guard.release_may_be_lost(Instant::now());
+            this.decision_key.release_may_be_lost(Instant::now());
             this.refresh_notification_choice(cx);
             this.notifications.set_front(window.is_window_active());
             if window.is_window_active() {
@@ -819,17 +847,7 @@ impl WorkspaceView {
         };
 
         let (persisted_ui, ui_state_saver) = match default_ui_state_path() {
-            Ok(path) => {
-                let loaded = load_ui_state_or_default(&path);
-                let saver = match UiStateSaver::spawn(path) {
-                    Ok(saver) => Some(saver),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to spawn background UI state saver");
-                        None
-                    }
-                };
-                (loaded, saver)
-            }
+            Ok(path) => UiStateSaver::open(path),
             Err(err) => {
                 tracing::debug!(error = %err, "UI state directory unavailable; running ephemeral");
                 (PersistedUiState::default(), None)
@@ -945,7 +963,7 @@ impl WorkspaceView {
                         let unsaved = view
                             .ui_state_saver
                             .as_ref()
-                            .is_some_and(UiStateSaver::has_unsaved);
+                            .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
                         if view.resume.poll_is_due() {
                             view.daemon.list_mthop_peers();
@@ -1014,6 +1032,7 @@ impl WorkspaceView {
             keyless_pane: None,
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
+            decision_key: EnterRepeatGuard::default(),
             arrow_down: ArrowDown::default(),
             command_down: false,
             waiting_seen_ms: HashMap::new(),
@@ -2889,6 +2908,7 @@ impl WorkspaceView {
             || self
                 .exact_view
                 .resized_within(ASKS_HUB_REORDER_ACTION_GUARD)
+            || self.followed_ask_unseen()
         {
             return;
         }
@@ -3054,6 +3074,8 @@ impl WorkspaceView {
                 &self.control_plane.hook_events,
                 self.control_plane.hook_instance,
             );
+            self.hook_inspector
+                .set_decisions(&self.control_plane.hook_deciders);
             self.sync_hook_pane_labels();
         }
     }
@@ -4104,6 +4126,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            DaemonUiEvent::ApprovalLevelSent => self.read_daemon_settings(),
             DaemonUiEvent::Connected {
                 existing_panes,
                 pane_tags,
@@ -4677,6 +4700,7 @@ impl WorkspaceView {
                     safe_reason,
                     Some(event_seq),
                 );
+                self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
                 self.prune_agent_view_expanded_ask();
                 self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
@@ -4830,6 +4854,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::HookHistorySnapshot {
                 update,
+                decisions,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -4847,6 +4872,7 @@ impl WorkspaceView {
                     self.daemon.reload_hook_events(Some(limit));
                     return;
                 }
+                self.control_plane.apply_decisions(decisions);
                 if self.control_plane.apply_hook_history(update) {
                     self.refresh_hook_inspector_rows();
                 }
@@ -4880,6 +4906,7 @@ impl WorkspaceView {
                     safe_reason,
                     event_seq,
                 );
+                self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
                 self.prune_agent_view_expanded_ask();
                 self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
@@ -6338,10 +6365,9 @@ impl WorkspaceView {
             return;
         }
 
-        if self
-            .enter_repeat_guard
-            .drops(key, event.is_held, Instant::now())
-        {
+        let now = Instant::now();
+        let closed_by_it = self.enter_repeat_guard.drops(key, event.is_held, now);
+        if self.decision_key.drops(key, event.is_held, now) || closed_by_it {
             cx.stop_propagation();
             return;
         }
@@ -6571,6 +6597,8 @@ impl WorkspaceView {
                         return;
                     }
                     "enter" => {
+                        self.decision_key
+                            .arm_decision(key, Instant::now(), cx.compositor_name());
                         if !event.is_held
                             && !mods.function
                             && !mods.control
@@ -6677,6 +6705,14 @@ impl WorkspaceView {
                             self.asks_hub_deny.shortcut(&key.to_ascii_lowercase())
                     {
                         let selected = self.control_plane.selected_ask().map(|a| a.ask_id.clone());
+                        if matches!(shortcut, HubShortcut::Approve | HubShortcut::Deny) {
+                            // Also when the decision is refused: a held key does not retry.
+                            self.decision_key.arm_decision(
+                                &key.to_ascii_lowercase(),
+                                Instant::now(),
+                                cx.compositor_name(),
+                            );
+                        }
                         match (shortcut, selected) {
                             (HubShortcut::Approve, Some(ask_id)) => {
                                 self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
@@ -7448,7 +7484,7 @@ impl WorkspaceView {
             expanded,
             exact: ask
                 .approval_id
-                .filter(|_| expanded && resolvable)
+                .filter(|_| resolvable)
                 .and_then(|id| self.exact_view.content(id).cloned()),
             question,
         }
@@ -7465,13 +7501,9 @@ impl WorkspaceView {
                     .as_deref()
                     .map(|raw| self.sanitize(raw))
                     .filter(|s| !s.trim().is_empty());
-                let message = match detail {
-                    Some(text) => SharedString::from(format!("{} · {text}", fb.approval_id)),
-                    None => SharedString::from(format!("{}", fb.approval_id)),
-                };
                 AsksHubFeedback {
                     kind: fb.kind,
-                    message,
+                    message: SharedString::from(detail.unwrap_or_default()),
                 }
             })
     }
@@ -7502,6 +7534,7 @@ impl WorkspaceView {
         };
 
         AsksHubModel {
+            level: self.daemon.approval_level_in_force(),
             open_generation: self.asks_hub_generation,
             total_count: self.control_plane.total_pending_asks(),
             blocking_count: self.control_plane.blocking_ask_count(),
@@ -9229,7 +9262,7 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.notices = FooterNotices::default();
+                        this.notices.dismiss();
                         cx.notify();
                     });
                 })
@@ -9815,7 +9848,8 @@ impl Render for WorkspaceView {
             .capture_key_down(cx.listener(Self::handle_key_down))
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 let key = event.keystroke.key.as_str();
-                this.enter_repeat_guard.released(key);
+                this.enter_repeat_guard.released(key, Instant::now());
+                this.decision_key.released(key, Instant::now());
                 this.arrow_down.released(key);
             }))
             // The card and hand of a link follow the modifier, also over a pane without focus.
@@ -9824,6 +9858,7 @@ impl Render for WorkspaceView {
                     // The release of a key let go while `Cmd` was down never comes.
                     if this.command_down && !event.modifiers.platform {
                         this.enter_repeat_guard.release_may_be_lost(Instant::now());
+                        this.decision_key.release_may_be_lost(Instant::now());
                         this.arrow_down.release_may_be_lost(Instant::now());
                     }
                     this.command_down = event.modifiers.platform;
@@ -9836,6 +9871,7 @@ impl Render for WorkspaceView {
             )
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.enter_repeat_guard.clicked();
+                this.decision_key.clicked();
             }))
             .child(count_presses())
             .child(pointer_tracker())
@@ -9900,6 +9936,17 @@ impl Render for WorkspaceView {
         if self.control_plane.asks_hub.open {
             let asks_model = self.build_asks_hub_model();
             let asks_actions = AsksHubActions {
+                on_open_level: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            // Settings shows under the pointer: a second click is not for it.
+                            this.swallow_repeat_clicks = true;
+                            this.close_asks_hub(window, cx);
+                            this.show_approval_level(window, cx);
+                        });
+                    })
+                },
                 on_dismiss: {
                     let view = view.clone();
                     Rc::new(move |window, cx| {
@@ -10023,6 +10070,7 @@ impl Render for WorkspaceView {
                     })
                 },
             };
+            self.show_followed_ask();
             root = root.child(render_asks_hub(
                 &theme,
                 &asks_model,

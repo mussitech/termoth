@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
     WeakEntity, Window, div, px,
 };
-use termoth_protocol::HookDetailKind;
+use termoth_protocol::{ApprovalLevel, HookDetailKind};
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
@@ -32,9 +32,13 @@ const COMPACT_BELOW: f32 = 600.0;
 pub(super) struct SettingsScreen {
     /// The row the keyboard is on; `None` while it is on the sections and the search.
     pub(super) focus: Option<SettingId>,
+    /// The choice the arrows are on in the focused row of choices.
+    pub(super) option_cursor: Option<usize>,
     pub(super) query: String,
     /// The search result the keyboard is on.
     pub(super) cursor: usize,
+    /// The approval level saved, as last read.
+    pub(super) approval_level: ApprovalLevel,
     pub(super) scroll: ScrollHandle,
     /// The row of sections of a narrow window.
     sections: ScrollHandle,
@@ -131,6 +135,18 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
+    /// Opens Settings on the approval level, for the level named elsewhere.
+    pub(super) fn show_approval_level(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some(hit) = search("approval level")
+            .into_iter()
+            .find(|hit| hit.setting == Some(SettingId::ApprovalLevel))
+        {
+            self.jump_to_setting(&hit, cx);
+        }
+        cx.notify();
+    }
+
     /// Opens Settings on About, for the application menu.
     pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
@@ -205,6 +221,7 @@ impl WorkspaceView {
     ) {
         self.settings.clear_search();
         self.settings.focus = None;
+        self.settings.option_cursor = None;
         self.settings.scroll = ScrollHandle::new();
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
@@ -253,6 +270,21 @@ impl WorkspaceView {
         }
     }
 
+    /// A click on a switch gives its row the keyboard.
+    fn focus_clicked_switch(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
+        let clicked = rows_of(self.control_plane.settings_section)
+            .filter(|setting| setting.kind == SettingKind::Switch)
+            .find(|setting| {
+                let state = self.setting_state(setting, cx);
+                state
+                    .options
+                    .iter()
+                    .any(|option| option.command.as_ref() == Some(command))
+            })
+            .map(|setting| setting.id);
+        self.settings.focus = clicked.or(self.settings.focus);
+    }
+
     pub(super) fn run_settings_command(
         &mut self,
         command: SettingsCommand,
@@ -269,6 +301,10 @@ impl WorkspaceView {
             }
             SettingsCommand::Daemon(command) => self.run_daemon_settings_command(command, cx),
             SettingsCommand::ForgetAge(age) => self.choose_forget_age(age),
+            SettingsCommand::ApprovalLevel(level) => self.choose_level(level, cx),
+            SettingsCommand::AskBeforeClosing(choice) => {
+                self.choose_ask_before_closing(choice, cx);
+            }
             SettingsCommand::PasteWarning(on) => self.set_paste_warning(on, cx),
             SettingsCommand::CopyOnSelect(on) => self.set_copy_on_select(on, cx),
             SettingsCommand::ClipboardWrite(on) => self.set_clipboard_write(on, cx),
@@ -287,6 +323,19 @@ impl WorkspaceView {
             .ui_state_saver
             .as_ref()
             .is_some_and(|saver| saver.retry_choices());
+        let held = self
+            .ui_state_saver
+            .as_ref()
+            .and_then(|saver| saver.hold_notice());
+        changed |= self.notices.layout_held(held);
+        if let Some(kept) = self
+            .ui_state_saver
+            .as_ref()
+            .and_then(|saver| saver.take_kept_notice())
+        {
+            self.notices.kept = Some(kept);
+            changed = true;
+        }
         // Reads files, so only while something waits.
         let waiting = |view: &Self| {
             (
@@ -303,6 +352,10 @@ impl WorkspaceView {
                 self.read_daemon_settings();
                 changed = true;
             }
+        }
+        if let Some(level) = self.daemon_unsaved.due_level() {
+            self.choose_level(level, cx);
+            changed |= self.daemon_unsaved.approval_level().is_none();
         }
         let was = self.update_checks_enabled();
         if self.update.switch.retry() {
@@ -476,6 +529,8 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |command, _, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.settings.option_cursor = None;
+                        this.focus_clicked_switch(&command, cx);
                         this.run_settings_command(command, cx);
                     });
                 })

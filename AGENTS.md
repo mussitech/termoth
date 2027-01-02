@@ -66,7 +66,7 @@ Every test must earn its maintenance cost:
 
 - **No command text on disk:** The daemon never writes text an agent or a shell sends (commands, paths, titles, reasons, tool input) to the database; it holds it in bounded memory only. Logs may hold a redacted folder path and Termoth's own socket and binary paths, never command text.
 - **Redaction first:** Any command, terminal excerpt, or diagnostic crossing an approval prompt, log, or export boundary passes through `termoth-redact`.
-  - One narrow exception: an approval's exact command may be held unredacted in daemon memory only, while the approval is open, and given only on an explicit request bound to its payload digest. It is never written to disk or logs and never broadcast. Any process of the same user can request it. The app holds it only in the memory of the open approval card, to draw it.
+  - One narrow exception: an approval's exact command may be held unredacted in daemon memory only, while the approval is open, and given only on an explicit request bound to its payload digest. It is never written to disk or logs and never broadcast. Any process of the same user can request it. The app holds it only in the memory of the open approval card, or of the selected Pending Asks card whose redacted text hides part of it, to draw it.
 - **CAS approvals:** Approval resolution must carry `expected_payload_sha256` so an approved action cannot be silently substituted before execution.
 - **OSC 52 read denied by default:** Untrusted terminal output must never read the host clipboard unless explicitly enabled by the user.
 - **Owner-only IPC:** Local sockets (`0600` in `0700` runtime dir) and Windows named pipes (current user SID DACL) are never world-readable or world-writable.

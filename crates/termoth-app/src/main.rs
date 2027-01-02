@@ -19,6 +19,7 @@ use gpui::{
 #[cfg(target_os = "macos")]
 use gpui::{KeyBinding, SystemMenuType, point};
 use termoth_app::runtime::TokioRuntimeGlobal;
+use termoth_app::window_frame::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use termoth_app::workspace_view::{WorkspaceView, request_quit};
 use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
@@ -27,8 +28,6 @@ const APP_ID: &str = "tech.mussi.termoth";
 const APP_NAME: &str = "Termoth";
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1220.0;
 const DEFAULT_WINDOW_HEIGHT_PX: f32 = 780.0;
-const MIN_WINDOW_WIDTH_PX: f32 = 640.0;
-const MIN_WINDOW_HEIGHT_PX: f32 = 420.0;
 
 macro_rules! define_app_action {
     ($name:ident, $action_name:literal) => {
@@ -190,7 +189,10 @@ fn build_window_options(cx: &App) -> WindowOptions {
         titlebar,
         app_owns_titlebar_drag: true,
         window_background: WindowBackgroundAppearance::Opaque,
-        window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
+        window_min_size: Some(size(
+            px(MIN_WINDOW_WIDTH.into()),
+            px(MIN_WINDOW_HEIGHT.into()),
+        )),
         window_decorations,
         app_id: Some(APP_ID.to_owned()),
         ..WindowOptions::default()

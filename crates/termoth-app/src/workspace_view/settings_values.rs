@@ -4,11 +4,13 @@ use std::fmt::Display;
 use std::path::Path;
 
 use gpui::{App, SharedString};
+use termoth_protocol::ApprovalLevel;
 use termoth_ui::MONO_FONT_FAMILY;
 
 use super::WorkspaceView;
 use super::new_terminals::shown_path;
 use super::terminal_font::found_fonts;
+use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::settings::registry::Setting;
@@ -162,6 +164,16 @@ impl WorkspaceView {
                     )
                 }
             }
+            SettingId::AskBeforeClosing => RowState {
+                problem: self.unsaved(Choice::AskBeforeClosing),
+                ..one_of(
+                    &AskBeforeClosing::ALL,
+                    self.ask_before_closing(),
+                    |choice| choice.label().into(),
+                    SettingsCommand::AskBeforeClosing,
+                )
+            },
+            SettingId::ApprovalLevel => self.approval_level_state(),
             SettingId::PasteWarning => RowState {
                 problem: self.unsaved(Choice::PasteWarning),
                 ..on_off(self.paste_warning(), SettingsCommand::PasteWarning)
@@ -405,6 +417,59 @@ impl WorkspaceView {
             ..on_off(notifications.on, |on| {
                 SettingsCommand::Attention(AttentionCommand::Notify(on))
             })
+        }
+    }
+
+    /// The chosen level, and whether the daemon is on it. Either way one line says so, so that
+    /// nothing moves.
+    fn approval_level_state(&self) -> RowState {
+        let chosen = self.settings.approval_level;
+        let in_force = self.daemon.approval_level_in_force();
+        let connected = matches!(self.daemon_state, DaemonConnectionState::Connected);
+        let differs: Option<SharedString> = match in_force {
+            _ if !connected => {
+                Some("Not in force: no daemon is connected. It is sent on connecting.".into())
+            }
+            Some(level) if level == chosen => None,
+            Some(level) => {
+                Some(format!("Not in force yet: the daemon is at {}.", level.label()).into())
+            }
+            None if self.daemon.daemon_has_no_levels() => Some(
+                "Not in force: this daemon is older and has no levels until it is restarted, \
+                 which closes every terminal."
+                    .into(),
+            ),
+            None => Some("The daemon has not said which level it is at yet.".into()),
+        };
+        let problem = if self.daemon.saves_settings() {
+            self.daemon_unsaved.approval_level().map(|unsaved| {
+                format!(
+                    "Could not save {}. Still {}; trying again.",
+                    unsaved.label(),
+                    chosen.label()
+                )
+                .into()
+            })
+        } else {
+            Some(format!("No folder to save to. Stays at {}.", chosen.label()).into())
+        };
+        let options = ApprovalLevel::ALL
+            .into_iter()
+            .map(|level| SettingOption {
+                detail: Some(level.summary().into()),
+                ..SettingOption::new(level.label(), SettingsCommand::ApprovalLevel(level))
+            })
+            .collect();
+        RowState {
+            options,
+            selected: ApprovalLevel::ALL.iter().position(|&level| level == chosen),
+            highlighted: self.settings.option_cursor,
+            info: differs
+                .is_none()
+                .then(|| "In force. Requests already waiting stay waiting.".into()),
+            warning: differs,
+            problem,
+            ..RowState::default()
         }
     }
 

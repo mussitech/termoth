@@ -23,13 +23,14 @@ use termoth_daemon::{
     detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice,
-    HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
-    MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
-    MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
-    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait,
-    PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    AgentReport, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalLevel,
+    ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory, HookHistoryEntry,
+    HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton, MouseInput, MthopBusState,
+    MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopQuota,
+    MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, MthopSessionAccount, PaneId,
+    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait, PendingAskSummary, ScrollTo,
+    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::layout::ProjectId;
@@ -408,6 +409,8 @@ pub enum DaemonUiEvent {
         waits: Vec<PaneWait>,
         connection_generation: u64,
     },
+    /// The daemon answered, or was given up on, about the approval level.
+    ApprovalLevelSent,
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
     /// Reply to [`DaemonBridge::find_in_pane`].
@@ -560,6 +563,8 @@ pub enum DaemonUiEvent {
     /// Persisted hook history returned by `termothd`: all of it, or what is new.
     HookHistorySnapshot {
         update: HookHistoryUpdate,
+        /// Who decided the approvals among the events.
+        decisions: Vec<ApprovalDecisionRecord>,
         connection_generation: u64,
     },
     /// The hook history could not be listed. The next poll tries again.
@@ -589,6 +594,7 @@ pub enum DaemonUiEvent {
 impl fmt::Debug for DaemonUiEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ApprovalLevelSent => f.write_str("ApprovalLevelSent"),
             Self::Connected {
                 existing_panes,
                 embedded,
@@ -789,6 +795,7 @@ impl fmt::Debug for DaemonUiEvent {
             Self::HookHistorySnapshot {
                 update,
                 connection_generation,
+                ..
             } => f
                 .debug_struct("HookHistorySnapshot")
                 .field("update", update)
@@ -1493,6 +1500,52 @@ impl DaemonBridge {
         self.settings.saved(known)
     }
 
+    /// How much Termoth approves on its own, as chosen here. The default and the values offered
+    /// are [`ApprovalLevel::default`] and [`ApprovalLevel::ALL`].
+    #[must_use]
+    pub fn approval_level(&self) -> ApprovalLevel {
+        self.settings.approval_level()
+    }
+
+    /// The level the connected daemon says it is on, `None` while it has said none.
+    #[must_use]
+    pub fn approval_level_in_force(&self) -> Option<ApprovalLevel> {
+        self.settings.level_in_force()
+    }
+
+    /// Whether the connected daemon is too old to have levels.
+    #[must_use]
+    pub fn daemon_has_no_levels(&self) -> bool {
+        self.settings.daemon_has_no_levels()
+    }
+
+    /// Saves the approval level and tells the daemon, now or on the next connection. Asks already
+    /// waiting keep waiting.
+    ///
+    /// # Errors
+    ///
+    /// It could not be saved, and the daemon is not told: what was saved then, `None` when there
+    /// is nowhere to save.
+    pub fn choose_approval_level(&self, level: ApprovalLevel) -> Result<(), Option<Before>> {
+        self.settings.choose_level(level)?;
+        let client = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone();
+        if let Some(client) = client {
+            let link = Arc::clone(&self.settings);
+            let event_tx = self.event_tx.clone();
+            self.rt.spawn(async move {
+                link.keep_level_sent(&client).await;
+                // The screen shows the level in force.
+                let _ = event_tx.send(DaemonUiEvent::ApprovalLevelSent).await;
+            });
+        }
+        Ok(())
+    }
+
     /// Saves one setting and tells the daemon, now or on the next connection.
     ///
     /// # Errors
@@ -1668,7 +1721,9 @@ impl DaemonBridge {
             }
 
             // Before the client is installed, so ahead of any request that opens a terminal.
+            settings.connected(my_generation, &client);
             settings.send_saved(&client).await;
+            settings.send_level(&client).await;
 
             let install_outcome = {
                 let mut guard = state
@@ -1847,6 +1902,14 @@ impl DaemonBridge {
 
             // Anything chosen while the client was being installed.
             settings.send_changed(&client).await;
+            if settings.send_level(&client).await {
+                let (link, client) = (Arc::clone(&settings), Arc::clone(&client));
+                let event_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    link.keep_level_sent(&client).await;
+                    let _ = event_tx.send(DaemonUiEvent::ApprovalLevelSent).await;
+                });
+            }
 
             if event_tx
                 .send(DaemonUiEvent::Connected {
@@ -2774,7 +2837,7 @@ impl DaemonBridge {
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
         let redactor = self.redactor.clone();
         self.rt.spawn(async move {
-            let rpc_res = run_rpc(client.resolve_approval(
+            let rpc_res = run_rpc(client.resolve_approval_as_person(
                 approval_id,
                 expected_payload_sha256,
                 decision,
@@ -3420,10 +3483,14 @@ async fn fetch_and_emit_hooks(
         connection_generation,
     };
     match read_hook_history(client, limit.unwrap_or(max), &mut feed.cursor).await {
-        Ok(update) => {
+        Ok(mut update) => {
+            let any = !update.events_mut().is_empty();
+            // Not only as many as the events read: newer decisions would push theirs out.
+            let decisions = read_decisions(client, if any { max } else { 0 }).await;
             let event = if let Ok(update) = feed.redact(update).await {
                 DaemonUiEvent::HookHistorySnapshot {
                     update,
+                    decisions,
                     connection_generation,
                 }
             } else {
@@ -3438,6 +3505,20 @@ async fn fetch_and_emit_hooks(
             !is_disconnect_error(&err) && event_tx.send(failed).await.is_ok()
         }
     }
+}
+
+/// Who decided the newest `limit` approvals. Empty when it cannot be read: the history is shown
+/// without it.
+async fn read_decisions(client: &DaemonClient, limit: u32) -> Vec<ApprovalDecisionRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    run_rpc(client.approval_decisions(limit))
+        .await
+        .unwrap_or_else(|err| {
+            log_control_plane_rpc_error("list_approval_decisions", &err);
+            Vec::new()
+        })
 }
 
 /// What the control-plane worker keeps between reads of the hook history.
@@ -3798,6 +3879,11 @@ fn map_daemon_event(
                 delta: Box::new(delta),
                 connection_generation,
             },
+            ControlPlaneEventTrigger::None,
+        ),
+        // Read from the connection itself; this only draws again.
+        DaemonEvent::ApprovalLevelChanged(_) => (
+            DaemonUiEvent::ApprovalLevelSent,
             ControlPlaneEventTrigger::None,
         ),
         DaemonEvent::KeyModeChanged { pane_id, key_mode } => (
