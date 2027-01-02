@@ -225,6 +225,20 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_screen_is_forgotten_only_once_the_person_moves_the_window() {
+        let screens = [screen("a", [0, 25, 1440, 875])];
+        let spot = |display: &str, x| Spot {
+            frame: [x, 0, 800, 600].into(),
+            display: Some(display.to_owned()),
+        };
+        let mut kept = RememberedSpot::new(Some(spot("gone", 4000)), spot("a", 100), &screens);
+        assert_eq!(kept.observe(spot("a", 100), &screens), &spot("gone", 4000));
+        assert_eq!(kept.observe(spot("a", 120), &screens), &spot("a", 120));
+        // Back where it opened is still where the person put it.
+        assert_eq!(kept.observe(spot("a", 100), &screens), &spot("a", 100));
+    }
+
+    #[test]
     fn a_window_is_never_restored_outside_the_screens() {
         let screens = [
             screen("a", [0, 25, 1440, 875]),
