@@ -270,10 +270,10 @@ impl WorkspaceView {
         }
     }
 
-    /// A click on a switch gives its row the keyboard.
-    fn focus_clicked_switch(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
+    /// A click on a switch or a radio gives its row the keyboard.
+    fn focus_clicked_row(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
         let clicked = rows_of(self.control_plane.settings_section)
-            .filter(|setting| setting.kind == SettingKind::Switch)
+            .filter(|setting| matches!(setting.kind, SettingKind::Switch | SettingKind::Choices))
             .find(|setting| {
                 let state = self.setting_state(setting, cx);
                 state
@@ -530,7 +530,7 @@ impl WorkspaceView {
                 Rc::new(move |command, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.settings.option_cursor = None;
-                        this.focus_clicked_switch(&command, cx);
+                        this.focus_clicked_row(&command, cx);
                         this.run_settings_command(command, cx);
                     });
                 })

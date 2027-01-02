@@ -92,7 +92,7 @@ fn placeholder(style: &BlockStyle, content: &ExactContent, height: f32) -> AnyEl
             style.error.alpha(0.42),
         ),
         ExactContent::Unavailable => (
-            "Exact command not available",
+            "Exact command not available \u{b7} only the redacted text below is shown",
             style.warning,
             style.warning.alpha(0.42),
         ),
@@ -100,21 +100,10 @@ fn placeholder(style: &BlockStyle, content: &ExactContent, height: f32) -> AnyEl
             ("Loading exact command…", style.dim, style.hairline)
         }
     };
-    let mut block = style
+    style
         .block(height, accent)
-        .child(style.status(status.into(), color));
-    if matches!(content, ExactContent::Failed | ExactContent::Unavailable) {
-        block = block.child(
-            div()
-                .pt(px(4.0))
-                .font(style.font.clone())
-                .text_size(style.font_size)
-                .line_height(style.row_height)
-                .text_color(style.dim)
-                .child("Only the redacted text below is shown."),
-        );
-    }
-    block.into_any_element()
+        .child(style.status(status.into(), color).truncate())
+        .into_any_element()
 }
 
 #[derive(Clone)]
@@ -309,7 +298,11 @@ fn block_height(
                 chrome + row_height + footer,
             )
         }
-        ExactContent::Loading | ExactContent::Unavailable | ExactContent::Failed => {
+        // One line: a tall empty block would hide the redacted text, which is all there is.
+        ExactContent::Unavailable | ExactContent::Failed => {
+            return 2.0 * frame_bottom(window) + snapped(window, STATUS_LINE_PX);
+        }
+        ExactContent::Loading => {
             let status = snapped(window, STATUS_LINE_PX);
             (MIN_HEIGHT_PX, frame_height(window) + 2.0 * status)
         }
