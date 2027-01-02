@@ -97,8 +97,10 @@ impl TerminalFont {
 
 impl WorkspaceView {
     /// Settings shows the font: looks for those installed.
-    pub(super) fn open_terminal_font_rows(&mut self, cx: &mut Context<Self>) {
-        self.terminal_font.scroll = ScrollHandle::new();
+    pub(super) fn open_terminal_font_rows(&mut self, rewind: bool, cx: &mut Context<Self>) {
+        if rewind {
+            self.terminal_font.scroll = ScrollHandle::new();
+        }
         if self.terminal_font._found.is_none() {
             self.terminal_font._found = Some(cx.observe_global::<FontSearch>(|view, cx| {
                 view.terminal_font.reveal_selected(cx);
@@ -106,7 +108,9 @@ impl WorkspaceView {
             }));
         }
         start_font_search(cx);
-        self.terminal_font.reveal_selected(cx);
+        if rewind {
+            self.terminal_font.reveal_selected(cx);
+        }
     }
 
     pub(super) fn apply_highlighted_font(&mut self, cx: &mut Context<Self>) {

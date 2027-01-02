@@ -1,5 +1,7 @@
 //! The keyboard of the Settings screen.
 
+use std::time::Instant;
+
 use gpui::{Context, Keystroke, Modifiers, Window, px};
 
 use super::settings_screen::{rows_of, search};
@@ -49,6 +51,9 @@ impl WorkspaceView {
                 self.leave_settings(window, cx);
             } else {
                 self.settings.clear_search();
+                // Held, it must not go on to leave Settings.
+                self.enter_repeat_guard
+                    .arm_pressed(key, Instant::now(), cx.compositor_name());
             }
             return true;
         }

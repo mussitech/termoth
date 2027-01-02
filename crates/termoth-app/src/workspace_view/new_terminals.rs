@@ -59,10 +59,12 @@ impl NewTerminals {
 }
 
 impl WorkspaceView {
-    pub(super) fn open_new_terminal_rows(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_new_terminal_rows(&mut self, rewind: bool, cx: &mut Context<Self>) {
         let rows = &mut self.new_terminals;
-        rows.scroll = ScrollHandle::new();
-        rows.scroll.scroll_to_item(rows.selected_index());
+        if rewind {
+            rows.scroll = ScrollHandle::new();
+            rows.scroll.scroll_to_item(rows.selected_index());
+        }
         self.find_shells(cx);
     }
 

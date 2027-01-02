@@ -119,14 +119,15 @@ impl WorkspaceView {
         self.dismiss_inline_rename_if_active(window, cx);
         self.close_transient_overlays(cx);
         let animate = !cx.global::<TermothTheme>().source.reduced_motion;
+        // An open tab comes back as it was left, its lists too.
+        let fresh = !self.control_plane.settings_open;
         if !self.control_plane.settings_shown {
-            self.settings
-                .reveal(!self.control_plane.settings_open, animate);
+            self.settings.reveal(fresh, animate);
         }
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane
             .open_settings(self.control_plane.settings_section);
-        self.enter_settings_section(active_before, cx);
+        self.enter_settings_section(active_before, fresh, cx);
         self.sync_focus(window, cx);
     }
 
@@ -205,16 +206,22 @@ impl WorkspaceView {
         self.settings.scroll = ScrollHandle::new();
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
-        self.enter_settings_section(active_before, cx);
+        self.enter_settings_section(active_before, true, cx);
     }
 
-    /// Reads what the rows of the section shown need.
-    fn enter_settings_section(&mut self, active_before: bool, cx: &mut Context<Self>) {
+    /// Reads what the rows of the section shown need. `rewind` brings its lists back to the
+    /// chosen line.
+    fn enter_settings_section(
+        &mut self,
+        active_before: bool,
+        rewind: bool,
+        cx: &mut Context<Self>,
+    ) {
         let section = self.control_plane.settings_section;
         match section {
-            SettingsSection::General => self.open_new_terminal_rows(cx),
+            SettingsSection::General => self.open_new_terminal_rows(rewind, cx),
             SettingsSection::Appearance => {
-                self.open_terminal_font_rows(cx);
+                self.open_terminal_font_rows(rewind, cx);
                 self.refresh_system_motion(cx);
             }
             SettingsSection::Notifications => self.open_notification_row(cx),
@@ -435,6 +442,8 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        // The terminal shows under the pointer: a second click is not for it.
+                        this.swallow_repeat_clicks = true;
                         this.close_settings_tab(window, cx);
                         cx.notify();
                     });

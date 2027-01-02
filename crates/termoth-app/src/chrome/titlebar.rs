@@ -427,7 +427,12 @@ pub fn render_titlebar(
         };
 
         if active {
-            seg.bg(theme.colors.grafite).text_color(theme.colors.papel)
+            let (bg, fg) = (theme.colors.grafite, theme.colors.papel);
+            // GPUI lays text out with the hover flag last heard, and hears it only while there
+            // is a hover style: without one a segment comes back lit.
+            seg.bg(bg)
+                .text_color(fg)
+                .hover(move |s| s.bg(bg).text_color(fg))
         } else {
             seg.text_color(theme.colors.apagado)
                 .hover(move |s| s.bg(seg_hover_bg).text_color(seg_hover_fg))
@@ -669,11 +674,14 @@ pub fn render_titlebar(
             });
 
             if active {
+                // A hover style that changes nothing, as on the surface switcher.
+                let (bg, fg) = (theme.colors.grafite, theme.colors.papel);
                 btn = btn
-                    .bg(theme.colors.grafite)
+                    .bg(bg)
                     .border_1()
                     .border_color(overlay_hairline(theme))
-                    .text_color(theme.colors.papel);
+                    .text_color(fg)
+                    .hover(move |s| s.bg(bg).text_color(fg));
             } else {
                 btn = btn
                     .text_color(tool_fg)

@@ -2310,6 +2310,9 @@ impl WorkspaceView {
         if empty || from_settings {
             self.switch_workspace(project_id, window, cx);
         }
+        if from_settings {
+            self.set_surface_mode(SurfaceMode::Terminal, window, cx);
+        }
         let open_already = self
             .workspace
             .projects()

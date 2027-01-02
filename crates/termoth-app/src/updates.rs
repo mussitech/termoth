@@ -333,18 +333,23 @@ impl CheckSwitch {
         }
     }
 
-    /// Saves at once.
+    /// Saves at once, unless the file already says so.
     pub fn set(&mut self, on: bool) {
-        let saved = self
-            .path
-            .as_deref()
-            .is_some_and(|path| match write_update_choice(path, on) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!(kind = err.kind(), "could not save the update check choice");
-                    false
+        let wanted = if on {
+            UpdateChoice::On
+        } else {
+            UpdateChoice::Off
+        };
+        let saved = self.path.as_deref().is_some_and(|path| {
+            read_update_choice(path) == wanted
+                || match write_update_choice(path, on) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(kind = err.kind(), "could not save the update check choice");
+                        false
+                    }
                 }
-            });
+        });
         self.failed = (!saved).then(|| (on, self.path.clone().map(Before::of)));
         self.refresh();
     }
