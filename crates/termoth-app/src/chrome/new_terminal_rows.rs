@@ -8,7 +8,7 @@ use gpui::{
 };
 use termoth_ui::TermothTheme;
 
-use crate::chrome::segmented::{segment, segmented_track};
+use crate::chrome::segmented::segmented_choices;
 use crate::chrome::settings_sheet::settings_row;
 use crate::chrome::terminal_font_rows::{LIST_CHROME, TerminalControl, focus_ring};
 use crate::chrome::{UiCallback, caption_font, overlay_hairline, text_tooltip, ui_body_font};
@@ -186,22 +186,18 @@ pub(crate) fn new_terminal_rows(
                 .child(shell_list(theme, model, on_command)),
         );
 
-    let track = StartFolder::ALL.into_iter().enumerate().fold(
-        segmented_track(theme, model.focus == Some(TerminalControl::Folder)),
-        |track, (index, folder)| {
-            let on_command = Rc::clone(on_command);
-            let id = SharedString::from(format!("settings-start-folder-{index}"));
-            track.child(
-                segment(theme, id, folder.label(), folder == model.folder)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_command(NewTerminalCommand::Folder(folder), window, cx);
-                    }),
+    let track = segmented_choices(
+        theme,
+        model.focus == Some(TerminalControl::Folder),
+        "settings-start-folder",
+        StartFolder::ALL.map(|folder| {
+            (
+                folder.label().into(),
+                folder == model.folder,
+                NewTerminalCommand::Folder(folder),
             )
-        },
+        }),
+        on_command,
     );
     let folder = settings_row(
         theme,

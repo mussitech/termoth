@@ -2,7 +2,9 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExactCommand, FindOutcome, FindStep, HookHistory, HookHistoryQuery, Lane};
+use crate::{
+    DaemonSettings, ExactCommand, FindOutcome, FindStep, HookHistory, HookHistoryQuery, Lane,
+};
 
 /// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
 ///
@@ -1258,6 +1260,13 @@ pub enum ClientMessage {
         case_sensitive: bool,
         step: FindStep,
     },
+    /// Sets the settings it carries, leaving the absent ones as they are; answered with
+    /// [`DaemonMessage::Ack`]. Send only when the daemon's `Pong` reports at least
+    /// [`crate::DAEMON_SETTINGS_MIN_MINOR`].
+    SetDaemonSettings(DaemonSettings),
+    /// Asks what was set, answered with [`DaemonMessage::DaemonSettings`]. Same minor as
+    /// [`ClientMessage::SetDaemonSettings`].
+    GetDaemonSettings,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1349,6 +1358,10 @@ impl fmt::Debug for ClientMessage {
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
+            Self::SetDaemonSettings(settings) => {
+                f.debug_tuple("SetDaemonSettings").field(settings).finish()
+            }
+            Self::GetDaemonSettings => f.write_str("GetDaemonSettings"),
             Self::DismissMthopQuestions { questions } => f
                 .debug_struct("DismissMthopQuestions")
                 .field("questions_len", &questions.len())
@@ -1461,6 +1474,8 @@ impl ClientMessage {
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
             | Self::ListMthopSessionAccounts
+            | Self::SetDaemonSettings(_)
+            | Self::GetDaemonSettings
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1617,6 +1632,8 @@ pub enum DaemonMessage {
         pane_id: PaneId,
         outcome: FindOutcome,
     },
+    /// Reply to [`ClientMessage::GetDaemonSettings`].
+    DaemonSettings(DaemonSettings),
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1785,6 +1802,9 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
                 .finish(),
+            Self::DaemonSettings(settings) => {
+                f.debug_tuple("DaemonSettings").field(settings).finish()
+            }
             Self::MthopSessionAccounts { sessions } => f
                 .debug_struct("MthopSessionAccounts")
                 .field("sessions_len", &sessions.len())
@@ -1838,6 +1858,7 @@ impl DaemonMessage {
             | Self::MthopQuestionsDismissed { .. }
             | Self::PaneTags { .. }
             | Self::AgentReports { .. }
+            | Self::DaemonSettings(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }
             | Self::ShutdownAck => Lane::ControlInput,

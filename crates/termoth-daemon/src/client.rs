@@ -5,17 +5,17 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
     AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
-    DAEMON_INFO_MIN_MINOR, DaemonMessage, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand,
-    FIND_MIN_MINOR, FindOutcome, FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
-    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR,
-    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
-    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR,
-    MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState, MthopDismissReply,
-    MthopDismissRequest, MthopDismissSupport, MthopForgetRequest, MthopForgetResult,
-    MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable, MthopResumeOutcome,
-    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackSummary, PaneId, PanePidInfo,
-    PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
+    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome, FindStep,
+    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
+    LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
+    MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
+    MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState,
+    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
+    MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
+    MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackSummary,
+    PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -533,6 +533,32 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
     }
 
+    /// Sets the values given; the daemon keeps the absent ones. `false` from a daemon too old to
+    /// take them.
+    pub async fn set_daemon_settings(&self, settings: DaemonSettings) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(false);
+        }
+        match self
+            .request(ClientMessage::SetDaemonSettings(settings))
+            .await?
+        {
+            DaemonMessage::Ack => Ok(true),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
+    /// What was set on the daemon. `None` from a daemon too old to keep settings.
+    pub async fn daemon_settings(&self) -> Result<Option<DaemonSettings>, DaemonError> {
+        if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::GetDaemonSettings).await? {
+            DaemonMessage::DaemonSettings(settings) => Ok(Some(settings)),
+            other => Err(unexpected_reply("DaemonSettings", &other)),
+        }
+    }
+
     /// What each pane's program says it is doing. `None` from a daemon too old to say.
     pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
         if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
@@ -1048,7 +1074,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PaneTags { .. }
         | DaemonMessage::AgentReports { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
-        | DaemonMessage::FindResult { .. } => None,
+        | DaemonMessage::FindResult { .. }
+        | DaemonMessage::DaemonSettings(_) => None,
     }
 }
 
@@ -1091,6 +1118,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::AgentReports { .. } => "AgentReports",
         DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
         DaemonMessage::FindResult { .. } => "FindResult",
+        DaemonMessage::DaemonSettings(_) => "DaemonSettings",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

@@ -43,8 +43,10 @@ use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate, PeerPlace,
     ResolutionFeedbackKind,
 };
+use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::exact_view::{ExactReply, ExactTarget};
-use crate::state_persist::LayoutWrite;
+use crate::settings_link::SettingsLink;
+use crate::state_persist::{LayoutWrite, default_ui_state_path};
 use crate::workspace_view::unix_now_ms;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -75,7 +77,7 @@ const WAIT_MAX_DELAY: Duration = Duration::from_secs(4);
 /// Looks in a row at a daemon that answers but cannot be used before waiting stops.
 const WAIT_UNUSABLE_LIMIT: u32 = 3;
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// The daemon runs programs to forget sessions, which can take most of a minute.
 const FORGET_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -1367,6 +1369,7 @@ pub struct DaemonBridge {
     redactor: Option<Arc<Redactor>>,
     /// A [`Self::read_agent_reports`] has not answered yet.
     reading_agent_reports: Arc<AtomicBool>,
+    settings: Arc<SettingsLink>,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -1405,6 +1408,11 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
             reading_agent_reports: Arc::default(),
+            settings: Arc::new(SettingsLink::new(
+                default_ui_state_path()
+                    .ok()
+                    .map(DaemonSettingsFiles::beside),
+            )),
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
@@ -1420,6 +1428,39 @@ impl DaemonBridge {
             .embedded_task
             .as_ref()
             .is_some_and(|task| !task.is_finished())
+    }
+
+    /// The daemon settings in force, `None` when there is nowhere to save them.
+    #[must_use]
+    pub fn saved_daemon_settings(&self) -> Option<DaemonSettingsChoice> {
+        self.settings.saved()
+    }
+
+    /// Saves one setting and tells the daemon, now or on the next connection. `false` when it
+    /// could not be saved.
+    pub fn choose_daemon_setting(&self, command: DaemonSettingsCommand) -> bool {
+        // Held before the client is looked for: a connection made in between sends it.
+        if !self.settings.choose(command) {
+            return false;
+        }
+        let client = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone();
+        if let Some(client) = client {
+            let link = Arc::clone(&self.settings);
+            self.rt
+                .spawn(async move { link.send_changed(&client).await });
+        }
+        true
+    }
+
+    /// Whether the daemon takes the settings; `None` while no daemon has said.
+    #[must_use]
+    pub fn daemon_takes_settings(&self) -> Option<bool> {
+        self.settings.taken()
     }
 
     /// Initiates a fresh daemon connection attempt (or reconnects after a disconnect).
@@ -1466,6 +1507,7 @@ impl DaemonBridge {
         let state = Arc::clone(&self.state);
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
         let redactor = self.redactor.clone();
+        let settings = Arc::clone(&self.settings);
 
         let mut guard = self
             .state
@@ -1560,6 +1602,9 @@ impl DaemonBridge {
                 Superseded(Option<EmbeddedHandles>),
                 Installed(Option<EmbeddedHandles>),
             }
+
+            // Before the client is installed, so ahead of any request that opens a terminal.
+            settings.send_saved(&client).await;
 
             let install_outcome = {
                 let mut guard = state
@@ -1716,6 +1761,9 @@ impl DaemonBridge {
                 }
                 std::mem::take(&mut guard.daemon_stopped)
             };
+
+            // Anything chosen while the client was being installed.
+            settings.send_changed(&client).await;
 
             if event_tx
                 .send(DaemonUiEvent::Connected {
@@ -4195,6 +4243,7 @@ mod tests {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor: None,
             reading_agent_reports: Arc::default(),
+            settings: Arc::default(),
         };
         let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
 

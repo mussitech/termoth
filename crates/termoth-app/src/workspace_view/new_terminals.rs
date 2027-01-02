@@ -29,6 +29,19 @@ fn shown_path(path: &str) -> SharedString {
     shown.into()
 }
 
+/// Where `key` takes the choice in `options`: arrows step, `Home` and `End` go to the ends.
+pub(super) fn stepped<T: Copy + PartialEq>(options: &[T], now: T, key: &str) -> Option<T> {
+    let at = options.iter().position(|&other| other == now).unwrap_or(0);
+    let last = options.len().saturating_sub(1);
+    let next = match key {
+        "left" | "up" => at.saturating_sub(1),
+        "right" | "down" => at.saturating_add(1).min(last),
+        "home" => 0,
+        _ => last,
+    };
+    options.get(next).copied()
+}
+
 pub(super) struct NewTerminals {
     pub(super) saved: SavedNewTerminals,
     /// The shells as last found, `None` until the first answer.
@@ -240,19 +253,8 @@ impl WorkspaceView {
 
     /// Arrows, `Home` and `End` on the start folder. Stops at both ends.
     pub(super) fn step_start_folder(&mut self, key: &str, cx: &mut Context<Self>) {
-        let folder = self.new_terminals.saved.choice.folder();
-        let at = StartFolder::ALL
-            .iter()
-            .position(|&other| other == folder)
-            .unwrap_or(0);
-        let last = StartFolder::ALL.len() - 1;
-        let next = match key {
-            "left" | "up" => at.saturating_sub(1),
-            "right" | "down" => at.saturating_add(1).min(last),
-            "home" => 0,
-            _ => last,
-        };
-        if let Some(&folder) = StartFolder::ALL.get(next) {
+        let now = self.new_terminals.saved.choice.folder();
+        if let Some(folder) = stepped(&StartFolder::ALL, now, key) {
             self.run_new_terminal_command(NewTerminalCommand::Folder(folder), cx);
         }
     }

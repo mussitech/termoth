@@ -718,7 +718,9 @@ fn parse_ui_state(raw: &[u8]) -> Result<PersistedUiState, StatePersistError> {
 
 /// [`read_state_file`], tried again a few times when another window replaced the file mid-read.
 /// `None` means there is no file.
-fn read_state_file_if_present(path: &Path) -> Result<Option<Vec<u8>>, StatePersistError> {
+pub(crate) fn read_state_file_if_present(
+    path: &Path,
+) -> Result<Option<Vec<u8>>, StatePersistError> {
     let mut result = read_state_file(path);
     for _ in 1..CHANGED_READ_ATTEMPTS {
         if !matches!(result, Err(StatePersistError::ChangedDuringRead { .. })) {
@@ -775,7 +777,7 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
 }
 
 /// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
-fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
+pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
     platform_fs::reject_unsafe_target_before_write(path)?;
@@ -942,7 +944,7 @@ struct SaverShared {
     file: Mutex<Option<Vec<u8>>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
