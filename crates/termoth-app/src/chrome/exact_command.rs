@@ -575,6 +575,22 @@ impl Element for ExactBlock {
     }
 }
 
+/// How a mark or an added sign differs from the text around it.
+pub(crate) fn span_highlight(kind: SpanKind, error: Hsla, dim: Hsla) -> HighlightStyle {
+    match kind {
+        SpanKind::Text => HighlightStyle::default(),
+        SpanKind::Mark => HighlightStyle {
+            color: Some(error),
+            background_color: Some(error.alpha(0.18)),
+            ..HighlightStyle::default()
+        },
+        SpanKind::Sign => HighlightStyle {
+            color: Some(dim),
+            ..HighlightStyle::default()
+        },
+    }
+}
+
 fn render_row(style: &BlockStyle, lines: &ExactLines, row: &DisplayRow) -> Div {
     let row_box = div()
         .w_full()
@@ -608,15 +624,7 @@ fn render_row(style: &BlockStyle, lines: &ExactLines, row: &DisplayRow) -> Div {
                     background_color: Some(style.tint.alpha(0.08)),
                     ..HighlightStyle::default()
                 },
-                SpanKind::Mark => HighlightStyle {
-                    color: Some(style.error),
-                    background_color: Some(style.error.alpha(0.18)),
-                    ..HighlightStyle::default()
-                },
-                SpanKind::Sign => HighlightStyle {
-                    color: Some(style.dim),
-                    ..HighlightStyle::default()
-                },
+                SpanKind::Mark | SpanKind::Sign => span_highlight(*kind, style.error, style.dim),
             };
             (range, highlight)
         })

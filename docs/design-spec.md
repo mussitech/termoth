@@ -148,6 +148,14 @@ An expanded approval card (Pending Asks and Agent View) shows, above the redacte
 - A real line break ends in a dim `↵`. An empty argument reads `(empty)` in dim text. Control, invisible, bidirectional and right-to-left characters read `‹U+XXXX›` on an `erro` tint, as do combining marks beyond two on one character or with none to sit on. Long stretches are counted: `‹space ×400›` (8 or more), `‹blank line ×N›` (3 or more), `‹U+0009 ×N›` (4 or more).
 - No tooltip, menu or copy reaches the text. The app holds it only while the card is open, or selected with text that hides part of it.
 
+### Tool input by field
+
+Inspect shows a hook approval whose text is the tool's input as a JSON object by its fields, under `SHOWN BY FIELD`. Each field name is a caption at the left edge over a hairline; its value starts right of a rule, so that no line or wrapped row of a value reads as a name or a label. A text value is drawn as text: its real line breaks (each ends in a dim `↵`) and its indentation up to `32` spaces are kept, and hidden characters and longer runs are marked as in the block above. Any other value is its JSON as sent, labeled `JSON`. No field is left out, repeated names included. A text field named `plan` comes first, and a line says so when that changed the order. Nothing is rendered as Markdown.
+
+- `Show exact text` shows the text as received; `Show fields` goes back. The choice lasts while the card stays open.
+- The exact text alone is shown, as before, when it is not a JSON object, was cut, or the approval has an exact command.
+- A line of notices before the object stays above the fields.
+
 ### Terminal links
 
 An OSC 8 hyperlink and an `http://`, `https://` or `mailto:` address printed as text are links (files: see the next section), the latter also across soft-wrapped rows. An OSC 8 link on the cell wins over its text. A printed address ends before closing punctuation, an unopened bracket or a quote, and a comma before another scheme parts two of them. It may follow a letter of any script but an ASCII letter or digit. Rows that a program breaks itself are not joined. What opens is what the card shows, so a printed address is not a link when it goes on past the rows on screen, ends in `…`, or holds or touches a character whose columns are not certain (emoji, combining marks, joiners). Emoji that are each two columns wide leave no doubt.

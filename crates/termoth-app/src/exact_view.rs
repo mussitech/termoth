@@ -69,6 +69,8 @@ pub struct Segment {
     pub text: String,
     /// In order, covering all of `text`.
     pub spans: Vec<(Range<usize>, SpanKind)>,
+    /// A run of spaces that opens a line stays as it is up to this many.
+    kept_indent: usize,
 }
 
 impl fmt::Debug for Segment {
@@ -464,6 +466,7 @@ impl Segment {
     }
 
     fn push_plain(&mut self, plain: &str) {
+        let opens_line = self.text.is_empty() || self.text.ends_with('\n');
         let (mut copied, mut spaces, mut marks) = (0, 0, None::<usize>);
         // The closing `None` ends a run of spaces at the end of the piece.
         let chars = plain.char_indices().map(|(at, ch)| (at, Some(ch)));
@@ -471,7 +474,8 @@ impl Segment {
             if ch == Some(' ') {
                 spaces += 1;
             } else {
-                if spaces >= SPACE_RUN_MARK {
+                let indent = opens_line && at == spaces && spaces <= self.kept_indent;
+                if spaces >= SPACE_RUN_MARK && !indent {
                     self.push(SpanKind::Text, plain.get(copied..at - spaces).unwrap_or(""));
                     self.push(SpanKind::Mark, &format!("‹space ×{spaces}›"));
                     copied = at;
@@ -502,10 +506,17 @@ impl Segment {
 /// `text` with every character that could hide or reorder something written out, and every long
 /// stretch of nothing counted.
 fn drawn(kind: SegmentKind, text: &str) -> Segment {
+    drawn_indented(kind, text, 0)
+}
+
+/// [`drawn`] for text a person reads as text, such as a plan: indentation up to `kept_indent`
+/// spaces is left as it is.
+pub(crate) fn drawn_indented(kind: SegmentKind, text: &str, kept_indent: usize) -> Segment {
     let mut out = Segment {
         kind,
         text: String::new(),
         spans: Vec::new(),
+        kept_indent,
     };
     let blank = |line: &str| line.bytes().all(|byte| byte == b' ');
     let mut lines = text.split('\n').peekable();

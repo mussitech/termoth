@@ -29,6 +29,7 @@ pub mod split_view;
 pub mod steady_press;
 pub(crate) mod tab_row;
 pub mod titlebar;
+pub(crate) mod tool_input;
 pub mod update_pill;
 
 use std::cmp::Reverse;

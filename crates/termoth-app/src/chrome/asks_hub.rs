@@ -21,6 +21,7 @@ use crate::chrome::ask_decision::{
 use crate::chrome::card_preview::{is_question_title, render_exact_preview};
 use crate::chrome::exact_command::{render_exact_command_block, short_window};
 use crate::chrome::steady_press::steady_press;
+use crate::chrome::tool_input::ToolInput;
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
     mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
@@ -750,7 +751,7 @@ pub(crate) fn render_cas_inspect_box(
     max_h_px: f32,
 ) -> Stateful<Div> {
     let (cap_font, _, _) = caption_font(theme);
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let (metric_font, _, _) = mono_metric_font(theme);
     let item_key = ask_item_key(item);
     let escalated = is_ask_escalated(item.priority, item.risk_level);
     let payload_text = if item.expanded_detail.is_empty() {
@@ -844,23 +845,16 @@ pub(crate) fn render_cas_inspect_box(
         inspect_box = inspect_box.child(header_row);
     }
 
-    for line in payload_text.split('\n').take(MAX_INSPECT_LINES) {
-        inspect_box = inspect_box.child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_shrink_0()
-                .font(metric_font.clone())
-                .text_size(metric_size)
-                .line_height(metric_lh)
-                .text_color(theme.colors.texto)
-                .child(SharedString::from(if line.is_empty() {
-                    " ".to_owned()
-                } else {
-                    line.to_owned()
-                })),
-        );
-    }
+    // Fields only for what is whole and is not a command: a command stays as it was sent.
+    let by_field = item.source == PendingAskSource::HookApproval
+        && !is_truncated
+        && !matches!(item.exact, Some(ExactContent::Ready(_)));
+    inspect_box = inspect_box.child(ToolInput::new(
+        theme,
+        SharedString::from(format!("{id_prefix}-input-{item_key}")),
+        SharedString::from(payload_text.to_owned()),
+        by_field,
+    ));
 
     if is_truncated {
         let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
