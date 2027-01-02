@@ -174,4 +174,20 @@ mod tests {
         assert_eq!(takers(&windows, Audience::Holder(pane)), [first]);
         assert_ne!(windows.open(()), second);
     }
+
+    #[test]
+    fn closing_a_pane_in_one_window_leaves_the_tree_of_another() {
+        let mut windows = Windows::default();
+        let (first, second) = (windows.open(()), windows.open(()));
+        let (left, right) = (PaneId(1), PaneId(2));
+        for (key, pane) in [(first, left), (second, right)] {
+            let placed = windows.edit_tree(key, |tree| {
+                tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", pane)
+            });
+            assert!(placed.is_ok());
+        }
+        let _ = windows.edit_tree(first, |tree| tree.close_pane(left));
+        assert_eq!(windows.holder(left), None);
+        assert_eq!(windows.holder(right), Some(second));
+    }
 }
