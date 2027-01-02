@@ -109,16 +109,14 @@ fn split_notice(text: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Whether `text` reads as a JSON object or list, whole or not.
-pub(super) fn looks_like_json(text: &str) -> bool {
+/// Whether `text` starts as a JSON object does, whole or not. A list is not asked about: shell
+/// lines such as `[ "$A" = b ] && rm x` start like one.
+pub(super) fn looks_like_object(text: &str) -> bool {
     let mut chars = split_notice(text)
         .1
         .chars()
         .filter(|ch| !ch.is_whitespace());
-    matches!(
-        (chars.next(), chars.next()),
-        (Some('{'), Some('"' | '}')) | (Some('['), Some('"' | '{' | '['))
-    )
+    matches!((chars.next(), chars.next()), (Some('{'), Some('"' | '}')))
 }
 
 /// `None` when `text` is not one whole JSON object with something in it. The plan of the plan tool

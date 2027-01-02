@@ -1,6 +1,7 @@
 //! The text of an opened card. A tool input that is a JSON object is shown by its fields; the text
 //! as received stays one click away, and is all there is for anything else. What the input holds is
 //! said above the scrolling area, so that nothing under a long value goes unnoticed.
+//! In a short window it takes the whole list around it, so that the text is read on opening.
 //!
 //! A value is drawn in a ruled box of its own, so that none of its lines reads as a field name.
 
@@ -9,23 +10,87 @@ mod parse;
 use std::rc::Rc;
 
 use gpui::{
-    App, Div, Font, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Window,
-    div, px,
+    AnyElement, App, Div, ElementId, Font, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledText, Window, canvas, div, px, relative,
 };
 use termoth_ui::TermothTheme;
 
-use self::parse::{Field, Fields, looks_like_json, parse};
+use self::parse::{Field, Fields, looks_like_object, parse};
 use crate::chrome::asks_hub::MAX_INSPECT_LINES;
-use crate::chrome::exact_command::span_highlight;
+use crate::chrome::exact_command::{keep_in_view, short_window, span_highlight};
 use crate::chrome::{caption_font, chrome_hairline, mono_metric_font, without_ligatures};
 use crate::exact_view::{Segment, SpanKind};
+
+/// The height the text keeps under a header of many names: the payload's line, a field name and
+/// 100 points of text.
+// shortcut: past about three lines of names the block is taller than a 640x420 list and under
+// 100 points of text show on opening, less with each line; bound the names if tools send that many.
+const LEAST_TEXT_PX: f32 = 152.0;
+
+/// The list an opened card fills in a short window.
+#[derive(Clone)]
+struct Fill {
+    list: ScrollHandle,
+    /// What the list holds under the text.
+    under: f32,
+}
+
+impl Fill {
+    fn height(&self) -> f32 {
+        (f32::from(self.list.bounds().size.height) - self.under).max(0.0)
+    }
+
+    /// Lies over the block and scrolls the list to it. The list takes its height of this frame
+    /// only now, so a changed one asks for another frame.
+    fn seat(self, id: SharedString) -> impl IntoElement {
+        let used = self.height();
+        canvas(
+            move |bounds, window, _| {
+                window.with_global_id(ElementId::from(id), |id, window| {
+                    keep_in_view(id, &self.list, bounds, window);
+                });
+                if (self.height() - used).abs() > 0.5 {
+                    window.request_animation_frame();
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}
+
+/// The scrolling area, in the room the block leaves when it fills the list. The wheel over it then
+/// stops there: the list scrolling with it would take the header out of view.
+fn area(frame: Stateful<Div>, fill: bool) -> AnyElement {
+    if !fill {
+        return frame.into_any_element();
+    }
+    div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h(px(LEAST_TEXT_PX))
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(
+            frame
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .max_h(relative(1.0)),
+        )
+        .into_any_element()
+}
 
 /// Kept while the card stays open, so that the text is parsed once.
 struct Parsed {
     opened: Opened,
     fields: Option<Rc<Fields>>,
-    /// Reads as JSON, and is not shown by field.
+    /// Starts as a JSON object does, and is not shown by field.
     unreadable: bool,
     exact: bool,
 }
@@ -42,7 +107,7 @@ impl Parsed {
             .then(|| parse(text, *plan_tool))
             .flatten()
             .map(Rc::new);
-        let unreadable = *structured && fields.is_none() && looks_like_json(text);
+        let unreadable = *structured && fields.is_none() && looks_like_object(text);
         Self {
             opened,
             fields,
@@ -192,6 +257,7 @@ pub(crate) struct ToolInput {
     foot: Option<Div>,
     /// The height of the area when the text can be shown two ways, so that switching moves nothing.
     height: f32,
+    fill: Option<Fill>,
     style: Style,
 }
 
@@ -211,6 +277,7 @@ impl ToolInput {
             frame,
             foot,
             height,
+            fill: None,
             style: Style {
                 // A ligature would draw `->` and its like as signs that are not in the text.
                 mono: without_ligatures(mono),
@@ -226,6 +293,12 @@ impl ToolInput {
             },
         }
     }
+
+    /// Takes all of `list` in a short window, `under` being what the list holds below the text.
+    pub(crate) fn fill_short_window(mut self, list: ScrollHandle, under: f32) -> Self {
+        self.fill = Some(Fill { list, under });
+        self
+    }
 }
 
 impl RenderOnce for ToolInput {
@@ -236,8 +309,11 @@ impl RenderOnce for ToolInput {
             frame,
             foot,
             height,
+            fill,
             style,
         } = self;
+        let fill = fill.filter(|_| short_window(f32::from(window.viewport_size().height)));
+        let filling = fill.is_some();
         let state = window.use_keyed_state(id.clone(), cx, |_, _| Parsed::new(opened.clone()));
         if state.read(cx).opened != opened {
             state.update(cx, |held, _| *held = Parsed::new(opened));
@@ -251,15 +327,22 @@ impl RenderOnce for ToolInput {
             .flex()
             .flex_col()
             .gap(px(4.0));
+        let column = match fill {
+            Some(fill) => column
+                .relative()
+                .min_h(px(fill.height()))
+                .child(fill.seat(SharedString::from(format!("{id}-seat")))),
+            None => column,
+        };
         let Some(fields) = fields else {
             let note = unreadable.then(|| {
-                style
-                    .caption(style.warning)
-                    .child("Not readable by field: text as received below")
+                style.caption(style.warning).child(
+                    "Not readable by field: text as received below \u{b7} other fields may \
+                         follow, read to the end",
+                )
             });
-            return column
-                .children(note)
-                .child(frame.children(exact_lines(&style, &source)).children(foot));
+            let frame = frame.children(exact_lines(&style, &source)).children(foot);
+            return column.children(note).child(area(frame, filling));
         };
 
         let (title, action) = if exact {
@@ -323,6 +406,6 @@ impl RenderOnce for ToolInput {
                 )
                 .children(fields.list.iter().map(|field| style.field(field)))
         };
-        header.child(frame.children(foot))
+        header.child(area(frame.children(foot), filling))
     }
 }

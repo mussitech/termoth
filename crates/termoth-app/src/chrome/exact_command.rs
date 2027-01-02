@@ -167,7 +167,7 @@ struct Seat {
 
 /// Scrolls the list to show the block whole when the card opens, and again when the block moves or
 /// grows while it was shown. A person who scrolled away from it is left alone.
-fn keep_in_view(
+pub(crate) fn keep_in_view(
     id: &GlobalElementId,
     list: &ScrollHandle,
     bounds: Bounds<Pixels>,

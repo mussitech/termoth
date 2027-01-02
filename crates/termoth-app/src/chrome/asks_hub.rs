@@ -701,6 +701,10 @@ pub(crate) fn render_ask_summary_preview(
 const INSPECT_PX: f32 = 164.0;
 /// What the Pending Asks modal holds around an opened payload.
 const KEPT_AROUND_TEXT_PX: f32 = 360.0;
+/// Under the payload of a card that fills the list in a short window.
+const FILLED_CARD_PB_PX: f32 = 6.0;
+/// That padding and the card's border, with no padding of the list.
+const UNDER_FILLED_TEXT_PX: f32 = FILLED_CARD_PB_PX + 1.0;
 
 /// Whether the redacted text is all there is to read, as of a plan.
 fn text_only(item: &AsksHubAskItem) -> bool {
@@ -739,7 +743,18 @@ pub(crate) fn render_ask_expanded(
             list,
         ));
     }
-    body.child(render_cas_inspect_box(theme, item, id_prefix, max_h_px))
+    let input = render_cas_inspect_box(theme, item, id_prefix, max_h_px);
+    body.child(if fills_short_window(id_prefix, item) {
+        input.fill_short_window(list.clone(), UNDER_FILLED_TEXT_PX)
+    } else {
+        input
+    })
+}
+
+/// Whether, in a short window, an opened card gives its payload the whole list: in Pending Asks,
+/// where Approve stays in view whatever the list shows, and with no command to read instead.
+fn fills_short_window(id_prefix: &str, item: &AsksHubAskItem) -> bool {
+    id_prefix == "asks-hub" && item.resolvable && text_only(item)
 }
 
 /// Shared expanded CAS payload inspection box with SHA-256 verification header, bounded
@@ -1449,6 +1464,11 @@ pub fn render_asks_hub(
         .border_b_1()
     });
 
+    let filled = short
+        && model
+            .items
+            .iter()
+            .any(|item| item.expanded && fills_short_window("asks-hub", item));
     let mut list = div()
         .id("asks-hub-list")
         .w_full()
@@ -1457,6 +1477,7 @@ pub fn render_asks_hub(
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
         .p(px(10.0))
+        .when(filled, |list| list.pb(px(0.0)))
         .flex()
         .flex_col()
         .gap(px(6.0));
@@ -1547,6 +1568,10 @@ pub fn render_asks_hub(
                 .flex_1()
                 .min_w(px(0.0))
                 .p(px(10.0))
+                .when(
+                    filled && item.expanded && fills_short_window("asks-hub", item),
+                    |card| card.pb(px(FILLED_CARD_PB_PX)),
+                )
                 .flex()
                 .flex_col()
                 .gap(px(6.0));
