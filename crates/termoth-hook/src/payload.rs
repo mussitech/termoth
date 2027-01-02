@@ -3186,11 +3186,14 @@ fn build_summary(
             path,
             HookDetailKind::Unknown,
         ),
-        (Some(tool), None, None, None) => (
-            Some(event.as_str().to_owned()),
-            tool,
-            HookDetailKind::Unknown,
-        ),
+        (Some(tool), None, None, None) => match web_fetch(extracted) {
+            Some((url, _)) => (Some(tool.to_owned()), url, HookDetailKind::Unknown),
+            None => (
+                Some(event.as_str().to_owned()),
+                tool,
+                HookDetailKind::Unknown,
+            ),
+        },
         (None, None, None, None) => (
             Some(agent.as_str().to_owned()),
             event.as_str(),
@@ -3232,6 +3235,22 @@ fn quote_before_options(path: String, extracted: &ExtractedPayload) -> String {
     quoted
 }
 
+/// The URL and prompt of a `WebFetch` whose input holds nothing else, so that it reads as text
+/// rather than as JSON.
+fn web_fetch<'a>(extracted: &'a ExtractedPayload) -> Option<(&'a str, Option<&'a str>)> {
+    if extracted.tool_name.as_deref() != Some("WebFetch") {
+        return None;
+    }
+    let input = extracted.fallback_input.as_ref()?.as_object()?;
+    let url = input.get("url")?.as_str()?;
+    let prompt = match input.get("prompt") {
+        Some(prompt) => Some(prompt.as_str()?),
+        None => None,
+    };
+    let all = 1 + usize::from(prompt.is_some());
+    (input.len() == all).then_some((url, prompt))
+}
+
 /// The command text in two parts: what leads it, with its name if it can be left out, and the rest.
 fn command_parts(
     extracted: &ExtractedPayload,
@@ -3251,7 +3270,12 @@ fn command_parts(
             (tool.map(|tool| (line(tool), "tool name")), line(path))
         }
         (None, None) => {
-            let input = extracted.fallback_input.as_ref().map(Value::to_string);
+            let input = web_fetch(extracted)
+                .map(|(url, prompt)| match prompt {
+                    Some(prompt) => format!("{url}\nprompt: {prompt}"),
+                    None => url.to_owned(),
+                })
+                .or_else(|| extracted.fallback_input.as_ref().map(Value::to_string));
             let fallback = input
                 .as_deref()
                 .or(extracted.explicit_summary.as_deref())
