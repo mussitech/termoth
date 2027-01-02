@@ -8,9 +8,9 @@ use std::time::Instant;
 use clap::{Parser, error::ErrorKind as ClapErrorKind};
 use termoth_daemon::{IpcEndpoint, PANE_ID_ENV, PANE_INSTANCE_ENV, default_ipc_endpoint};
 use termoth_hook::{
-    Cause, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookRunOptions,
-    MAX_HOOK_STDIN_BYTES, answer_for, pane_of_daemon, read_bounded_stdin, run_hook_bytes_from,
-    unsent_answer,
+    Cause, DAEMON_WAIT_TIMEOUT, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind,
+    HookRunOptions, MAX_HOOK_STDIN_BYTES, answer_for, pane_of_daemon, read_bounded_stdin,
+    run_hook_bytes_from, unsent_answer,
 };
 use termoth_protocol::PaneId;
 
@@ -33,8 +33,9 @@ struct Cli {
     /// Optional Termoth pane ID that owns this agent session.
     #[arg(long = "pane-id")]
     pane_id: Option<u64>,
-    /// Maximum time to await user approval resolution in milliseconds [default: 120000, and
-    /// 25000 for agy]. Keep it below the time the agent gives its hooks.
+    /// Maximum time to await user approval resolution in milliseconds. Without it, the time set
+    /// in Termoth's Settings, else 2 minutes, and never over 25 seconds for agy. Keep it below the
+    /// time the agent gives its hooks.
     #[arg(long = "timeout-ms")]
     timeout_ms: Option<u64>,
     /// Override the Unix domain socket path or Windows named pipe endpoint.
@@ -128,8 +129,13 @@ fn main() -> ExitCode {
     };
     let pane_check = asked.elapsed();
 
+    let daemon_wait = cli.timeout_ms.is_none().then_some(DAEMON_WAIT_TIMEOUT);
     finish(runtime.block_on(run_hook_bytes_from(
-        &raw_stdin, &options, started, pane_check,
+        &raw_stdin,
+        &options,
+        started,
+        pane_check,
+        daemon_wait,
     )))
 }
 

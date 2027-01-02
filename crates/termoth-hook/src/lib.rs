@@ -22,7 +22,9 @@ pub mod payload;
 
 use std::time::{Duration, Instant};
 
-use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
+use termoth_daemon::{
+    DaemonClient, IpcEndpoint, MAX_BROKER_APPROVAL_TIMEOUT_MS, default_ipc_endpoint,
+};
 use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
@@ -65,6 +67,9 @@ impl HookRunOptions {
     }
 }
 
+/// How long the daemon has to say how long an approval waits.
+pub const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The pane named by a process's environment, if the daemon at `endpoint` is the one `instance`
 /// names. Pane ids start over with each daemon, so without that match there is no pane.
 pub async fn pane_of_daemon(
@@ -94,17 +99,35 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
 ///
 /// Never panics and never approves on an error: see [`answer_for`] for what each failure says.
 pub async fn run_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> HookAnswer {
-    run_hook_bytes_from(raw_stdin, options, Instant::now(), Duration::ZERO).await
+    run_hook_bytes_from(raw_stdin, options, Instant::now(), Duration::ZERO, None).await
+}
+
+/// [`execute_hook_bytes`], except that an approval waits as long as the daemon was set to, and
+/// `options.timeout_ms` only when it was set to nothing or does not answer within `answer_limit`.
+#[doc(hidden)]
+pub async fn execute_hook_bytes_with_daemon_wait_within(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    answer_limit: Duration,
+) -> String {
+    let started = Instant::now();
+    let limit = Some(answer_limit);
+    run_hook_bytes_from(raw_stdin, options, started, Duration::ZERO, limit)
+        .await
+        .stdout
 }
 
 /// [`run_hook_bytes`] for a process that `started` earlier. The time to answer an ask counts from
 /// there, as the agent counts it; `pane_check`, the time already spent waiting on the daemon,
-/// comes out of the time an informational event may take.
+/// comes out of the time an informational event may take. With a `daemon_answer_limit`, the
+/// wait for an approval is the one the daemon was set to, asked within that limit; `agy` still
+/// gets no more than its default, as it stops a hook after 30 s and then runs the tool.
 pub async fn run_hook_bytes_from(
     raw_stdin: &[u8],
     options: &HookRunOptions,
     started: Instant,
     pane_check: Duration,
+    daemon_answer_limit: Option<Duration>,
 ) -> HookAnswer {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         tracing::debug!(max_bytes = MAX_HOOK_STDIN_BYTES, "oversized hook payload");
@@ -162,17 +185,32 @@ pub async fn run_hook_bytes_from(
             event,
             mut request,
         } => {
-            let left = Duration::from_millis(request.timeout_ms).saturating_sub(started.elapsed());
-            request.timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
             let Some(endpoint) = endpoint_of(options) else {
                 return answer_for(agent, &event, Cause::Failed);
             };
+            let mut open = None;
+            if let Some(limit) = daemon_answer_limit {
+                let cap = Duration::from_millis(match agent {
+                    HookAgent::Agy => agent.default_timeout_ms(),
+                    _ => MAX_BROKER_APPROVAL_TIMEOUT_MS,
+                });
+                let limit = limit.min(cap.saturating_sub(started.elapsed()));
+                if let Some((exchange, set_ms)) = ipc::ask_approval_wait(&endpoint, limit).await {
+                    if let Some(set_ms) = set_ms {
+                        let set = Duration::from_millis(set_ms).min(cap);
+                        request.timeout_ms = u64::try_from(set.as_millis()).unwrap_or(u64::MAX);
+                    }
+                    open = Some(exchange);
+                }
+            }
+            let left = Duration::from_millis(request.timeout_ms).saturating_sub(started.elapsed());
+            request.timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
             // Nothing left to show it in: the time went before it could be sent.
             if request.timeout_ms == 0 {
                 return unsent_answer(raw_stdin, options, Cause::Failed).await;
             }
             let exact = exact::exact_command(raw_stdin);
-            match submit_approval(&endpoint, request, Some(detail), exact).await {
+            match ipc::submit_approval_on(open, &endpoint, request, Some(detail), exact).await {
                 Ok(result) => hook_answer_with_redactor(
                     agent,
                     &event,

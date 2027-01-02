@@ -33,6 +33,7 @@ use crate::pane_actor::{
 };
 use crate::pane_start::PaneStarts;
 use crate::peer_pane::PeerLocator;
+use crate::settings::LiveSettings;
 use crate::store_worker::StoreHandle;
 use crate::transport::{
     BoundListener, ClientOutbound, EndpointClaim, IpcEndpoint, OutboundStatus, SharedStream,
@@ -89,6 +90,7 @@ struct DaemonState {
     next_pane_id: AtomicU64,
     instance_id: u64,
     next_client_id: AtomicU64,
+    settings: LiveSettings,
     exited_tx: mpsc::UnboundedSender<PaneId>,
     shutdown_requested: AtomicBool,
     shutdown_notify: Notify,
@@ -160,7 +162,7 @@ impl DaemonState {
             request,
             cwd,
             initial_title,
-            pane_config: self.config.pane_config,
+            pane_config: self.settings.pane_config(self.config.pane_config),
             pty_grace_period_ms: self.config.pty_grace_period_ms,
             idle_compress_after: self.config.idle_compress_after,
             dec2026_max_hold: self.config.dec2026_max_hold,
@@ -405,6 +407,7 @@ impl DaemonServer {
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
             instance_id,
+            settings: LiveSettings::default(),
             exited_tx,
             shutdown_requested: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -1403,6 +1406,13 @@ async fn dispatch_client_message(
                 Ok(events) => DispatchOutcome::Reply(DaemonMessage::HookEventsList { events }),
                 Err(err) => DispatchOutcome::Reply(error_reply("hooks_failed", &err)),
             }
+        }
+        ClientMessage::SetDaemonSettings(settings) => {
+            state.settings.set(settings);
+            DispatchOutcome::Reply(DaemonMessage::Ack)
+        }
+        ClientMessage::GetDaemonSettings => {
+            DispatchOutcome::Reply(DaemonMessage::DaemonSettings(state.settings.get()))
         }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }

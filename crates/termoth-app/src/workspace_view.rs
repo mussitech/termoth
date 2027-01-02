@@ -1,4 +1,5 @@
 mod agent_bar;
+mod daemon_settings;
 mod deny_field;
 mod dismiss;
 mod find;
@@ -82,6 +83,7 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
+use crate::chrome::daemon_rows::DaemonUnsaved;
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
@@ -135,6 +137,7 @@ use crate::control_plane_state::{
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
     agent_question_parties, is_ask_resolvable, same_run,
 };
+use crate::daemon_settings::DaemonSettingsChoice;
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -645,6 +648,8 @@ pub struct WorkspaceView {
     section_motion: HashMap<ProjectId, SectionMotion>,
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
+    daemon_settings: DaemonSettingsChoice,
+    daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -902,6 +907,7 @@ impl WorkspaceView {
             }
         });
 
+        let daemon_settings = daemon.saved_daemon_settings().unwrap_or_default();
         Self {
             focus_handle,
             workspace: WorkspaceTree::new(),
@@ -980,6 +986,8 @@ impl WorkspaceView {
             reduced_motion: SavedSwitch::new(persisted_ui.reduced_motion),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
+            daemon_settings,
+            daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             persisted_ui,
@@ -2763,6 +2771,7 @@ impl WorkspaceView {
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
         self.open_terminal_font_rows(cx);
+        self.read_daemon_settings();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -2801,6 +2810,7 @@ impl WorkspaceView {
         self.control_plane.settings_section = section;
         self.settings_scroll = ScrollHandle::new();
         self.open_terminal_font_rows(cx);
+        self.read_daemon_settings();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -7618,6 +7628,7 @@ impl WorkspaceView {
             details_copied: self.copied_command == Some(about::DETAILS_COPIED),
             terminal_font: self.terminal_font.model(cx),
             new_terminals: self.new_terminals.model(self.terminal_font.focus),
+            daemon_rows: self.daemon_rows_model(),
             reduced_motion: theme.source.reduced_motion,
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
@@ -9916,6 +9927,14 @@ impl Render for WorkspaceView {
                         let _ = view.update(cx, |this, cx| {
                             this.toggle_reduced_motion(cx);
                             cx.notify();
+                        });
+                    })
+                },
+                on_daemon_settings_command: {
+                    let view = view.clone();
+                    Rc::new(move |command, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.run_daemon_settings_command(command, cx);
                         });
                     })
                 },

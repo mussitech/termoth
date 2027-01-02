@@ -27,6 +27,8 @@ pub enum TerminalControl {
     Family,
     Shell,
     Folder,
+    History,
+    ApprovalWait,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
