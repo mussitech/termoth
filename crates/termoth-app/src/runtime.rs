@@ -1469,7 +1469,8 @@ impl DaemonBridge {
             .clone();
         if let Some(client) = client {
             let link = Arc::clone(&self.settings);
-            self.rt.spawn(async move { link.send_level(&client).await });
+            self.rt
+                .spawn(async move { link.keep_level_sent(&client).await });
         }
         true
     }
@@ -1803,7 +1804,10 @@ impl DaemonBridge {
 
             // Anything chosen while the client was being installed.
             settings.send_changed(&client).await;
-            settings.send_level(&client).await;
+            if settings.send_level(&client).await {
+                let (link, client) = (Arc::clone(&settings), Arc::clone(&client));
+                tokio::spawn(async move { link.keep_level_sent(&client).await });
+            }
 
             if event_tx
                 .send(DaemonUiEvent::Connected {
@@ -3273,7 +3277,9 @@ async fn fetch_and_emit_hooks(
     };
     match read_hook_history(client, limit.unwrap_or(max), &mut feed.cursor).await {
         Ok(mut update) => {
-            let decisions = read_decisions(client, update.events_mut().len()).await;
+            let any = !update.events_mut().is_empty();
+            // Not only as many as the events read: newer decisions would push theirs out.
+            let decisions = read_decisions(client, if any { max } else { 0 }).await;
             let event = if let Ok(update) = feed.redact(update).await {
                 DaemonUiEvent::HookHistorySnapshot {
                     update,
@@ -3294,10 +3300,9 @@ async fn fetch_and_emit_hooks(
     }
 }
 
-/// Who decided the newest `events` approvals. Empty when it cannot be read: the history is shown
+/// Who decided the newest `limit` approvals. Empty when it cannot be read: the history is shown
 /// without it.
-async fn read_decisions(client: &DaemonClient, events: usize) -> Vec<ApprovalDecisionRecord> {
-    let limit = u32::try_from(events).unwrap_or(u32::MAX);
+async fn read_decisions(client: &DaemonClient, limit: u32) -> Vec<ApprovalDecisionRecord> {
     if limit == 0 {
         return Vec::new();
     }

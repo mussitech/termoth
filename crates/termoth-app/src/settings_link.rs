@@ -1,6 +1,7 @@
 //! Keeps the daemon on the saved settings, over every connection.
 
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
 
 use termoth_daemon::DaemonClient;
 use termoth_protocol::{ApprovalLevel, DaemonSettings};
@@ -77,8 +78,9 @@ impl SettingsLink {
     }
 
     /// Tells the daemon the saved level. Until it confirms one, it keeps what it had, and a
-    /// daemon that was never told asks the person.
-    pub(crate) async fn send_level(&self, client: &DaemonClient) {
+    /// daemon that was never told asks the person. `true` when the send failed and is worth
+    /// trying again.
+    pub(crate) async fn send_level(&self, client: &DaemonClient) -> bool {
         let _order = self.order.lock().await;
         let level = self.approval_level();
         let sent = tokio::time::timeout(
@@ -86,18 +88,35 @@ impl SettingsLink {
             client.set_approval_level(level),
         )
         .await;
-        *lock(&self.level_in_force) = match sent {
-            Ok(Ok(true)) => Some(level),
-            Ok(Ok(false)) => None,
+        let (in_force, failed) = match sent {
+            Ok(Ok(true)) => (Some(level), false),
+            // A daemon too old to have levels.
+            Ok(Ok(false)) => (None, false),
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "approval level not taken by the daemon");
-                None
+                (None, true)
             }
             Err(_) => {
                 tracing::warn!("approval level not answered in time");
-                None
+                (None, true)
             }
         };
+        *lock(&self.level_in_force) = in_force;
+        failed
+    }
+
+    /// [`Self::send_level`] until the daemon takes it, waiting longer each time. Until then
+    /// [`Self::level_in_force`] differs from [`Self::approval_level`].
+    ///
+    /// shortcut: gives up after about a minute; the next connection or choice sends it again.
+    pub(crate) async fn keep_level_sent(&self, client: &DaemonClient) {
+        for wait_secs in [1, 2, 4, 8, 16, 32] {
+            if !self.send_level(client).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+        }
+        self.send_level(client).await;
     }
 
     pub(crate) fn taken(&self) -> Option<bool> {
