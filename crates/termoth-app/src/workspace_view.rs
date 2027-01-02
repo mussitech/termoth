@@ -821,7 +821,6 @@ impl WorkspaceView {
                 hold_spawn_save: false,
                 hold_autosave: Cell::new(false),
                 control_plane: ControlPlaneState::default(),
-                hook_labels_key: 0,
                 truncated_ask_ids: HashSet::new(),
                 question_texts: HashMap::new(),
                 mthop_notice: MthopNotice::default(),
@@ -849,6 +848,7 @@ impl WorkspaceView {
                 daemon_restart_dialog: None,
                 notices: FooterNotices::default(),
                 hook_inspector: HookInspectorState::default(),
+                hook_labels_key: 0,
                 asks_hub_generation: 0,
                 asks_hub_deny: DenyField::default(),
                 asks_hub_scroll_handle: ScrollHandle::default(),
@@ -2919,7 +2919,7 @@ impl WorkspaceView {
         self.win
             .hook_inspector
             .reset(!cx.global::<TermothTheme>().source.reduced_motion);
-        self.shared.hook_labels_key = 0;
+        self.win.hook_labels_key = 0;
         self.shared.control_plane.open_hook_history();
         self.refresh_hook_inspector_rows();
         self.sync_control_plane_active();
@@ -2979,10 +2979,10 @@ impl WorkspaceView {
                 .hash(&mut hasher);
         }
         let key = hasher.finish();
-        if key == self.shared.hook_labels_key {
+        if key == self.win.hook_labels_key {
             return;
         }
-        self.shared.hook_labels_key = key;
+        self.win.hook_labels_key = key;
         let labels = open
             .into_iter()
             .map(|pane_id| {

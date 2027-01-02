@@ -41,6 +41,8 @@ pub(super) struct WindowState {
     pub(super) daemon_restart_dialog: Option<DaemonRestartDialog>,
     pub(super) notices: FooterNotices,
     pub(super) hook_inspector: HookInspectorState,
+    /// Hash of the raw pane titles behind the inspector's pane labels.
+    pub(super) hook_labels_key: u64,
     pub(super) asks_hub_generation: u64,
     pub(super) asks_hub_deny: DenyField,
     pub(super) asks_hub_scroll_handle: ScrollHandle,
