@@ -459,7 +459,7 @@ impl Element for ExactBlock {
         );
 
         let hidden = on_screen.below + on_screen.clipped;
-        let unit = if hidden == 1 { "line" } else { "lines" };
+        let unit = if hidden == 1 { "row" } else { "rows" };
         let (scroll_line, scroll_color) = if on_screen.clipped > 0 {
             let key = if on_screen.page_down { "PgDn" } else { "PgUp" };
             (
@@ -493,7 +493,6 @@ impl Element for ExactBlock {
             );
         }
         let count = rows.len();
-        let total = if count == 1 { "line" } else { "lines" };
         // Set, not measured: text measured by layout is rounded up.
         let status_height = px(snapped(window, STATUS_LINE_PX));
         let scroll_line = SharedString::from(scroll_line);
@@ -510,6 +509,10 @@ impl Element for ExactBlock {
             }
         };
 
+        let label = format!(
+            "NOT REDACTED, MAY SHOW SECRETS · EXACT COMMAND · {}",
+            lines.lines_label()
+        );
         let lines = Rc::clone(lines);
         let row_style = style.clone();
         let list = uniform_list(self.id.clone(), count, move |range, _, _| {
@@ -528,11 +531,7 @@ impl Element for ExactBlock {
         let mut block = block
             .child(
                 style
-                    .status(
-                        format!("NOT REDACTED, MAY SHOW SECRETS · EXACT COMMAND · {count} {total}")
-                            .into(),
-                        style.dim,
-                    )
+                    .status(label.into(), style.dim)
                     .h(status_height)
                     .truncate(),
             )

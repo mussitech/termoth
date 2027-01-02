@@ -77,6 +77,44 @@ impl fmt::Debug for Segment {
     }
 }
 
+/// The places where `text` goes to another line, for whichever program reads it.
+#[must_use]
+pub fn line_breaks(text: &str) -> usize {
+    let mut after_return = false;
+    text.chars()
+        .filter(|&ch| {
+            let pair = after_return && ch == '\n';
+            after_return = ch == '\r';
+            !pair && matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+        })
+        .count()
+}
+
+/// The lines a person approves. An argument list is one line, plus the breaks inside its words;
+/// every other string has its own lines, where a last line break starts none.
+fn command_lines(command: &ExactCommand) -> usize {
+    command
+        .parts
+        .iter()
+        .map(|part| {
+            let words = part.words.iter().map(|word| word.expose());
+            if part.argv {
+                1 + words.map(line_breaks).sum::<usize>()
+            } else {
+                words
+                    .map(|text| {
+                        let body = text
+                            .strip_suffix("\r\n")
+                            .or_else(|| text.strip_suffix('\n'))
+                            .unwrap_or(text);
+                        1 + line_breaks(body)
+                    })
+                    .sum()
+            }
+        })
+        .sum()
+}
+
 /// One line on screen: a stretch of one segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayRow {
@@ -135,6 +173,8 @@ pub(crate) struct Paging {
 pub struct ExactLines {
     pub segments: Vec<Segment>,
     missing_notice: Option<String>,
+    /// Lines of the command itself, however they wrap on screen.
+    line_count: usize,
     surfaces: [RefCell<Surface>; 2],
 }
 
@@ -164,6 +204,7 @@ impl ExactLines {
         }
         Self {
             segments,
+            line_count: command_lines(command),
             missing_notice: (!command.is_complete()).then(|| {
                 format!(
                     "INCOMPLETE, NOT THE WHOLE COMMAND: {} bytes not shown, {} arguments left out entirely",
@@ -171,6 +212,19 @@ impl ExactLines {
                 )
             }),
             surfaces: Default::default(),
+        }
+    }
+
+    /// How many lines the command has, as the label says it: a command that was cut has at
+    /// least what is here.
+    #[must_use]
+    pub fn lines_label(&self) -> String {
+        let count = self.line_count;
+        let unit = if count == 1 { "line" } else { "lines" };
+        if self.missing_notice.is_some() {
+            format!("AT LEAST {count} {unit}")
+        } else {
+            format!("{count} {unit}")
         }
     }
 
@@ -646,6 +700,28 @@ mod tests {
             missing_bytes,
             missing_words: 0,
         }))
+    }
+
+    #[test]
+    fn the_approval_counts_the_commands_lines_and_never_fewer() {
+        let part = |argv, words: &[&str]| ExactPart {
+            field: "command".to_owned(),
+            argv,
+            words: words
+                .iter()
+                .map(|word| ExactText::new((*word).to_owned()))
+                .collect(),
+        };
+        let lines = |parts, missing_bytes| {
+            command_lines(&ExactCommand {
+                parts,
+                missing_bytes,
+                missing_words: 0,
+            })
+        };
+        assert_eq!(lines(vec![part(false, &["ls\n"])], 0), 1);
+        assert_eq!(lines(vec![part(false, &["a\r\nb\rc\u{2028}d"])], 0), 4);
+        assert_eq!(lines(vec![part(true, &["sh", "-c", "a\n", "b"])], 0), 2);
     }
 
     #[test]
