@@ -130,7 +130,7 @@ use crate::chrome::monitor_modal::{
 };
 use crate::chrome::palette::{PaletteActions, PaletteCommand, PaletteState, render_palette};
 use crate::chrome::panel_resize::{
-    AGENT_ROSTER_WIDTH_PX, Panel, PanelActions, PanelBorder, PanelResize,
+    AGENT_ROSTER_WIDTH_PX, Panel, PanelActions, PanelBorder, PanelResize, SETTINGS_NAV_WIDTH_PX,
 };
 use crate::chrome::peer_actions::{
     DialogFocus, ForgetAge, ForgetDialog, ForgetReport, ForgetTarget, PeerForget, SavedForgetAge,
@@ -1886,6 +1886,7 @@ impl WorkspaceView {
         let (choice, width) = match panel {
             Panel::Sidebar => (Choice::SidebarWidth, widths.sidebar_width),
             Panel::AgentRoster => (Choice::AgentRosterWidth, widths.agent_roster_width),
+            Panel::SettingsNav => (Choice::SettingsNavWidth, widths.settings_nav_width),
         };
         if self.save_choice(choice, &width) {
             self.win.panels.keep_over_load();
@@ -1924,7 +1925,7 @@ impl WorkspaceView {
         let window_width = f32::from(window.viewport_size().width);
         match panel {
             Panel::Sidebar => (sidebar_default, window_width),
-            Panel::AgentRoster => {
+            Panel::AgentRoster | Panel::SettingsNav => {
                 let sidebar = if self.win.sidebar_open {
                     self.win
                         .panels
@@ -1933,7 +1934,12 @@ impl WorkspaceView {
                 } else {
                     0.0
                 };
-                (AGENT_ROSTER_WIDTH_PX, window_width - sidebar)
+                let default = if panel == Panel::AgentRoster {
+                    AGENT_ROSTER_WIDTH_PX
+                } else {
+                    SETTINGS_NAV_WIDTH_PX
+                };
+                (default, window_width - sidebar)
             }
         }
     }
@@ -8291,7 +8297,8 @@ impl Render for WorkspaceView {
             } else {
                 0.0
             };
-            self.settings_element(&theme, (window_width - sidebar).max(0.0), window, cx)
+            let width = (window_width - sidebar).max(0.0);
+            self.settings_element(&theme, width, &panel_actions, window, cx)
         } else if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.win.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)

@@ -14,7 +14,7 @@ use super::{SettingsActions, SettingsScreenModel};
 use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
 use crate::chrome::side_menu::{
     COMPACT_GROUP_GAP, COMPACT_PAD_TOP, COMPACT_WIDTH_PX, GROUP_GAP, ITEM_GAP, ITEM_HEIGHT,
-    LABEL_HEIGHT, PAD_TOP, SEARCH_HEIGHT, WIDTH_PX, group_label, highlight, item, search_box,
+    LABEL_HEIGHT, PAD_TOP, SEARCH_HEIGHT, group_label, highlight, item, search_box,
 };
 use crate::chrome::{chrome_hairline, format_primary_shortcut};
 
@@ -120,6 +120,7 @@ pub(super) fn nav(
     theme: &TermothTheme,
     model: &SettingsScreenModel,
     actions: &SettingsActions,
+    width: f32,
 ) -> Div {
     let compact = model.compact;
     let chosen = model.query.is_empty().then_some(model.section);
@@ -189,7 +190,7 @@ pub(super) fn nav(
     }
     div()
         .relative()
-        .w(px(if compact { COMPACT_WIDTH_PX } else { WIDTH_PX }))
+        .w(px(if compact { COMPACT_WIDTH_PX } else { width }))
         .h_full()
         .flex_shrink_0()
         .border_r_1()

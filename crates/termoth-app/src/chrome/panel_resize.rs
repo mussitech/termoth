@@ -1,5 +1,6 @@
 //! Drag-resizable widths of the fixed vertical borders between two panels: the workspace
-//! sidebar and the Agent View roster column. Split dividers resize by ratio in `split_view`.
+//! sidebar, the Agent View roster column and the Settings menu. Every side column is a [`Panel`]
+//! here. Split dividers resize by ratio in `split_view`.
 
 use std::cell::Cell;
 use std::fmt;
@@ -19,6 +20,9 @@ use crate::chrome::{UiCallback, UiCallback2};
 /// Width of the Agent View roster column until it is resized.
 pub const AGENT_ROSTER_WIDTH_PX: f32 = 236.0;
 
+/// Width of the Settings menu until it is resized.
+pub const SETTINGS_NAV_WIDTH_PX: f32 = 236.0;
+
 /// Width of the border line each resizable panel draws on its right edge.
 const BORDER_WIDTH: f32 = 1.0;
 
@@ -27,6 +31,7 @@ const BORDER_WIDTH: f32 = 1.0;
 pub enum Panel {
     Sidebar,
     AgentRoster,
+    SettingsNav,
 }
 
 impl Panel {
@@ -34,6 +39,8 @@ impl Panel {
         match self {
             Self::Sidebar => 200,
             Self::AgentRoster => 220,
+            // Holds `Agents & approvals` whole.
+            Self::SettingsNav => 216,
         }
     }
 
@@ -41,15 +48,18 @@ impl Panel {
         match self {
             Self::Sidebar => 480,
             Self::AgentRoster => 560,
+            Self::SettingsNav => 360,
         }
     }
 
-    /// Room the panel leaves to the terminal or timeline on its right.
+    /// Room the panel leaves to the terminal, timeline or page on its right.
     const fn main_min_width(self) -> u16 {
         match self {
             // The default sidebar still fits the minimum `640px` window.
             Self::Sidebar => 390,
             Self::AgentRoster => 480,
+            // The page beside the default menu where the menu turns into icons.
+            Self::SettingsNav => 524,
         }
     }
 
@@ -82,6 +92,12 @@ pub struct PanelWidths {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_roster_width: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "stored_settings_nav_width",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settings_nav_width: Option<u16>,
 }
 
 impl PanelWidths {
@@ -98,6 +114,7 @@ impl PanelWidths {
         match panel {
             Panel::Sidebar => self.sidebar_width,
             Panel::AgentRoster => self.agent_roster_width,
+            Panel::SettingsNav => self.settings_nav_width,
         }
     }
 
@@ -105,6 +122,7 @@ impl PanelWidths {
         match panel {
             Panel::Sidebar => self.sidebar_width = width,
             Panel::AgentRoster => self.agent_roster_width = width,
+            Panel::SettingsNav => self.settings_nav_width = width,
         }
     }
 }
@@ -127,6 +145,10 @@ fn stored_sidebar_width<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, 
 
 fn stored_roster_width<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
     stored_width(d, Panel::AgentRoster)
+}
+
+fn stored_settings_nav_width<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    stored_width(d, Panel::SettingsNav)
 }
 
 /// Chosen widths and the border being dragged.
@@ -250,6 +272,7 @@ impl PanelBorder {
         let id = SharedString::from(match panel {
             Panel::Sidebar => "panel-border-sidebar",
             Panel::AgentRoster => "panel-border-agent-roster",
+            Panel::SettingsNav => "panel-border-settings-nav",
         });
         let on_reset = Rc::clone(&self.actions.on_reset);
         let width = px(self.width);
@@ -319,6 +342,16 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_settings_menu_width_comes_back() -> Result<(), serde_json::Error> {
+        let mut resize = PanelResize::default();
+        resize.drag_to(Panel::SettingsNav, 300.0, SETTINGS_NAV_WIDTH_PX, 1036.0);
+        let saved = serde_json::to_string(&resize.widths)?;
+        assert_eq!(serde_json::from_str::<PanelWidths>(&saved)?, resize.widths);
+        assert_eq!(resize.widths.settings_nav_width, Some(300));
+        Ok(())
+    }
+
+    #[test]
     fn a_width_chosen_before_the_layout_loads_survives_it_once() {
         let mut resize = PanelResize::default();
         resize.drag_to(Panel::Sidebar, 320.0, 244.0, 1600.0);
@@ -336,7 +369,8 @@ mod tests {
 
         for bad in ["-300", "70000", "1e30", "300.5", "\"NaN\"", "null", "[]"] {
             let raw = format!(
-                "{{\"sidebar_width\":{bad},\"agent_roster_width\":{bad},\"forget_age\":{bad},\
+                "{{\"sidebar_width\":{bad},\"agent_roster_width\":{bad},\"settings_nav_width\":{bad},\
+                 \"forget_age\":{bad},\
                  \"reduced_motion\":{bad},\"workspaces\":[{{\"name\":\"kept\",\"root_path\":\"/kept\"}}]}}"
             );
             let state: PersistedUiState = serde_json::from_str(&raw)?;

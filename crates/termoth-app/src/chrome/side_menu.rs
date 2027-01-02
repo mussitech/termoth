@@ -13,7 +13,6 @@ use termoth_ui::{TermothTheme, icon, icon_svg, mono_font, ui_font};
 
 use crate::chrome::{chrome_hairline, text_tooltip};
 
-pub(crate) const WIDTH_PX: f32 = 236.0;
 pub(crate) const COMPACT_WIDTH_PX: f32 = 64.0;
 pub(crate) const PAD_TOP: f32 = 24.0;
 /// Less, so that the next icon of a short window shows under the fade.
