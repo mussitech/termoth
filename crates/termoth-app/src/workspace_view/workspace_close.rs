@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, App, Context, ScrollHandle, SharedString, Task, WeakEntity, Window};
 use termoth_monitor::{PaneResourceUsage, PaneTarget, ResourceSampler};
 use termoth_protocol::{MthopPeerLocation, PaneId, PanePidInfo, PendingAskSource};
+use termoth_pty::ShellJobs;
 use termoth_ui::TermothTheme;
 use termoth_ui::layout::{ProjectId, TabId};
 
@@ -172,7 +173,7 @@ impl WorkspaceView {
         target: CloseTarget,
         terminals: &[Terminal],
         sample: &[PaneResourceUsage],
-        jobs: &[(PaneId, String)],
+        shells: &[(PaneId, ShellJobs)],
         cx: &App,
     ) -> AtStake {
         let facts = terminals.iter().map(|&(pane, untouched)| {
@@ -185,10 +186,10 @@ impl WorkspaceView {
                     .iter()
                     .find(|usage| usage.pane_id == pane)
                     .map(|usage| (usage.foreground_process.as_deref(), usage.process_count)),
-                job: jobs
+                shell: shells
                     .iter()
                     .find(|(of, _)| *of == pane)
-                    .map(|(_, name)| name.as_str()),
+                    .map(|(_, found)| found),
                 marks_commands: entry.is_some_and(|entry| entry.last_exit_code.is_some()),
                 line_editor: entry.is_some_and(|entry| {
                     let canvas = entry.canvas.read(cx);
@@ -351,22 +352,24 @@ impl WorkspaceView {
             .map(PaneTarget::from)
             .collect();
         let read = cx.background_executor().spawn(async move {
-            let jobs: Vec<(PaneId, String)> = targets
+            let pids: Vec<u32> = targets
                 .iter()
-                .filter_map(|target| {
-                    let name = termoth_pty::background_job(target.shell_pid?)?;
-                    Some((target.pane_id, name))
-                })
+                .filter_map(|target| target.shell_pid)
+                .collect();
+            let mut found = termoth_pty::shell_jobs(&pids);
+            let shells: Vec<(PaneId, ShellJobs)> = targets
+                .iter()
+                .filter_map(|target| Some((target.pane_id, found.remove(&target.shell_pid?)?)))
                 .collect();
             let panes = ResourceSampler::new().sample(daemon_pid, &targets).panes;
-            (panes, jobs)
+            (panes, shells)
         });
         let sample = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            let (sample, jobs) = read.await;
+            let (sample, shells) = read.await;
             // A closed window has nothing to close.
             let _ = this.update_in(cx, |view, window, cx| {
                 view.watch_awaited_dialog(|view| {
-                    view.finish_close_check(&sample, &jobs, window, cx)
+                    view.finish_close_check(&sample, &shells, window, cx)
                 });
             });
         });
@@ -388,7 +391,7 @@ impl WorkspaceView {
     fn finish_close_check(
         &mut self,
         sample: &[PaneResourceUsage],
-        jobs: &[(PaneId, String)],
+        shells: &[(PaneId, ShellJobs)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -396,7 +399,7 @@ impl WorkspaceView {
             return;
         };
         cx.notify();
-        let now = self.at_stake(check.target, &check.terminals, sample, jobs, cx);
+        let now = self.at_stake(check.target, &check.terminals, sample, shells, cx);
         let ask = match self.workspace_close.as_ref() {
             Some(dialog) => now.has_more_than(&dialog.seen),
             None => self.ask_before_closing() == AskBeforeClosing::Always || !now.is_empty(),
@@ -460,8 +463,11 @@ impl WorkspaceView {
                 (None, _) => "something".to_owned(),
             };
             let place = self.workspace_name_of(pane);
-            if seen.insert((name.clone(), place.clone())) {
-                names.push(listed(name, "in", place));
+            let may_stay = stake.may_stay.contains(&pane);
+            if seen.insert((name.clone(), place.clone(), may_stay)) {
+                let mut listed = listed(name, "in", place);
+                listed.note = may_stay.then(|| "Another user's: it may keep running.".into());
+                names.push(listed);
             }
         }
         for &(pane, approval_id) in &stake.approvals {
@@ -549,6 +555,13 @@ impl WorkspaceView {
         self.workspace_close_check
             .as_ref()
             .is_some_and(|check| check.target == CloseTarget::Workspace(project))
+    }
+
+    /// Whether a quit goes on without the person: confirmed, or no question on screen.
+    pub(super) fn is_quit_under_way(&self) -> bool {
+        self.workspace_close_check
+            .as_ref()
+            .is_some_and(|check| check.target == CloseTarget::Quit)
     }
 
     /// Whether a quit is being looked at or asked about.

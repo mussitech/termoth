@@ -2003,6 +2003,12 @@ impl PaneActor {
         self.sync_hold_deadline = None;
         self.post_resize_hold_deadline = None;
         self.flush_render_deltas_inner(true, true);
+        // The shell ended and nobody closed the terminal: what it left running stays.
+        let pty = Arc::clone(&self.pty);
+        let grace = Duration::from_millis(self.pty_grace_period_ms);
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || pty.close_ended(grace)).await {
+            tracing::warn!(pane_id = %self.pane_id, error = %err, "failed to close an ended pane");
+        }
         let _ = self.close_and_reap(false).await;
     }
 

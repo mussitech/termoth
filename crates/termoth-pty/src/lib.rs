@@ -9,6 +9,7 @@
 //! - A [`process_exists`] check by id that reads nothing else about the process, and
 //!   [`process_lineage_reader`] for one process's parent and start time, and [`process_cwd`] for
 //!   the folder it is in.
+//! - [`shell_jobs`]: the programs a person started in each terminal, on macOS and Linux.
 //! - On macOS and Linux, the process readers of the resource monitor. Nothing here reads a
 //!   process's arguments or environment.
 //! - Redacted [`PtyConfig`] debug formatting and nested agent environment scrubbing.
@@ -16,6 +17,7 @@
 #![deny(unsafe_code)]
 
 mod error;
+mod jobs;
 mod queue;
 mod session;
 mod shell;
@@ -26,6 +28,7 @@ mod sys;
 mod types;
 
 pub use error::PtyError;
+pub use jobs::{Job, ShellJobs, shell_jobs};
 pub use queue::{BoundedOutputQueue, PtyRead};
 pub use session::{PtySession, PtyWriter, default_working_dir};
 pub use shell::{
@@ -38,9 +41,7 @@ pub use shell_integration::{
 };
 #[cfg(target_os = "linux")]
 pub use sys::process_start_ticks;
-pub use sys::{
-    ProcessLineage, background_job, process_cwd, process_exists, process_lineage_reader,
-};
+pub use sys::{ProcessLineage, process_cwd, process_exists, process_lineage_reader};
 #[cfg(target_os = "macos")]
 pub use sys::{ProcessUsage, process_ids, process_kernel_name, process_path, process_usage};
 pub use types::{

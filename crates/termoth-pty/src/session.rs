@@ -74,6 +74,9 @@ struct SessionShared {
     /// The live shell's session was asked to end, so what is left of it is ended too.
     #[cfg(unix)]
     session_asked: AtomicBool,
+    /// The output ended by itself: nobody asked for the shell's jobs to end.
+    #[cfg(unix)]
+    spare_session: AtomicBool,
     writer_closed: AtomicBool,
     reader_stop: AtomicBool,
     grace_period_ms: u64,
@@ -403,14 +406,15 @@ impl SessionShared {
                     };
 
                     if should_signal {
-                        self.session_asked.store(true, Ordering::Release);
+                        let whole_session = !self.spare_session.load(Ordering::Acquire);
+                        self.session_asked.store(whole_session, Ordering::Release);
                         let fg_pgid = {
                             let master_guard = lock_unpoisoned(&self.master);
                             master_guard
                                 .as_ref()
                                 .and_then(|master| master.process_group_leader())
                         };
-                        sys::send_sigterm(fg_pgid, self.pid);
+                        sys::send_sigterm(fg_pgid, self.pid, whole_session);
                     }
                 }
             }
@@ -493,7 +497,8 @@ impl SessionShared {
                                 .as_ref()
                                 .and_then(|master| master.process_group_leader())
                         };
-                        sys::send_sigkill(fg_pgid, self.pid);
+                        let whole_session = !self.spare_session.load(Ordering::Acquire);
+                        sys::send_sigkill(fg_pgid, self.pid, whole_session);
                     }
 
                     #[cfg(windows)]
@@ -869,6 +874,8 @@ impl PtySession {
             soft_close_sent: AtomicBool::new(false),
             #[cfg(unix)]
             session_asked: AtomicBool::new(false),
+            #[cfg(unix)]
+            spare_session: AtomicBool::new(false),
             writer_closed: AtomicBool::new(false),
             reader_stop: AtomicBool::new(false),
             grace_period_ms: config.grace_period_ms,
@@ -1023,6 +1030,21 @@ impl PtySession {
     pub fn close(&self) -> Result<ExitStatus, PtyError> {
         self.shared
             .close_with_grace(Duration::from_millis(self.shared.grace_period_ms))
+    }
+
+    /// Closes after the output ended by itself, as when the shell runs `exit`: waits up to
+    /// `grace` for the shell, and leaves the jobs it did not end itself.
+    pub fn close_ended(&self, grace: Duration) -> Result<ExitStatus, PtyError> {
+        #[cfg(unix)]
+        self.shared.spare_session.store(true, Ordering::Release);
+        // The end of the output comes before the shell can be reaped.
+        let deadline = Instant::now().checked_add(grace);
+        while matches!(self.shared.try_wait_child(), Ok(None))
+            && deadline.is_some_and(|deadline| Instant::now() < deadline)
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.shared.close_with_grace(grace)
     }
 
     /// Executes the single-close Drain-on-Close FSM using an explicit grace duration.

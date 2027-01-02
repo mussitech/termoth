@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use termoth_protocol::{ApprovalId, CodingAgent, PaneId, PaneStatus, is_shell_or_wrapper};
+use termoth_pty::ShellJobs;
 
 /// What the app knows of one terminal that would close.
 #[derive(Debug, Clone, Copy)]
@@ -15,8 +16,8 @@ pub(super) struct PaneFacts<'a> {
     /// The foreground process and the size of the process tree, read for this decision; `None`
     /// when they could not be read.
     pub(super) sample: Option<(Option<&'a str>, usize)>,
-    /// The name of a job that runs behind the shell's prompt, where the OS tells.
-    pub(super) job: Option<&'a str>,
+    /// What a person started there, read for this decision; `None` where the OS will not tell.
+    pub(super) shell: Option<&'a ShellJobs>,
     /// The shell has marked the end of a command before.
     pub(super) marks_commands: bool,
     /// The terminal takes bracketed paste: a line editor waits for input.
@@ -46,19 +47,21 @@ fn running(facts: &PaneFacts<'_>) -> Option<(Running, Option<String>)> {
     if facts.untouched {
         return None;
     }
-    if let Some(job) = facts.job {
-        let name = name
-            .filter(|name| !is_shell_or_wrapper(name))
-            .unwrap_or(job);
-        return Some((Running::Program, Some(name.to_owned())));
-    }
-    let (Some(name), Some((_, processes @ 1..))) = (name, facts.sample) else {
-        return Some((Running::Unknown, None));
-    };
     // A command of the shell itself. After `exec` the end mark never comes, but the new shell's
     // line editor shows that it waits.
     let own_command =
         facts.status == Some(PaneStatus::Working) && facts.marks_commands && !facts.line_editor;
+    // The OS tells what a person started, so the other processes are the shell's helpers.
+    if let Some(found) = facts.shell {
+        if let Some(job) = &found.job {
+            return Some((Running::Program, Some(job.name.clone())));
+        }
+        let program = (!is_shell_or_wrapper(&found.leader)).then(|| found.leader.clone());
+        return (program.is_some() || own_command).then_some((Running::Program, program));
+    }
+    let (Some(name), Some((_, processes @ 1..))) = (name, facts.sample) else {
+        return Some((Running::Unknown, None));
+    };
     // A shell script looks like a shell. Only the shell's own mark says that the children of one
     // at its prompt are its helpers.
     let child = processes > 1 && facts.status != Some(PaneStatus::Idle);
@@ -74,6 +77,8 @@ pub(super) type Held = (Option<PaneId>, Option<ApprovalId>);
 pub(super) struct AtStake {
     pub(super) running: BTreeMap<PaneId, (Running, Option<String>)>,
     pub(super) approvals: BTreeSet<Held>,
+    /// The terminals whose named program may outlive them.
+    pub(super) may_stay: BTreeSet<PaneId>,
 }
 
 impl AtStake {
@@ -88,6 +93,10 @@ impl AtStake {
             all.insert(facts.pane);
             if let Some(what) = running(&facts) {
                 at_stake.running.insert(facts.pane, what);
+                let job = facts.shell.and_then(|found| found.job.as_ref());
+                if job.is_some_and(|job| job.may_stay) {
+                    at_stake.may_stay.insert(facts.pane);
+                }
             }
         }
         at_stake.approvals = approvals
@@ -160,7 +169,7 @@ mod tests {
             status: Some(status),
             untouched: false,
             sample,
-            job: None,
+            shell: None,
             marks_commands: false,
             line_editor: false,
             session: false,
@@ -169,12 +178,28 @@ mod tests {
         let with_child = Some((Some("bash"), 2));
         let idle = pane(1, PaneStatus::Idle, Some((Some("zsh"), 2)));
         assert!(AtStake::of([idle], []).is_empty());
-        // A job behind the prompt is not a helper of the idle shell.
-        let job = PaneFacts {
-            job: Some("bash"),
-            ..idle
+        // Where the OS tells: a prompt's helper is not asked about, marks or none, and a job is.
+        let read = |job| ShellJobs {
+            leader: "zsh".to_owned(),
+            job,
         };
-        assert!(!AtStake::of([job], []).is_empty());
+        let helpers = read(None);
+        let started = read(Some(termoth_pty::Job {
+            name: "node".to_owned(),
+            may_stay: false,
+        }));
+        for status in [PaneStatus::Idle, PaneStatus::Working] {
+            let helper = PaneFacts {
+                shell: Some(&helpers),
+                ..pane(1, status, Some((Some("gitstatusd"), 2)))
+            };
+            assert!(AtStake::of([helper], []).is_empty());
+            let job = PaneFacts {
+                shell: Some(&started),
+                ..helper
+            };
+            assert!(!AtStake::of([job], []).is_empty());
+        }
         // After `exec zsh` the end mark never comes: the new shell waits in its line editor.
         let replaced = PaneFacts {
             marks_commands: true,

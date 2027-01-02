@@ -4011,6 +4011,8 @@ async fn wait_for_session(state: &StdMutex<ConnectionState>) -> Result<Session, 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .failed_looks += 1;
         match failure {
+            // One that is ending will be gone: however long it takes, look again.
+            Some(failure) if failure.ending => {}
             Some(failure) => {
                 unusable += 1;
                 if unusable >= WAIT_UNUSABLE_LIMIT {

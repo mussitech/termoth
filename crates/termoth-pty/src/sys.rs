@@ -4,6 +4,11 @@
 //! All `unsafe` interactions in `termoth-pty` are strictly confined to this module and
 //! documented with explicit `// SAFETY:` invariants.
 
+#[cfg(unix)]
+use crate::jobs::Member;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::jobs::{Holds, Stream};
+
 /// Who started a process and when: all that is read to walk up a process tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessLineage {
@@ -496,75 +501,220 @@ pub(crate) fn verify_owner_only_dir(
     Ok(())
 }
 
-/// The live processes of the session `leader` leads, each as its id and process group.
+/// The live processes of the sessions `leaders` lead, in one pass over the process table.
 #[cfg(target_os = "macos")]
-fn session_members(leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+pub(crate) fn session_members(leaders: &[libc::pid_t]) -> Vec<Member> {
     process_ids()
         .into_iter()
         .filter_map(|id| {
             let pid = libc::pid_t::try_from(id).ok().filter(|pid| *pid > 0)?;
             // SAFETY: `getsid` takes a plain id and fails for one that names no process.
-            if unsafe { libc::getsid(pid) } != leader {
+            let session = unsafe { libc::getsid(pid) };
+            if !leaders.contains(&session) {
                 return None;
             }
-            let group = libc::pid_t::try_from(bsd_info(id)?.pbi_pgid).ok()?;
-            Some((pid, group))
+            // The short record is the one the OS also gives of another user's process.
+            let info = short_info(id).filter(|info| info.pbsi_status != libc::SZOMB)?;
+            let group = libc::pid_t::try_from(info.pbsi_pgid).ok()?;
+            Some(Member {
+                pid: id,
+                group,
+                session,
+            })
         })
         .collect()
 }
 
 #[cfg(target_os = "linux")]
-fn session_members(leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+pub(crate) fn session_members(leaders: &[libc::pid_t]) -> Vec<Member> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     entries
         .filter_map(|entry| {
-            let pid: libc::pid_t = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-            let stat = String::from_utf8_lossy(&stat);
-            // Fields 3 (state), 5 (group) and 6 (session) of proc(5), after the name.
-            let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
-            let state = fields.next()?;
-            let group = fields.nth(1)?.parse().ok()?;
-            let session: libc::pid_t = fields.next()?.parse().ok()?;
-            (session == leader && !matches!(state, "Z" | "X")).then_some((pid, group))
+            let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = Stat::read(pid)?;
+            (leaders.contains(&stat.session) && !stat.ended).then_some(Member {
+                pid,
+                group: stat.group,
+                session: stat.session,
+            })
         })
         .collect()
 }
 
 /// No way to list a session here.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn session_members(_leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+pub(crate) fn session_members(_leaders: &[libc::pid_t]) -> Vec<Member> {
     Vec::new()
 }
 
-/// The name of a job of the shell `shell_pid`: a process of its session outside the shell's own
-/// process group, as job control puts each command line. `None` when there is none, and where the
-/// OS has no sessions. Never reads arguments or environment.
-#[must_use]
-pub fn background_job(shell_pid: u32) -> Option<String> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let leader = libc::pid_t::try_from(shell_pid)
-            .ok()
-            .filter(|pid| *pid > 1)?;
-        let (pid, _) = session_members(leader)
-            .into_iter()
-            .find(|&(_, group)| group != leader)?;
-        #[cfg(target_os = "macos")]
-        let name = process_kernel_name(u32::try_from(pid).ok()?);
-        #[cfg(target_os = "linux")]
-        let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|name| name.trim_end().to_owned());
-        name.filter(|name| !name.is_empty())
+/// What is read of `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+struct Stat {
+    ended: bool,
+    group: libc::pid_t,
+    session: libc::pid_t,
+    terminal: u32,
+    foreground_group: libc::pid_t,
+}
+
+#[cfg(target_os = "linux")]
+impl Stat {
+    fn read(pid: u32) -> Option<Self> {
+        // The name may be cut in the middle of a character.
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        // Fields 3 (state) and 5 to 8 of proc(5), after the name.
+        let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
+        let state = fields.next()?;
+        Some(Self {
+            ended: matches!(state, "Z" | "X"),
+            group: fields.nth(1)?.parse().ok()?,
+            session: fields.next()?.parse().ok()?,
+            terminal: fields.next()?.parse::<i32>().ok()?.cast_unsigned(),
+            foreground_group: fields.next()?.parse().ok()?,
+        })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = shell_pid;
-        None
+}
+
+#[cfg(target_os = "macos")]
+fn short_info(pid: u32) -> Option<libc::proc_bsdshortinfo> {
+    // SAFETY: `PROC_PIDT_SHORTBSDINFO` writes a `proc_bsdshortinfo`.
+    unsafe { pid_info(pid, libc::PROC_PIDT_SHORTBSDINFO) }
+}
+
+/// The kernel's name for a process, which may be another user's. Never reads arguments.
+#[cfg(target_os = "macos")]
+pub(crate) fn member_name(pid: u32) -> Option<String> {
+    process_kernel_name(pid).or_else(|| {
+        let name: Vec<u8> = short_info(pid)?
+            .pbsi_comm
+            .iter()
+            .map(|&byte| byte.cast_unsigned())
+            .take_while(|&byte| byte != 0)
+            .collect();
+        (!name.is_empty()).then(|| String::from_utf8_lossy(&name).into_owned())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn member_name(pid: u32) -> Option<String> {
+    let name = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
+    let name = String::from_utf8_lossy(&name).trim_end().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// `struct proc_fileinfo` of `<sys/proc_info.h>`, which `libc` does not have.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcFileInfo {
+    _open_flags: u32,
+    _status: u32,
+    _offset: i64,
+    _kind: i32,
+    _guard_flags: u32,
+}
+
+/// `struct vnode_fdinfo` of `<sys/proc_info.h>`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VnodeFdInfo {
+    _file: ProcFileInfo,
+    vnode: libc::vnode_info,
+}
+
+/// What descriptor `fd` of a process is, `terminal` being the device of its terminal.
+#[cfg(target_os = "macos")]
+fn stream(pid: u32, fd: libc::c_int, terminal: u32) -> Stream {
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    let (Ok(pid), Ok(size)) = (
+        libc::c_int::try_from(pid),
+        libc::c_int::try_from(std::mem::size_of::<VnodeFdInfo>()),
+    ) else {
+        return Stream::Other;
+    };
+    // SAFETY: a plain C struct of integers, for which all zeroes is valid.
+    let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid output buffer of exactly `size` bytes.
+    let read = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEINFO,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    // A pipe or a socket is no vnode, and gives nothing.
+    if read != size {
+        return Stream::Other;
     }
+    let stat = info.vnode.vi_stat;
+    match stat.vst_mode & libc::S_IFMT {
+        libc::S_IFCHR if stat.vst_rdev == terminal => Stream::Terminal,
+        libc::S_IFREG => Stream::File,
+        _ => Stream::Other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stream(pid: u32, fd: u32, terminal: u32) -> Stream {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match std::fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
+        Ok(found) if found.file_type().is_char_device() && found.rdev() == u64::from(terminal) => {
+            Stream::Terminal
+        }
+        Ok(found) if found.is_file() => Stream::File,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Stream::Hidden,
+        _ => Stream::Other,
+    }
+}
+
+/// Whose a process is, whether it is in front at its terminal, and what its input and output are.
+#[cfg(target_os = "macos")]
+pub(crate) fn member_holds(member: &Member) -> Option<Holds> {
+    // SAFETY: `geteuid` takes no arguments and never fails.
+    let me = unsafe { libc::geteuid() };
+    if short_info(member.pid)?.pbsi_uid != me {
+        return Some(Holds {
+            foreign: true,
+            foreground: false,
+            input: Stream::Hidden,
+            output: Stream::Hidden,
+        });
+    }
+    let info = bsd_info(member.pid)?;
+    Some(Holds {
+        foreign: false,
+        foreground: libc::pid_t::try_from(info.e_tpgid).ok() == Some(member.group),
+        input: stream(member.pid, libc::STDIN_FILENO, info.e_tdev),
+        output: stream(member.pid, libc::STDOUT_FILENO, info.e_tdev),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn member_holds(member: &Member) -> Option<Holds> {
+    // SAFETY: `geteuid` takes no arguments and never fails.
+    let me = unsafe { libc::geteuid() };
+    let stat = Stat::read(member.pid)?;
+    // The effective user, second of the line: the owner of the files in `/proc` is not it for a
+    // process that forbids tracing.
+    let status = std::fs::read(format!("/proc/{}/status", member.pid)).ok()?;
+    let user: libc::uid_t = String::from_utf8_lossy(&status)
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_ascii_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(Holds {
+        foreign: user != me,
+        foreground: stat.foreground_group == member.group,
+        input: stream(member.pid, 0, stat.terminal),
+        output: stream(member.pid, 1, stat.terminal),
+    })
 }
 
 /// The process groups of the session the child `leader` leads. A process that left the session
@@ -581,11 +731,15 @@ pub(crate) fn session_groups(leader: u32, leader_reaped: bool) -> Vec<libc::pid_
     if leader == unsafe { libc::getsid(0) } {
         return Vec::new();
     }
-    let members = session_members(leader);
-    if leader_reaped && members.iter().any(|&(pid, _)| pid == leader) {
+    let members = session_members(&[leader]);
+    if leader_reaped
+        && members
+            .iter()
+            .any(|member| libc::pid_t::try_from(member.pid) == Ok(leader))
+    {
         return Vec::new();
     }
-    let mut groups: Vec<libc::pid_t> = members.into_iter().map(|(_, group)| group).collect();
+    let mut groups: Vec<libc::pid_t> = members.into_iter().map(|member| member.group).collect();
     groups.sort_unstable();
     groups.dedup();
     groups
@@ -611,25 +765,41 @@ pub(crate) fn signal_groups(groups: &[libc::pid_t], signal: libc::c_int) {
 }
 
 #[cfg(unix)]
-pub(crate) fn send_sigterm(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>) {
-    send_unix_signal(fg_pgid, child_pid, libc::SIGTERM);
+pub(crate) fn send_sigterm(
+    fg_pgid: Option<libc::pid_t>,
+    child_pid: Option<u32>,
+    whole_session: bool,
+) {
+    send_unix_signal(fg_pgid, child_pid, whole_session, libc::SIGTERM);
 }
 
 #[cfg(unix)]
-pub(crate) fn send_sigkill(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>) {
-    send_unix_signal(fg_pgid, child_pid, libc::SIGKILL);
+pub(crate) fn send_sigkill(
+    fg_pgid: Option<libc::pid_t>,
+    child_pid: Option<u32>,
+    whole_session: bool,
+) {
+    send_unix_signal(fg_pgid, child_pid, whole_session, libc::SIGKILL);
 }
 
-/// Signals every group of the unreaped child's session, its foreground group and the child.
+/// Signals the unreaped child and its foreground group, and with `whole_session` every other group
+/// of its session.
 #[cfg(unix)]
-fn send_unix_signal(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>, signal: libc::c_int) {
+fn send_unix_signal(
+    fg_pgid: Option<libc::pid_t>,
+    child_pid: Option<u32>,
+    whole_session: bool,
+    signal: libc::c_int,
+) {
     // SAFETY: `getpgrp` takes no arguments, has no pointer preconditions, and is always safe to call.
     let caller_pgrp = unsafe { libc::getpgrp() };
     let child = child_pid
         .and_then(|p| libc::pid_t::try_from(p).ok())
         .filter(|&pid| pid > 1 && pid != caller_pgrp);
 
-    let mut groups = child_pid.map_or_else(Vec::new, |pid| session_groups(pid, false));
+    let mut groups = child_pid
+        .filter(|_| whole_session)
+        .map_or_else(Vec::new, |pid| session_groups(pid, false));
     // The child was spawned with `setsid()`, so its id is also its group's.
     groups.extend(fg_pgid.into_iter().chain(child));
     groups.sort_unstable();
