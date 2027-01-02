@@ -758,10 +758,10 @@ mod tests {
         // Nor does it go while it stands for a wait of another window.
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
         notifier.update(at(&mut judge, start, 0), 7, 1, &open, &mut judge);
-        judge.0.note("termoth.wait.7.9", Some(1), 2, true);
+        judge.0.note("termoth.wait.7.10", Some(1), 2, true);
         let ended = notifier.update(at(&mut judge, start, 1_000), 7, 1, &[], &mut judge);
         assert_eq!(ended.len(), 9);
-        judge.0.forget("termoth.wait.7.9", 2);
+        judge.0.forget("termoth.wait.7.10", 2);
         let ended = notifier.update(at(&mut judge, start, 2_000), 7, 1, &[], &mut judge);
         assert_eq!(ended.len(), 1);
     }
