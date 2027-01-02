@@ -475,13 +475,11 @@ pub const fn pane_status_to_cursor_state(status: PaneStatus) -> CursorState {
         PaneStatus::NeedsYou => CursorState::NeedsYou,
         PaneStatus::Idle => CursorState::Idle,
         PaneStatus::Stuck => CursorState::Stuck,
-        PaneStatus::Exited { code } => {
-            if code == 0 {
-                CursorState::Idle
-            } else {
-                CursorState::Stuck
-            }
-        }
+        // An end nobody saw is no failure.
+        PaneStatus::Exited {
+            code: 0 | UNKNOWN_EXIT,
+        } => CursorState::Idle,
+        PaneStatus::Exited { .. } => CursorState::Stuck,
     }
 }
 

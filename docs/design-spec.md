@@ -35,7 +35,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 | --- | --- | --- | --- | --- |
 | `Working` | `luz` | `#8fcf7d` | Steady (no blink) | Active process or agent currently executing |
 | `NeedsYou` | `cursor` | `#d9b36a` | Blinks (steady under reduced motion) | Interactive prompt, pending approval, or user input required |
-| `Idle` | `linha`; sidebar: `papel` at 14% over the surface | `#3a3d3e` on chrome bars | Steady (no blink) | Shell resting at prompt with no pending action |
+| `Idle` | `linha`; sidebar: `papel` at 14% over the surface | `#3a3d3e` on chrome bars | Steady (no blink) | Shell resting at prompt with no pending action, or ended with code `0` or none known |
 | `Stuck` | `erro` | `#e0736b` | Steady (no blink) | Failed command, blocked process, or error needing recovery |
 
 ## 4. Typography
