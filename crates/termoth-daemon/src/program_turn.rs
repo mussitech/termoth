@@ -69,12 +69,12 @@ impl ProgramTurn {
                         self.task_report(*state, id);
                     }
                 }
-                // With no foreground group, only the shell's prompt tells that a task's program
-                // is gone.
+                // The shell's prompt tells that a task's program is gone, also where the
+                // foreground job does not, as with an agent over ssh.
                 VtEffect::SemanticPrompt {
                     kind: SemanticEventKind::PromptStart,
                     ..
-                } if foreground_group.is_none() => self.tasks.clear(),
+                } => self.tasks.clear(),
                 _ => continue,
             }
             // Here, as it may wait again before the pane status is looked at.
@@ -98,6 +98,10 @@ impl ProgramTurn {
     fn report(&mut self, state: ProgramStatusState, now: Instant, now_ms: u64) {
         self.heard_ms = Some(now_ms);
         self.waiting_ms = waits_on_the_person(state).then(|| self.waiting_ms.unwrap_or(now_ms));
+        // A turn that is over, an interrupted one included, leaves no task behind.
+        if matches!(state, ProgramStatusState::Idle | ProgramStatusState::Done) {
+            self.tasks.clear();
+        }
         match state {
             ProgramStatusState::Working => {
                 self.since_ms = self.running_since(now).or(Some(now_ms));
@@ -118,7 +122,8 @@ impl ProgramTurn {
     /// Takes the pane status after the effects, so that every wait has a start. What another
     /// foreground job left waiting, as an agent that was killed does, is not this job's wait.
     // shortcut: no foreground group on Windows, so a killed agent's wait stands there until the
-    // next agent's own report, and a killed task's until the shell's prompt mark.
+    // next agent's own report, and a killed task's until the shell's prompt mark or, as cmd.exe
+    // marks none, the next agent's own Idle or Done.
     pub(crate) fn pane_status(
         &mut self,
         needs_you: bool,
@@ -276,5 +281,11 @@ mod tests {
         assert_eq!(pane(&mut turn, false, 123, 4), Some(120_000));
         say(&mut turn, ProgramStatusState::Done, "b", 124, 4);
         assert_eq!(pane(&mut turn, false, 124, 4), None);
+
+        // The agent is interrupted while a task waits: its own Idle ends that wait too.
+        say(&mut turn, ProgramStatusState::Blocked, "a", 130, 4);
+        assert_eq!(pane(&mut turn, true, 130, 4), Some(130_000));
+        say(&mut turn, ProgramStatusState::Idle, "", 131, 4);
+        assert_eq!(pane(&mut turn, false, 131, 4), None);
     }
 }
