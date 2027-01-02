@@ -26,6 +26,9 @@ const PUNCTUATION: &str = "_./=:,@+-~";
 /// What a harmless command names, to be looked up on disk from the folder it runs in.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ShellReads {
+    /// A git command, which is only what it seems inside a repository: outside one, `diff`
+    /// compares any two files and prints them.
+    pub(crate) git: bool,
     /// Words that may be paths. One that exists must lead to an open place of the project.
     pub(crate) paths: Vec<String>,
     /// Each must be an existing open file of the project, as the command prints what is in it.
@@ -219,7 +222,10 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
     // `show`, and a `diff` that prints content, also print a blob given by its id.
     let prints_objects =
         matches!(words, ["git", "show", ..]) || content && matches!(words, ["git", "diff", ..]);
-    let mut reads = ShellReads::default();
+    let mut reads = ShellReads {
+        git: words.first() == Some(&"git"),
+        ..ShellReads::default()
+    };
     let mut after_dashes = false;
     let mut rest = rest.iter();
     while let Some(&word) = rest.next() {
@@ -236,15 +242,20 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
                 || !flags.is_empty() && flags.chars().all(|c| options.letters.contains(c))
                 // `head -20`, `git log -5`.
                 || !options.counts.is_empty() && is_number(flags)
-        } else if prints_objects && !after_dashes && !word.contains(':') && !names_a_commit(word) {
-            // Git compares two blobs only without paths, and content needs them named.
-            if matches!(words, ["git", "diff", ..]) && word.contains("..") {
-                true
-            } else if may_be_branch(word) {
-                reads.branches.push(word.to_owned());
-                true
-            } else {
-                false
+        } else if prints_objects
+            && !after_dashes
+            && !word.contains(':')
+            && (word.contains("..") || !names_a_commit(word))
+        {
+            match word.split_once("...").or_else(|| word.split_once("..")) {
+                // A range, where an end left out is `HEAD`. `..` alone is the folder above.
+                Some((from, to)) => {
+                    !(from.is_empty() && to.is_empty())
+                        && [from, to]
+                            .into_iter()
+                            .all(|end| end.is_empty() || is_commit(end, &mut reads.branches))
+                }
+                None => is_commit(word, &mut reads.branches),
             }
         } else {
             match operands {
@@ -271,6 +282,23 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
         _ => !content || !reads.files.is_empty(),
     };
     named.then_some(reads)
+}
+
+/// Whether one end of a revision names a commit: `HEAD` or a branch, which is still to be
+/// proven, each possibly with `~n`.
+fn is_commit(word: &str, branches: &mut Vec<String>) -> bool {
+    let name = match word.rsplit_once('~') {
+        Some((from, back)) if back.is_empty() || is_number(back) => from,
+        _ => word,
+    };
+    if name == "HEAD" {
+        return true;
+    }
+    let branch = may_be_branch(name);
+    if branch {
+        branches.push(name.to_owned());
+    }
+    branch
 }
 
 /// Whether a word can be asked about as a branch: not one git may read as an object's id.

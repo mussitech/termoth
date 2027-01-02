@@ -47,10 +47,7 @@ impl Projects {
     /// `real`, canonical, from the project holding it: the innermost, as a worktree under the
     /// `.worktrees` of another checkout.
     pub(crate) fn relative(&self, real: &Path) -> Option<String> {
-        let sister = real
-            .ancestors()
-            .take_while(|dir| !self.is_own(dir))
-            .find(|dir| self.is_sister(dir));
+        let sister = self.sister_holding(real);
         let rest = self
             .own
             .iter()
@@ -59,6 +56,14 @@ impl Projects {
             .filter_map(|root| real.strip_prefix(root).ok())
             .min_by_key(|rest| rest.components().count())?;
         rest.to_str().map(str::to_owned)
+    }
+
+    /// The other checkout of an own repository that holds the canonical `real`, when it is
+    /// closer to it than any folder the call works in.
+    pub(crate) fn sister_holding<'a>(&self, real: &'a Path) -> Option<&'a Path> {
+        real.ancestors()
+            .take_while(|dir| !self.is_own(dir))
+            .find(|dir| self.is_sister(dir))
     }
 
     /// Whether the canonical `dir` is the folder of a project.

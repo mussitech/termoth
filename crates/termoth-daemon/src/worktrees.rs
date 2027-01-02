@@ -28,6 +28,50 @@ pub(crate) fn common_dir(checkout: &Path) -> Option<PathBuf> {
 /// A repository with more refs in one file than this proves no name.
 const MAX_PACKED_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The checkout git works in when run in a folder.
+pub(crate) struct Repository {
+    pub(crate) checkout: PathBuf,
+    /// Shared by every checkout.
+    common: PathBuf,
+    /// A linked worktree has refs of its own beside the shared ones.
+    own: PathBuf,
+}
+
+/// The repository git finds from `folder`, `None` on any doubt: git passes over a `.git` that is
+/// not whole, and takes a folder with a `HEAD` of its own for a bare repository.
+pub(crate) fn repository(folder: &Path) -> Option<Repository> {
+    // Git starts where the folder leads, and worktrees are registered by their real paths.
+    let folder = fs::canonicalize(folder).ok()?;
+    let mut checkout = None;
+    for dir in folder.ancestors() {
+        if dir.join(".git").symlink_metadata().is_ok() {
+            checkout = Some(dir);
+            break;
+        }
+        if dir.join("HEAD").symlink_metadata().is_ok() {
+            return None;
+        }
+    }
+    let checkout = checkout?;
+    let common = common_dir(checkout)?;
+    let marker = checkout.join(".git");
+    let own = if marker.is_dir() {
+        common.clone()
+    } else {
+        named_by(&marker, "gitdir: ", checkout)?
+    };
+    let head = small_file(&own.join("HEAD"))?;
+    let head = head.trim_end();
+    let whole = (head.starts_with("ref: refs/") || is_object_id(head))
+        && common.join("objects").is_dir()
+        && common.join("refs").is_dir();
+    whole.then(|| Repository {
+        checkout: checkout.to_path_buf(),
+        common,
+        own,
+    })
+}
+
 /// Whether git, run in `folder`, takes `name` for a branch or a remote branch, which is a commit:
 /// no ref it looks at first, a tag among them, has the name. `false` on any doubt.
 pub(crate) fn names_branch(folder: &Path, name: &str) -> bool {
@@ -35,17 +79,7 @@ pub(crate) fn names_branch(folder: &Path, name: &str) -> bool {
 }
 
 fn branch_of(folder: &Path, name: &str) -> Option<()> {
-    let checkout = folder
-        .ancestors()
-        .find(|dir| dir.join(".git").symlink_metadata().is_ok())?;
-    let common = common_dir(checkout)?;
-    let marker = checkout.join(".git");
-    // A linked worktree has refs of its own beside the shared ones.
-    let own = if marker.is_dir() {
-        common.clone()
-    } else {
-        named_by(&marker, "gitdir: ", checkout)?
-    };
+    let Repository { common, own, .. } = repository(folder)?;
     let absent = |file: PathBuf| match file.symlink_metadata() {
         Ok(found) => found.is_dir(),
         Err(err) => err.kind() == ErrorKind::NotFound,

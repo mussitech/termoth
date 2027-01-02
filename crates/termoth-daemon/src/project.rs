@@ -13,7 +13,7 @@ use crate::patch_paths::{Patch, patch_of};
 use crate::project_root::Projects;
 use crate::read_only::{ShellReads, is_open_path, is_writable_path, read_only};
 use crate::read_tools::reads_open_paths;
-use crate::worktrees::names_branch;
+use crate::worktrees::{names_branch, repository};
 
 /// A call that names more folders than this is not looked into.
 const MAX_RUN_FOLDERS: usize = 4;
@@ -31,7 +31,7 @@ pub(crate) struct Checked {
 }
 
 /// The title of a file tool's request: the action and the file, by its path from the project when
-/// it is inside one, then what the hook said about the rest. A title that does not hold the path
+/// it is in the checkout the agent works in, then what the hook said about the rest. A title that does not hold the path
 /// as given is kept.
 pub(crate) fn file_title(summary: &str, tool: &str, path: &str, inside: Option<&str>) -> String {
     let split = [format!("{tool} {path}"), format!("{tool} '{path}'")]
@@ -55,6 +55,8 @@ struct Found {
     runs: Option<Vec<String>>,
     shell: Option<Vec<String>>,
     edit: Option<String>,
+    /// The edited file is in the checkout the call works in, not in another of its repository.
+    edit_in_own: bool,
     patch: Option<Vec<String>>,
 }
 
@@ -105,7 +107,8 @@ pub(crate) async fn check(
     checked.patch_inside = checked
         .patch_inside
         .map(|_| found.patch.is_some_and(|paths| paths.iter().all(written)));
-    (checked, found.edit)
+    // In another checkout, a path from its folder would read as the file here.
+    (checked, found.edit.filter(|_| found.edit_in_own))
 }
 
 fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>) -> Found {
@@ -146,6 +149,9 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
         _ => None,
     });
     let shell = reads.zip(base).and_then(|(reads, base)| {
+        if reads.git {
+            projects.inside(&repository(base)?.checkout)?;
+        }
         let mut found = Vec::new();
         for path in &reads.paths {
             let path = base.join(path);
@@ -166,15 +172,19 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
         }
         Some(found)
     });
-    let edit = context
+    let edited = context
         .edit
         .as_ref()
         .and_then(|edit| written_to(&projects, &from(&edit.path)?));
+    let edit_in_own = edited
+        .as_ref()
+        .is_some_and(|real| projects.sister_holding(real).is_none());
+    let edit = edited.and_then(|real| projects.relative(&real));
     let patch = match patch {
         Some(Patch::Writes(paths)) => base.and_then(|base| {
             paths
                 .iter()
-                .map(|path| written_to(&projects, &base.join(path)))
+                .map(|path| projects.relative(&written_to(&projects, &base.join(path))?))
                 .collect()
         }),
         _ => None,
@@ -183,14 +193,15 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
         runs,
         shell,
         edit,
+        edit_in_own,
         patch,
     }
 }
 
-/// Where a write to `named` lands, from its project folder: a file that is there, or one to be
+/// Where a write to `named` lands, canonical, in a project: a file that is there, or one to be
 /// made, with its folders, below a folder that is. `None` when the way from the project holds a
 /// link, or the file has another name elsewhere.
-fn written_to(projects: &Projects, named: &Path) -> Option<String> {
+fn written_to(projects: &Projects, named: &Path) -> Option<PathBuf> {
     if named.components().any(|part| part == Component::ParentDir) {
         return None;
     }
@@ -214,7 +225,7 @@ fn written_to(projects: &Projects, named: &Path) -> Option<String> {
         if projects.is_root(&fs::canonicalize(dir).ok()?) {
             let mut real = fs::canonicalize(existing).ok()?;
             real.extend(named.strip_prefix(existing).ok()?.components());
-            return projects.relative(&real);
+            return Some(real);
         }
         if dir.symlink_metadata().ok()?.file_type().is_symlink() {
             return None;
@@ -256,6 +267,7 @@ mod tests {
             "repo/.env",
             "repo/.gitignore",
             "repo/.git/config",
+            "away/notes.txt",
             "away/b",
             "outside",
         ] {
@@ -339,6 +351,14 @@ mod tests {
             .reads_open
         };
         assert!(reads("cat a.rs", &["src"]).await);
+        // A `.git` that is not whole is passed over by git.
+        assert!(!reads("git status", &[]).await);
+        fs::create_dir_all(repo.join(".git/objects"))?;
+        fs::create_dir_all(repo.join(".git/refs"))?;
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        assert!(reads("git status", &[]).await);
+        assert!(reads("git log --oneline -5", &["src"]).await);
+        assert!(reads("git diff --stat", &[]).await);
         assert!(reads("git diff -- src/a.rs", &[]).await);
         assert!(!reads("cat config", &[".git"]).await);
         assert!(!reads("cat src/link", &[]).await);
@@ -359,12 +379,68 @@ mod tests {
         assert!(reads("git show main --stat", &[]).await);
         assert!(reads("git diff main -- src/a.rs", &[]).await);
         assert!(reads("git diff origin/main -- src/a.rs", &[]).await);
+        for line in [
+            "git diff main..HEAD -- src/a.rs",
+            "git diff origin/main...HEAD~2 -- src/a.rs",
+            "git diff main~1.. -- src/a.rs",
+        ] {
+            assert!(reads(line, &[]).await, "{line}");
+        }
+        for line in [
+            "git diff gone..HEAD -- src/a.rs",
+            "git diff HEAD..v1 -- src/a.rs",
+            "git diff .. -- src/a.rs",
+            "git diff ../away/b -- src/a.rs",
+            "git diff src/../../away/b -- src/a.rs",
+            "git diff ../away/b src/a.rs",
+            "git diff --stat ../away/b src/a.rs",
+        ] {
+            assert!(!reads(line, &[]).await, "{line}");
+        }
+        // A folder with a `HEAD` is a bare repository to git, with settings of its own.
+        fs::write(repo.join("src/HEAD"), "x")?;
+        assert!(!reads("git status", &["src"]).await);
         for name in ["both", "v1", "packed", "gone"] {
             let line = format!("git diff {name} -- src/a.rs");
             assert!(!reads(&line, &[]).await, "{name}");
         }
         let away = dir.join("away").to_string_lossy().into_owned();
         assert!(!reads("cat b", &[&away]).await);
+        // Without a repository, git compares the files it is given and prints them.
+        let reads_outside_git = async |line: &str| {
+            let exact = ExactCommand {
+                parts: vec![ExactPart {
+                    field: "command".to_owned(),
+                    argv: false,
+                    words: vec![ExactText::new(line.to_owned())],
+                }],
+                missing_bytes: 0,
+                missing_words: 0,
+            };
+            let context = AskContext {
+                folders: vec![away.clone()],
+                run_in: Vec::new(),
+                edit: None,
+            };
+            let checked = check(
+                &probes,
+                Some("Bash"),
+                Some(&exact),
+                Some(&context),
+                &classifier,
+            );
+            checked.await.0.reads_open
+        };
+        assert!(reads_outside_git("cat notes.txt").await);
+        for line in [
+            "git diff ../outside -- notes.txt",
+            "git diff a..b -- notes.txt",
+            "git diff -- b notes.txt",
+            "git diff --stat b notes.txt",
+            "git status",
+        ] {
+            assert!(!reads_outside_git(line).await, "{line}");
+        }
         assert!(!reads("ls", &["away"]).await);
 
         // No context, or no project folder, is outside.
@@ -419,9 +495,17 @@ mod tests {
             fs::create_dir_all(dir.join(folder))?;
         }
         std::os::unix::fs::symlink(dir.join("volume"), repo.join(".worktrees"))?;
+        let head = "ref: refs/heads/main\n";
+        for folder in ["repo/.git/objects", "repo/.git/refs/heads"] {
+            fs::create_dir_all(dir.join(folder))?;
+        }
+        fs::write(repo.join(".git/HEAD"), head)?;
+        let id = "0123456789012345678901234567890123456789\n";
+        fs::write(repo.join(".git/refs/heads/main"), id)?;
         let register = |id: &str, worktree: &str| -> std::io::Result<()> {
             let entry = repo.join(".git/worktrees").join(id);
             fs::create_dir_all(&entry)?;
+            fs::write(entry.join("HEAD"), head)?;
             let marker = dir.join(worktree).join(".git");
             fs::write(entry.join("gitdir"), format!("{}\n", marker.display()))
         };
@@ -458,6 +542,46 @@ mod tests {
                 .0
                 .edits_inside
         };
+        let exact = ExactCommand {
+            parts: vec![ExactPart {
+                field: "command".to_owned(),
+                argv: false,
+                words: vec![ExactText::new("git show main --stat".to_owned())],
+            }],
+            missing_bytes: 0,
+            missing_words: 0,
+        };
+        for cwd in ["repo/.worktrees/a", "repo/.claude/worktrees/b", "repo"] {
+            let context = AskContext {
+                folders: vec![dir.join(cwd).to_string_lossy().into_owned()],
+                run_in: Vec::new(),
+                edit: None,
+            };
+            let checked = check(
+                &probes,
+                Some("Bash"),
+                Some(&exact),
+                Some(&context),
+                &classifier,
+            );
+            assert!(checked.await.0.reads_open, "{cwd}");
+        }
+        // Only a file of the checkout the call works in is titled by its path from there.
+        for (path, title) in [
+            ("repo/src/new.rs", Some("src/new.rs")),
+            ("repo/.claude/worktrees/b/new.rs", None),
+        ] {
+            let context = AskContext {
+                folders: vec![dir.join("repo").to_string_lossy().into_owned()],
+                run_in: Vec::new(),
+                edit: Some(FileEdit {
+                    path: dir.join(path).to_string_lossy().into_owned(),
+                    bytes: 1,
+                }),
+            };
+            let found = check(&probes, Some("Write"), None, Some(&context), &classifier).await;
+            assert_eq!(found.1.as_deref(), title, "{path}");
+        }
         for (cwd, path, inside) in [
             ("repo", "repo/.worktrees/a/new.rs", true),
             ("repo", "volume/a/new.rs", true),
