@@ -205,6 +205,7 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 
 - Drag selects, `Option`/`Alt` drag selects a rectangle, `Shift`+click extends, and `Shift`+drag selects over a program that takes the mouse. Select all takes what is on screen.
 - Clear (`⌘K`, `Ctrl+Shift+K`) forgets the history and the screen above the cursor's line. It does nothing to a full-screen program.
+- A program may put text on the clipboard (OSC 52, at most 256 KiB), only from the focused pane of the active window. `Programs may write the clipboard` turns it off; it is on by default. No program can read the clipboard.
 - `Copy on select` (off by default) copies when the selection is let go.
 - A right click on a terminal whose program does not take the mouse opens its menu: Copy, Paste, Select All, Clear, Search, Split Right, Split Down, Close Pane.
 

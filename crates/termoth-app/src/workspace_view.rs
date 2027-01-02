@@ -655,6 +655,7 @@ pub struct WorkspaceView {
     pastes: Pastes,
     /// "Copy on select".
     copy_on_select: crate::state_persist::SavedSwitch,
+    clipboard_write: crate::state_persist::SavedSwitch,
     daemon_settings: DaemonSettingsChoice,
     daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
@@ -1019,6 +1020,7 @@ impl WorkspaceView {
             new_terminals: NewTerminals::new(choices.new_terminals),
             pastes: Pastes::new(choices.paste_warning),
             copy_on_select: crate::state_persist::SavedSwitch::new(choices.copy_on_select),
+            clipboard_write: crate::state_persist::SavedSwitch::new(choices.clipboard_write),
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
@@ -3878,6 +3880,7 @@ impl WorkspaceView {
             self.new_terminals.saved.load(&choices.new_terminals);
             self.pastes.warning.load(choices.paste_warning);
             self.copy_on_select.load(choices.copy_on_select);
+            self.clipboard_write.load(choices.clipboard_write);
             self.apply_copy_on_select(cx);
         }
         self.apply_terminal_font(cx);
@@ -4639,6 +4642,15 @@ impl WorkspaceView {
                 }
             }
             // The control plane refresh this notice triggers happens in the runtime.
+            DaemonUiEvent::ClipboardWrite {
+                pane_id,
+                text,
+                connection_generation,
+            } => {
+                if self.daemon.accept_connection(connection_generation) {
+                    self.apply_clipboard_write(pane_id, text, window, cx);
+                }
+            }
             DaemonUiEvent::HookEventNotice { .. } => {}
             DaemonUiEvent::ApprovalResolved {
                 approval_id,

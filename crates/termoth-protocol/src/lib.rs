@@ -33,21 +33,22 @@ pub use hooks::{
 pub use messages::{
     AGENT_REPORTS_MIN_MINOR, AgentActivity, AgentReport, ApprovalDecision, ApprovalId,
     ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel, ApprovalSource, CLEAR_PANE_MIN_MINOR,
-    ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage, HookEventNotice,
-    HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR, MAX_APPROVAL_TIMEOUT_MS,
-    MAX_HOOK_EVENTS, MAX_MTHOP_DISMISS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
-    MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
-    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseButton,
-    MouseInput, MousePosition, MthopBusState, MthopDismissOutcome, MthopDismissRefusal,
-    MthopDismissReply, MthopDismissRequest, MthopDismissResult, MthopDismissSupport,
-    MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest, MthopForgetResult,
-    MthopPeerLocated, MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, MthopQuota,
-    MthopQuotaEntry, MthopQuotaWindow, MthopResumable, MthopResumeOutcome, MthopResumeRefusal,
-    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackStatus,
-    PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR,
-    SHA256_HEX_LEN, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
+    CLIPBOARD_WRITE_MIN_MINOR, ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR,
+    DaemonMessage, HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR,
+    MAX_APPROVAL_TIMEOUT_MS, MAX_CLIPBOARD_WRITE_BYTES, MAX_HOOK_EVENTS, MAX_MTHOP_DISMISS,
+    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
+    MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
+    MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseButton, MouseInput,
+    MousePosition, MthopBusState, MthopDismissOutcome, MthopDismissRefusal, MthopDismissReply,
+    MthopDismissRequest, MthopDismissResult, MthopDismissSupport, MthopForgetOutcome,
+    MthopForgetRefusal, MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerLocation,
+    MthopPeerStatus, MthopPeerSummary, MthopQuota, MthopQuotaEntry, MthopQuotaWindow,
+    MthopResumable, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    MthopSessionAccount, PANE_TAGS_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackStatus, PackSummary,
+    PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait, PendingAskPriority,
+    PendingAskSource, PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR, SHA256_HEX_LEN,
+    ScrollTo, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
     TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper, shows_another_place};
@@ -857,7 +858,14 @@ mod tests {
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
         // The next free one, with bytes enough that only the discriminant can be refused.
-        assert!(postcard::from_bytes::<ClientMessage>(&[46, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[47, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        let accept = ClientMessage::AcceptClipboardWrites;
+        assert_eq!(postcard::to_allocvec(&accept)?, [46]);
+        let written = DaemonMessage::ClipboardWrite {
+            pane_id: PaneId(1),
+            text: String::new(),
+        };
+        assert_eq!(postcard::to_allocvec(&written)?.first(), Some(&39));
         let clear = ClientMessage::ClearPane { pane_id: PaneId(1) };
         assert_eq!(postcard::to_allocvec(&clear)?.first(), Some(&45));
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);

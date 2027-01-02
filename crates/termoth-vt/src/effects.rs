@@ -304,6 +304,13 @@ impl OwnedEffectSink {
         self.raw.cast::<c_void>()
     }
 
+    pub(crate) fn allow_clipboard_write(&mut self) {
+        // SAFETY: Exclusive `&mut self` guarantees no terminal callback is executing.
+        unsafe {
+            (*self.raw).allow_clipboard_write = true;
+        }
+    }
+
     pub(crate) fn set_grid_size(&mut self, grid_size: GridSizePx) {
         // SAFETY: Exclusive `&mut self` guarantees no terminal callback is executing.
         unsafe {

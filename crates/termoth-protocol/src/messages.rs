@@ -73,6 +73,13 @@ pub const SCROLL_MIN_MINOR: u16 = 14;
 /// [`ClientMessage::ClearPane`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const CLEAR_PANE_MIN_MINOR: u16 = 24;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::AcceptClipboardWrites`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const CLIPBOARD_WRITE_MIN_MINOR: u16 = 24;
+
+/// Largest text a program may put on the clipboard.
+pub const MAX_CLIPBOARD_WRITE_BYTES: usize = 256 * 1024;
+
 /// Where to move a pane's viewport. The daemon clamps every value to the retained history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScrollTo {
@@ -1293,6 +1300,9 @@ pub enum ClientMessage {
     ClearPane {
         pane_id: PaneId,
     },
+    /// This connection takes [`DaemonMessage::ClipboardWrite`] for the panes it is attached to.
+    /// Send only when the daemon's `Pong` reports at least [`CLIPBOARD_WRITE_MIN_MINOR`].
+    AcceptClipboardWrites,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1384,6 +1394,7 @@ impl fmt::Debug for ClientMessage {
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ReadAgentStates => f.write_str("ReadAgentStates"),
+            Self::AcceptClipboardWrites => f.write_str("AcceptClipboardWrites"),
             Self::ClearPane { pane_id } => f
                 .debug_struct("ClearPane")
                 .field("pane_id", pane_id)
@@ -1506,6 +1517,7 @@ impl ClientMessage {
             | Self::ReadAgentReports
             | Self::ReadAgentStates
             | Self::ClearPane { .. }
+            | Self::AcceptClipboardWrites
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings
@@ -1673,11 +1685,23 @@ pub enum DaemonMessage {
         reports: Vec<AgentReport>,
         waits: Vec<PaneWait>,
     },
+    /// A program asked to put `text` on the clipboard (OSC 52). Sent only after
+    /// [`ClientMessage::AcceptClipboardWrites`]; whether it is written is the receiver's choice.
+    ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // The text is the program's and may be a secret.
+            Self::ClipboardWrite { pane_id, text } => f
+                .debug_struct("ClipboardWrite")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
+                .finish(),
             Self::FindResult { pane_id, .. } => f
                 .debug_struct("FindResult")
                 .field("pane_id", pane_id)
@@ -1876,6 +1900,7 @@ impl DaemonMessage {
             | Self::ApprovalResolved { .. }
             | Self::ApprovalSubmissionOutcome { .. }
             | Self::HookEventNotice(_)
+            | Self::ClipboardWrite { .. }
             | Self::HookEventsList { .. }
             | Self::HookHistoryList(_)
             | Self::ExactCommand { .. }

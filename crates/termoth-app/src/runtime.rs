@@ -482,6 +482,12 @@ pub enum DaemonUiEvent {
         event_seq: u64,
         connection_generation: u64,
     },
+    /// A program asked to put `text` on the clipboard.
+    ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+        connection_generation: u64,
+    },
     /// External or shell-integration hook event notice.
     HookEventNotice {
         notice: HookEventNotice,
@@ -682,6 +688,11 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("reason_len", &reason.as_ref().map(String::len))
                 .field("event_seq", event_seq)
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::ClipboardWrite { pane_id, text, .. } => f
+                .debug_struct("ClipboardWrite")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
                 .finish(),
             Self::HookEventNotice {
                 notice,
@@ -3699,6 +3710,14 @@ fn map_daemon_event(
                 ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_TIMELINE_AND_HOOKS),
             )
         }
+        DaemonEvent::ClipboardWrite { pane_id, text } => (
+            DaemonUiEvent::ClipboardWrite {
+                pane_id,
+                text,
+                connection_generation,
+            },
+            ControlPlaneEventTrigger::None,
+        ),
         DaemonEvent::HookEventNotice(notice) => (
             DaemonUiEvent::HookEventNotice {
                 notice,
@@ -4039,15 +4058,23 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
     let event_stream = client.take_events();
     let client = Arc::new(client);
     match read_daemon_state(&client).await {
-        Ok((identity, daemon, (existing_panes, pane_tags))) => Ok(Session {
-            client,
-            event_stream,
-            embedded,
-            identity,
-            daemon,
-            existing_panes,
-            pane_tags,
-        }),
+        Ok((identity, daemon, (existing_panes, pane_tags))) => {
+            if let Err(err) = run_rpc(client.accept_clipboard_writes()).await {
+                tracing::debug!(
+                    kind = safe_daemon_error_kind(&err),
+                    "failed to ask for clipboard writes"
+                );
+            }
+            Ok(Session {
+                client,
+                event_stream,
+                embedded,
+                identity,
+                daemon,
+                existing_panes,
+                pane_tags,
+            })
+        }
         Err(err) => {
             tracing::warn!(
                 kind = safe_daemon_error_kind(&err),

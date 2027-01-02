@@ -343,6 +343,17 @@ fn security_fail_closed_clipboard_kitty_medium_and_effect_budget_contract()
         "default denied clipboard write must not copy payload into EffectSink"
     );
 
+    // Allowed, a write is reported and a read is still refused.
+    let mut writable = GhosttyPane::new(default_grid())?;
+    writable.allow_clipboard_write();
+    let written = writable.feed(b"\x1b]52;c;c2VjcmV0\x07")?;
+    assert!(written.effects.iter().any(|e| matches!(
+        e,
+        VtEffect::ClipboardWrite { entries, .. }
+            if entries.iter().any(|entry| entry.data == b"secret")
+    )));
+    assert!(writable.feed(b"\x1b]52;c;?\x07")?.effects.is_empty());
+
     // (b) Kitty graphics file medium (`t=f`) must be rejected fail-closed even for
     // an existing, valid 1x1 RGBA host file.
     let tmp_path =

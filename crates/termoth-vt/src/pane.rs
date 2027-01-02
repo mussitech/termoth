@@ -979,6 +979,12 @@ impl GhosttyPane {
         }
     }
 
+    /// Reports what the program writes to the clipboard as [`VtEffect::ClipboardWrite`], at most
+    /// 256 KiB decoded. Off until asked for. Reading the clipboard stays refused.
+    pub fn allow_clipboard_write(&mut self) {
+        self.effect_sink.allow_clipboard_write();
+    }
+
     /// Forgets the history and the screen above the cursor's line, as `Cmd+K` does in any
     /// terminal. Nothing is sent to the program. `false`, and nothing changes, on the alternate
     /// screen, whose program owns what is drawn, and while a sequence is half read.

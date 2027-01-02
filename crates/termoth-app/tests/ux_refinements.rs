@@ -145,6 +145,7 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
         new_terminals: Default::default(),
         paste_warning: None,
         copy_on_select: None,
+        clipboard_write: None,
         version: UI_STATE_SCHEMA_VERSION,
         daemon_instance: None,
         daemon_pid: None,

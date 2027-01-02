@@ -1,11 +1,12 @@
 //! Keys that act on the terminal's text, the palette's chord, and copying on select.
 
-use gpui::{Context, Modifiers};
+use gpui::{ClipboardItem, Context, Modifiers, Window};
+use termoth_protocol::PaneId;
 
 use crate::state_persist::Choice;
 
 use super::{
-    DaemonConnectionState, DaemonNotice, WorkspaceView, is_chrome_primary_modifier,
+    DaemonConnectionState, DaemonNotice, SurfaceMode, WorkspaceView, is_chrome_primary_modifier,
     is_chrome_secondary_shift_modifier,
 };
 
@@ -21,6 +22,9 @@ pub(super) fn is_palette_shortcut(mods: &Modifiers, key: &str) -> bool {
 
 /// "Copy on select" until the person says otherwise.
 pub const COPY_ON_SELECT_DEFAULT: bool = false;
+
+/// "Programs may write the clipboard" until the person says otherwise.
+pub const CLIPBOARD_WRITE_DEFAULT: bool = true;
 
 impl WorkspaceView {
     /// Whether letting go of a selection copies it.
@@ -41,6 +45,36 @@ impl WorkspaceView {
             entry
                 .canvas
                 .update(cx, |canvas, _| canvas.set_copy_on_select(on));
+        }
+    }
+
+    /// Whether a program in the focused pane may put text on the clipboard.
+    pub fn clipboard_write(&self) -> bool {
+        self.clipboard_write
+            .choice
+            .unwrap_or(CLIPBOARD_WRITE_DEFAULT)
+    }
+
+    pub fn set_clipboard_write(&mut self, on: bool, cx: &mut Context<Self>) {
+        let unsaved = self.save_choice(Choice::ClipboardWrite, &on);
+        self.clipboard_write.choose(on, unsaved);
+        cx.notify();
+    }
+
+    /// Only the pane the person is looking at: the focused one, in the active window.
+    pub(super) fn apply_clipboard_write(
+        &self,
+        pane_id: PaneId,
+        text: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clipboard_write()
+            && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+            && window.is_window_active()
+            && self.workspace.active_pane() == Some(pane_id)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 

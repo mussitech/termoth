@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
     AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, CLEAR_PANE_MIN_MINOR,
-    ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
-    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome, FindStep,
-    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
-    LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
-    MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
-    MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState,
-    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
+    CLIPBOARD_WRITE_MIN_MINOR, ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR,
+    DaemonMessage, DaemonSettings, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR,
+    FindOutcome, FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory,
+    HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
+    MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
+    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput,
+    MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR,
     PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary, PaneWait,
@@ -589,6 +589,16 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MOUSE_MIN_MINOR)
     }
 
+    /// Asks for [`DaemonEvent::ClipboardWrite`] on this connection. A daemon too old for it is
+    /// left alone.
+    pub async fn accept_clipboard_writes(&self) -> Result<(), DaemonError> {
+        if self.daemon_minor().await? < CLIPBOARD_WRITE_MIN_MINOR {
+            return Ok(());
+        }
+        self.send_fire_and_forget(ClientMessage::AcceptClipboardWrites)
+            .await
+    }
+
     /// Whether the daemon is known to take [`Self::clear_pane`].
     #[must_use]
     pub fn takes_clear(&self) -> bool {
@@ -1075,6 +1085,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
             reason,
         }),
         DaemonMessage::HookEventNotice(notice) => Some(DaemonEvent::HookEventNotice(notice)),
+        DaemonMessage::ClipboardWrite { pane_id, text } => {
+            Some(DaemonEvent::ClipboardWrite { pane_id, text })
+        }
         DaemonMessage::Error { code, message } => Some(DaemonEvent::Error { code, message }),
         DaemonMessage::PaneSpawned { .. }
         | DaemonMessage::PaneAttached { .. }
@@ -1121,6 +1134,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::ApprovalRequest(_) => "ApprovalRequest",
         DaemonMessage::ApprovalResolved { .. } => "ApprovalResolved",
         DaemonMessage::HookEventNotice(_) => "HookEventNotice",
+        DaemonMessage::ClipboardWrite { .. } => "ClipboardWrite",
         DaemonMessage::Error { .. } => "Error",
         DaemonMessage::Pong { .. } => "Pong",
         DaemonMessage::PaneList { .. } => "PaneList",

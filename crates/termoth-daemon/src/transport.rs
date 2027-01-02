@@ -7,6 +7,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -803,6 +804,8 @@ pub(crate) enum OutboundStatus {
 pub(crate) struct ClientOutbound {
     control_tx: mpsc::Sender<Vec<u8>>,
     render_tx: mpsc::Sender<Vec<u8>>,
+    /// Shared with the clones that pane subscriptions hold.
+    takes_clipboard: Arc<AtomicBool>,
 }
 
 pub(crate) struct ClientOutboundReceiver {
@@ -818,12 +821,21 @@ impl ClientOutbound {
             Self {
                 control_tx,
                 render_tx,
+                takes_clipboard: Arc::default(),
             },
             ClientOutboundReceiver {
                 control_rx,
                 render_rx,
             },
         )
+    }
+
+    pub(crate) fn accept_clipboard_writes(&self) {
+        self.takes_clipboard.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn takes_clipboard_writes(&self) -> bool {
+        self.takes_clipboard.load(Ordering::Relaxed)
     }
 
     pub(crate) fn try_send_message(

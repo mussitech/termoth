@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use termoth_protocol::{
     AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice,
-    MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
-    RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
+    MAX_CLIPBOARD_WRITE_BYTES, MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus, PaneStatusUpdate,
+    PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -16,10 +16,10 @@ use termoth_store::{
     PaneStatus as StorePaneStatus, RowId,
 };
 use termoth_vt::{
-    CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
-    KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, PromptExitCode, RenderColors,
-    RenderDirtyKind, RenderFrameDelta, RunCells, ScrollPosition, SemanticEventKind, VtEffect,
-    VtEngine, VtError,
+    ClipboardEntry, ClipboardLocation, CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane,
+    GridSizePx, KeyModeState, KittyDelta, KittyImageData, KittyPlacement, PaneConfig,
+    ProgramStatusState, PromptExitCode, RenderColors, RenderDirtyKind, RenderFrameDelta, RunCells,
+    ScrollPosition, SemanticEventKind, VtEffect, VtEngine, VtError,
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -243,7 +243,8 @@ impl PaneHandle {
         let size = params.request.size;
         let grid_size = terminal_size_to_grid_px(size);
 
-        let vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
+        let mut vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
+        vt.allow_clipboard_write();
         let initial_key_mode = vt.key_mode_state()?;
         let mouse = MouseReporter::new()?;
 
@@ -1251,6 +1252,10 @@ impl PaneActor {
             }
         }
 
+        if let Some(ClipboardText(text)) = outcome.clipboard_write {
+            self.send_clipboard_write(text);
+        }
+
         for notice in outcome.hook_notices {
             self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
         }
@@ -1979,6 +1984,21 @@ impl PaneActor {
         }
     }
 
+    /// To the clients that asked for it. One that cannot take it now loses it.
+    fn send_clipboard_write(&self, text: String) {
+        let message = DaemonMessage::ClipboardWrite {
+            pane_id: self.pane_id,
+            text,
+        };
+        for sub in self.subscribers.values() {
+            if sub.outbound.takes_clipboard_writes()
+                && let Err(err) = sub.outbound.try_send_message(0, message.clone())
+            {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "failed to send a clipboard write");
+            }
+        }
+    }
+
     fn broadcast_control_or_event(&mut self, msg: DaemonMessage) {
         if self.subscribers.is_empty() {
             return;
@@ -2128,6 +2148,31 @@ pub struct VtEffectOutcome {
     pub write_pty_replies: Vec<Vec<u8>>,
     pub hook_notices: Vec<HookEventNotice>,
     pub metadata_changed: bool,
+    /// What the program last asked to put on the clipboard. Never logged or stored.
+    pub clipboard_write: Option<ClipboardText>,
+}
+
+/// Text on its way to the clipboard, whose `Debug` does not show it.
+pub struct ClipboardText(String);
+
+impl fmt::Debug for ClipboardText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClipboardText({} bytes)", self.0.len())
+    }
+}
+
+/// The text of a write to the system clipboard; other destinations and types are left alone.
+fn clipboard_text(location: ClipboardLocation, entries: &[ClipboardEntry]) -> Option<String> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.mime.starts_with("text/plain"))?;
+    if location != ClipboardLocation::Standard
+        || entry.data.is_empty()
+        || entry.data.len() > MAX_CLIPBOARD_WRITE_BYTES
+    {
+        return None;
+    }
+    String::from_utf8(entry.data.clone()).ok()
 }
 
 /// Processes drained [`VtEffect`]s from a pane, applying secret redaction to live metadata and
@@ -2146,6 +2191,13 @@ pub fn process_vt_effects_to_store(
         match effect {
             VtEffect::WritePty(bytes) => {
                 outcome.write_pty_replies.push(bytes.clone());
+            }
+            VtEffect::ClipboardWrite {
+                location, entries, ..
+            } => {
+                if let Some(text) = clipboard_text(*location, entries) {
+                    outcome.clipboard_write = Some(ClipboardText(text));
+                }
             }
             VtEffect::TitleChanged(raw_title) => {
                 let redacted = redact_and_bound(redactor, raw_title);
@@ -2252,7 +2304,6 @@ pub fn process_vt_effects_to_store(
             }
             VtEffect::ProgressReport { .. }
             | VtEffect::RenderHold { .. }
-            | VtEffect::ClipboardWrite { .. }
             | VtEffect::ResizeWindowRequest { .. }
             | VtEffect::Reset => {}
         }

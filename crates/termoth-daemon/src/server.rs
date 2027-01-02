@@ -1145,6 +1145,10 @@ async fn dispatch_client_message(
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
             }
         }
+        ClientMessage::AcceptClipboardWrites => {
+            outbound.accept_clipboard_writes();
+            optional_reply(req_id, DaemonMessage::Ack)
+        }
         ClientMessage::ClearPane { pane_id } => {
             let Some(handle) = state.get_pane(pane_id) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));

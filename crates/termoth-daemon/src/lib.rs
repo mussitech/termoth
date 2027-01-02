@@ -424,6 +424,11 @@ pub enum DaemonEvent {
         reason: Option<String>,
     },
     HookEventNotice(HookEventNotice),
+    /// A program asked to put `text` on the clipboard.
+    ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+    },
     Error {
         code: String,
         message: String,
@@ -433,6 +438,11 @@ pub enum DaemonEvent {
 impl fmt::Debug for DaemonEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ClipboardWrite { pane_id, text } => f
+                .debug_struct("ClipboardWrite")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
+                .finish(),
             Self::RenderDelta { pane_id, seq, .. } => f
                 .debug_struct("RenderDelta")
                 .field("pane_id", pane_id)
