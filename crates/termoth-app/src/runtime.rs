@@ -3057,7 +3057,7 @@ async fn type_dropped(
         Ok(Err(err)) if is_pane_gone(&err) => return Ok(()),
         Ok(Err(_)) | Err(_) => None,
     };
-    let (line, left_out) = dropped_paths(paths, program.as_deref(), agent);
+    let (line, left_out) = dropped_paths(paths, program.as_deref(), agent, bracketed);
     if left_out > 0 {
         // Never waits: the UI being busy must not hold what is typed.
         let _ = events.try_send(DaemonUiEvent::DropLeftOut {

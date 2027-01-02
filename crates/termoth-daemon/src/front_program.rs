@@ -30,12 +30,12 @@ enum Front {
 /// when that is not certain. `hears` says whether what is typed may reach a process.
 ///
 /// A foreground group is read by its leader. A shell that leads one, other than the pane's first
-/// process, must be alone in it: a script and the program it runs share a group, and the program
-/// reads. Beside any other leader, a member that may hear and is a shell of other quoting or a
+/// process, must be the only member that may hear and have no way to another place beside it: a
+/// script and the program it runs share a group, and the program reads. Beside any other leader, a member that may hear and is a shell of other quoting or a
 /// way to another place leaves it unknown.
 ///
 /// A tree is followed from `first` while there is exactly one child, through shells that all
-/// quote alike, as a child shell may have a window of its own. It stops at an agent or an editor.
+/// quote alike, as a child shell may have a window of its own. It stops at what may be an agent.
 fn program_in_front(
     processes: &[FrontProcess],
     first: u32,
@@ -56,7 +56,11 @@ fn program_in_front(
             // later execs or starts a shell of other quoting is read by that shell; ask again
             // right before typing if that is ever met.
             let unsure = if group != first && is_shell_or_wrapper(&leader) {
-                others.next().is_some()
+                others.any(|process| {
+                    hears(process.pid)
+                        || name(process.pid)
+                            .is_some_and(|member| termoth_protocol::shows_another_place(&member))
+                })
             } else {
                 let quoting = Quoting::of_shell(&leader).unwrap_or(Quoting::Posix);
                 others.any(|process| {
@@ -221,6 +225,16 @@ mod tests {
                 &[(10, 1, 10, "zsh"), (11, 10, 11, "pwsh")],
                 Group(11),
                 Some("pwsh"),
+            ),
+            (
+                "nested shell with a prompt helper",
+                &[
+                    (10, 1, 10, "zsh"),
+                    (11, 10, 11, "zsh"),
+                    (12, 11, 11, "|gitstatusd"),
+                ],
+                Group(11),
+                Some("zsh"),
             ),
             (
                 "script running a program",

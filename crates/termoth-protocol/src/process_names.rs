@@ -141,29 +141,13 @@ impl Quoting {
     }
 }
 
-/// Whether `name` is a coding agent or an editor: what is typed into it is read by no shell.
+/// Whether `name` is a coding agent: what is typed into it is read by no shell. An editor is not
+/// one, as it may hold a shell or `ssh` on a terminal of its own. The name is that of the program's
+/// file: on macOS an agent that is a script reads as its interpreter.
 #[must_use]
 pub fn reads_dropped_paths(name: &str) -> bool {
     CodingAgent::from_process_name(name).is_some()
-        || matches!(
-            base_name(name).as_str(),
-            "gemini"
-                | "aider"
-                | "opencode"
-                | "vi"
-                | "vim"
-                | "vim.basic"
-                | "vim.nox"
-                | "vim.tiny"
-                | "vimdiff"
-                | "nvim"
-                | "nano"
-                | "emacs"
-                | "hx"
-                | "helix"
-                | "micro"
-                | "kak"
-        )
+        || matches!(base_name(name).as_str(), "gemini" | "aider" | "opencode")
 }
 
 /// Whether `name` may be an agent under another name: a JavaScript runtime, or an executable

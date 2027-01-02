@@ -16,21 +16,36 @@ pub fn quoted_paths(paths: &[PathBuf], quoting: Quoting) -> (String, usize) {
 }
 
 /// The line for files dropped where `program` reads: quoted for a known shell, escaped as a
-/// terminal does for an agent or an editor. `agent` is the app's own word that the terminal runs
-/// one, which names a runtime or a version number. Anything else, as `ssh`, and no answer, gets
-/// only names that every shell reads as written.
+/// terminal does for an agent. `agent` is the app's own word that the terminal runs one, which
+/// names a runtime or a version number; `node` that turned on bracketed paste counts too. Anything
+/// else, as an editor or `ssh`, and no answer, gets only names that every shell reads as written.
 #[must_use]
-pub fn dropped_paths(paths: &[PathBuf], program: Option<&str>, agent: bool) -> (String, usize) {
+pub fn dropped_paths(
+    paths: &[PathBuf],
+    program: Option<&str>,
+    agent: bool,
+    bracketed: bool,
+) -> (String, usize) {
     let Some(program) = program else {
         return quoted_paths_for_unknown_shell(paths);
     };
     if let Some(quoting) = Quoting::of_shell(program) {
         quoted_paths(paths, quoting)
-    } else if reads_dropped_paths(program) || (agent && may_host_an_agent(program)) {
+    } else if reads_dropped_paths(program)
+        || (agent && may_host_an_agent(program))
+        || (bracketed && is_node(program))
+    {
         typed(paths, for_program)
     } else {
         quoted_paths_for_unknown_shell(paths)
     }
+}
+
+/// Agents installed through `npm` run as `node`, and take pasted text. No escaped or quoted name
+/// can call anything in JavaScript, should it be a REPL instead. Not `bun` or `deno`: no such
+/// agent is known, and their prompts may take pasted text too.
+fn is_node(program: &str) -> bool {
+    program.eq_ignore_ascii_case("node") || program.eq_ignore_ascii_case("node.exe")
 }
 
 fn typed(paths: &[PathBuf], word: impl Fn(&str) -> Option<String>) -> (String, usize) {
@@ -58,7 +73,7 @@ fn writable(path: &str) -> bool {
 fn for_program(path: &str) -> Option<String> {
     let mut word = String::new();
     for ch in path.chars() {
-        if " \\\"'`$&|;<>()[]{}*?!#~^".contains(ch) {
+        if " \\\"'`$%&|;<>()[]{}*?!#~^".contains(ch) {
             word.push('\\');
         }
         word.push(ch);
@@ -190,35 +205,40 @@ mod tests {
         let program = if cfg!(windows) {
             "\"Bob's notes.pdf\" \"Tom & Jerry.pdf\" \"100%.png\" \"Preço $5 (1).png\" \"a b\" "
         } else {
-            "Bob\\'s\\ notes.pdf Tom\\ \\&\\ Jerry.pdf 100%.png Preço\\ \\$5\\ \\(1\\).png a\\ b "
+            "Bob\\'s\\ notes.pdf Tom\\ \\&\\ Jerry.pdf 100\\%.png Preço\\ \\$5\\ \\(1\\).png a\\ b "
         };
         let unsure = if cfg!(windows) { "\"a b\" " } else { "'a b' " };
-        // (in front, the app sees an agent, typed, left out)
+        // (in front, the app sees an agent, bracketed paste is on, typed, left out)
         let cases = [
-            (Some("claude"), false, program, 1),
-            (Some("codex.exe"), false, program, 1),
-            (Some("agy"), false, program, 1),
-            (Some("gemini"), false, program, 1),
-            (Some("vim"), false, program, 1),
-            (Some("node"), true, program, 1),
-            (Some("2.1.5"), true, program, 1),
-            (Some("node"), false, unsure, 5),
-            (Some("ssh"), true, unsure, 5),
-            (Some("tmux"), false, unsure, 5),
-            (None, true, unsure, 5),
+            (Some("claude"), false, false, program, 1),
+            (Some("codex.exe"), false, false, program, 1),
+            (Some("agy"), false, false, program, 1),
+            (Some("gemini"), false, false, program, 1),
+            (Some("node"), true, false, program, 1),
+            (Some("2.1.5"), true, false, program, 1),
+            (Some("node"), false, true, program, 1),
+            (Some("node.exe"), false, true, program, 1),
+            (Some("node"), false, false, unsure, 5),
+            (Some("bun"), false, true, unsure, 5),
+            (Some("deno"), false, true, unsure, 5),
+            (Some("vim"), true, true, unsure, 5),
+            (Some("emacs"), false, true, unsure, 5),
+            (Some("ssh"), true, true, unsure, 5),
+            (Some("tmux"), false, true, unsure, 5),
+            (None, true, true, unsure, 5),
         ];
-        for (front, agent, expected, left_out) in cases {
-            let typed = dropped_paths(&paths, front, agent);
+        for (front, agent, bracketed, expected, left_out) in cases {
+            let typed = dropped_paths(&paths, front, agent, bracketed);
             assert_eq!(
                 (typed.0.as_str(), typed.1),
                 (expected, left_out),
-                "{front:?}"
+                "{front:?} {agent} {bracketed}"
             );
         }
-        assert_eq!(dropped_paths(&paths, Some("-zsh"), false).1, 1);
+        assert_eq!(dropped_paths(&paths, Some("-zsh"), false, false).1, 1);
         for name in ["a & b", "a | b", "a < b", "a > b", "a ^ b"] {
             assert_eq!(
-                dropped_paths(&[PathBuf::from(name)], Some("ssh"), false).1,
+                dropped_paths(&[PathBuf::from(name)], Some("ssh"), false, false).1,
                 1,
                 "{name}"
             );
