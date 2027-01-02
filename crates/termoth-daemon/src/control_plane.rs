@@ -151,7 +151,8 @@ struct BrokerInner {
     resolving: HashSet<ApprovalId>,
     /// Approvals a person is approving and whose non-delivery nothing has recorded yet.
     approving: HashSet<ApprovalId>,
-    /// Panes being closed: none of their asks may be approved any more.
+    /// Panes closing or gone: none of their asks may be approved any more. Kept for the run, as
+    /// an ask whose save failed stays pending, and no pane id is given out twice.
     closing: HashSet<PaneId>,
     expired_while_resolving: HashSet<ApprovalId>,
     superseded_during_persist: HashMap<ApprovalId, String>,
@@ -1107,14 +1108,9 @@ impl ControlPlane {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// From now on no ask of `pane_id` is approved, until [`Self::forget_closing_pane`].
+    /// From now on no ask of `pane_id` is approved.
     pub(crate) fn refuse_approvals_for(&self, pane_id: PaneId) {
         self.lock_broker().closing.insert(pane_id);
-    }
-
-    /// For a pane whose asks have all been ended.
-    pub(crate) fn forget_closing_pane(&self, pane_id: PaneId) {
-        self.lock_broker().closing.remove(&pane_id);
     }
 
     fn lock_timeline(&self) -> MutexGuard<'_, TimelineRing> {

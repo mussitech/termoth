@@ -477,16 +477,14 @@ impl DaemonServer {
                         // wait: it refuses the asks left over and saves them itself, under one
                         // limit for all.
                         let control_plane = Arc::clone(&self.state.control_plane);
+                        control_plane.refuse_approvals_for(pane_id);
                         let superseded = control_plane.supersede_for_pane(pane_id, "pane exited");
                         tokio::pin!(superseded);
                         tokio::select! {
                             biased;
                             _ = &mut shutdown_rx => self.state.request_shutdown(),
                             () = &mut shutdown_notified => {}
-                            () = &mut superseded => {
-                                control_plane.forget_closing_pane(pane_id);
-                                continue;
-                            }
+                            () = &mut superseded => continue,
                         }
                         // While the wait still holds its claims, so that none is released.
                         control_plane.refuse_all_pending();
