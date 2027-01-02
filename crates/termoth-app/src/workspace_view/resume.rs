@@ -885,13 +885,15 @@ impl WorkspaceView {
             shared.resume.lists_after = Some(Instant::now());
             shared.resume.spawning.take()
         });
-        if self.is_placed(pane_id, cx) {
+        let holder = self.app.model.read(cx).windows().holder(pane_id);
+        if let Some(holder) = holder {
             // The same tag was asked for before: this terminal got its tab meanwhile.
             if let Some((serial, old)) = asked {
                 if let Some(title) = self.shared.update(cx, |shared, _| {
                     shared.resume.already_in_a_tab(serial, old, pane_id)
                 }) {
-                    let _ = self.edit_tree(cx, |tree| tree.rename_pane(pane_id, Some(title)));
+                    let _ = self
+                        .edit_tree_of(holder, cx, |tree| tree.rename_pane(pane_id, Some(title)));
                 }
                 self.shared.update(cx, |shared, _| {
                     shared.show_offers();
@@ -1502,9 +1504,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(MthopResumeOutcome::Started(new_pane)) = &outcome {
-            self.take_from_other_windows(*new_pane, cx);
-        }
         match outcome {
             Ok(MthopResumeOutcome::Started(new_pane))
             | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(
@@ -1572,6 +1571,8 @@ impl WorkspaceView {
         };
         let now = self.person_at(cx);
         let follow = resume_takes_focus(pending.asked, now, self.has_modal_or_inline_focus());
+        // One another window holds stays there, and the shell here stays too.
+        let elsewhere = self.show_where_held(new_pane, cx);
         // A list of terminals may have been faster and given it a tab. One the person has named,
         // pinned or split stays, and is gone to instead.
         let arranged = self
@@ -1596,6 +1597,7 @@ impl WorkspaceView {
         let replaced = match summary {
             Some(summary)
                 if untouched
+                    && !elsewhere
                     && self
                         .edit_tree(cx, |tree| tree.replace_pane(slot, new_pane))
                         .is_ok() =>
@@ -1613,10 +1615,10 @@ impl WorkspaceView {
             }
             _ => false,
         };
-        if !replaced {
+        if !replaced && !elsewhere {
             self.show_resumed(pending.asked, new_pane, pane, window, cx);
         }
-        if self.tree(cx).contains_pane(new_pane) {
+        if self.is_placed(new_pane, cx) {
             self.shared
                 .update(cx, |shared, _| shared.resume.memory.forget(slot));
             if let Some(session) = session {

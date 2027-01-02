@@ -136,9 +136,11 @@ impl SharedState {
     }
 
     /// The window that asked for a terminal closed while it started: it is closed, not placed
-    /// elsewhere. `true` when the next saved tab is to be opened.
-    pub(super) fn abandon_spawn(&mut self, abandoned: Abandoned) -> bool {
-        self.daemon.close_pane(abandoned.pane_id, false);
+    /// elsewhere, if it `ends`. `true` when the next saved tab is to be opened.
+    pub(super) fn abandon_spawn(&mut self, abandoned: Abandoned, ends: bool) -> bool {
+        if ends {
+            self.daemon.close_pane(abandoned.pane_id, false);
+        }
         // As when no first terminal comes: the next tab opened by hand is saved.
         self.hold_spawn_save = false;
         if abandoned.recall {

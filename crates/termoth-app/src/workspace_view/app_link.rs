@@ -6,7 +6,7 @@ use gpui::{App, Context, Entity, Window};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{LayoutError, ProjectId, TabId};
 
-use super::WorkspaceView;
+use super::{JumpTrigger, WorkspaceView};
 use crate::app_model::{
     AppLink, AppModel, ChoiceFields, Choices, ModelEvent, ShowsChoices, WindowKey,
 };
@@ -67,6 +67,12 @@ impl WorkspaceView {
             } => {
                 if *home == self.win.key {
                     self.show_placed(*keyless, window, cx);
+                }
+            }
+            ModelEvent::Show { window: home, pane } => {
+                if *home == self.win.key {
+                    window.activate_window();
+                    self.jump_to_pane(*pane, JumpTrigger::Pointer, window, cx);
                 }
             }
             ModelEvent::PaneMoved => self.release_moved_canvases(window, cx),

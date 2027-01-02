@@ -14,7 +14,7 @@ use termoth_ui::layout::ClosePaneOutcome;
 
 use super::deny_field::DenyField;
 use super::{DaemonNotice, PendingResume, STILL_RESUMING, Selection, WorkspaceView};
-use crate::app_model::{Audience, WindowKey};
+use crate::app_model::{Audience, WindowKey, Windows};
 use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::{ControlPlaneView, Resolution, SurfaceMode};
 use crate::exact_view::{ExactReply, ExactTarget};
@@ -53,6 +53,14 @@ pub(super) struct Abandoned {
     pub(super) pane_id: PaneId,
     /// It was to reopen one terminal of a saved tab.
     pub(super) recall: bool,
+}
+
+impl Abandoned {
+    /// The terminal is ended only when no window holds it: a list may have placed it, and a
+    /// saved tab may be answered with one that was already running.
+    pub(super) fn ends<A>(&self, windows: &Windows<A>) -> bool {
+        windows.holder(self.pane_id).is_none()
+    }
 }
 
 pub(super) struct ResumeAnswer {
@@ -523,7 +531,7 @@ impl WorkspaceView {
         // Asked for to find panes that have no tab; the others stay as they are.
         let missing: Vec<PaneSummary> = panes
             .into_iter()
-            .filter(|pane| !self.tree(cx).contains_pane(pane.pane_id))
+            .filter(|pane| !self.is_placed(pane.pane_id, cx))
             .collect();
         // An empty list would ask for a first terminal.
         if missing.is_empty() {
@@ -716,6 +724,7 @@ impl WorkspaceView {
 #[cfg(test)]
 mod tests {
     use termoth_protocol::{PaneId, TerminalSize};
+    use termoth_ui::layout::{ProjectId, TabId};
 
     use super::{Abandoned, ControlPlaneView, DenyField, Spawned, WindowEffect, leave_connection};
     use crate::app_model::Windows;
@@ -745,7 +754,7 @@ mod tests {
         assert!(!windows.receives(first, audience));
     }
 
-    /// No window takes it, so it is ended.
+    /// No window takes it, so it is ended, unless one holds it already.
     #[test]
     fn a_spawned_terminal_of_a_closed_window_is_closed() {
         let mut windows = Windows::default();
@@ -753,13 +762,18 @@ mod tests {
         let effect = answer(second);
         windows.close(second);
         assert!(!windows.receives(first, effect.audience()));
-        assert_eq!(
-            effect.abandoned(),
-            Some(Abandoned {
-                pane_id: PaneId(7),
-                recall: false
-            })
-        );
+        let abandoned = Abandoned {
+            pane_id: PaneId(7),
+            recall: false,
+        };
+        assert_eq!(effect.abandoned(), Some(abandoned));
+        assert!(abandoned.ends(&windows));
+        // Held elsewhere: a list placed it before the answer came.
+        let held = windows.edit_tree(first, |tree| {
+            tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", PaneId(7))
+        });
+        assert!(held.is_ok());
+        assert!(!abandoned.ends(&windows));
     }
 
     /// The reset drops the draft, so the field takes it first.

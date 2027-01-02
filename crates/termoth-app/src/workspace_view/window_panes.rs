@@ -9,7 +9,7 @@ use termoth_protocol::PaneId;
 use termoth_ui::layout::WorkspaceTree;
 
 use super::WorkspaceView;
-use crate::app_model::WindowKey;
+use crate::app_model::{ModelEvent, WindowKey};
 
 impl WorkspaceView {
     pub(super) fn is_held_elsewhere(&self, pane: PaneId, cx: &App) -> bool {
@@ -23,12 +23,30 @@ impl WorkspaceView {
         home.unwrap_or(self.win.key)
     }
 
-    /// Takes a terminal out of any other window, for the one that asked for it.
-    pub(super) fn take_from_other_windows(&self, pane: PaneId, cx: &mut App) {
+    /// Has the window that holds `pane` show it, when that is another one. `true` then.
+    pub(super) fn show_where_held(&self, pane: PaneId, cx: &mut Context<Self>) -> bool {
         let holder = self.app.model.read(cx).windows().holder(pane);
-        if let Some(other) = holder.filter(|key| *key != self.win.key) {
-            let _ = self.edit_tree_of(other, cx, |tree| tree.close_pane(pane));
-        }
+        let Some(window) = holder.filter(|key| *key != self.win.key) else {
+            return false;
+        };
+        self.tell_other_windows(ModelEvent::Show { window, pane }, cx);
+        true
+    }
+
+    /// Takes a terminal out of any other window, for the one that asked for it.
+    pub(super) fn take_from_other_windows(&self, pane: PaneId, cx: &mut Context<Self>) {
+        let holder = self.app.model.read(cx).windows().holder(pane);
+        let Some(other) = holder.filter(|key| *key != self.win.key) else {
+            return;
+        };
+        let was_active = self.tree_of(other, cx).active_pane() == Some(pane);
+        let _ = self.edit_tree_of(other, cx, |tree| tree.close_pane(pane));
+        // What is typed there next was meant for the one that left, not for its neighbour.
+        let placed = ModelEvent::Placed {
+            window: other,
+            keyless: self.tree_of(other, cx).active_pane().filter(|_| was_active),
+        };
+        self.tell_other_windows(placed, cx);
     }
 
     /// Takes up the terminals another window put in this one's tree. This window is not raised.

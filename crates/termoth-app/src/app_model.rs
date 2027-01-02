@@ -32,10 +32,8 @@ mod shows;
 mod update;
 mod windows;
 pub(crate) use shows::{ChoiceFields, ShowsChoices};
-pub(crate) use windows::Audience;
 pub use windows::WindowKey;
-#[cfg(test)]
-pub(crate) use windows::Windows;
+pub(crate) use windows::{Audience, Windows};
 #[cfg(test)]
 mod tests;
 
@@ -142,6 +140,8 @@ pub enum ModelEvent {
         /// One shown where there was no terminal, which is not given the keyboard.
         keyless: Option<PaneId>,
     },
+    /// The person asked for a terminal another window holds: that window shows it.
+    Show { window: WindowKey, pane: PaneId },
     /// A terminal went from one window to another.
     PaneMoved,
 }

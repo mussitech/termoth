@@ -150,7 +150,10 @@ fn take_event(
         let abandoned = effect.abandoned();
         if !deliver(effect, model, windows, cx)
             && let Some(abandoned) = abandoned
-            && shared.update(cx, |shared, _| shared.abandon_spawn(abandoned))
+            && {
+                let ends = abandoned.ends(model.read(cx).windows());
+                shared.update(cx, |shared, _| shared.abandon_spawn(abandoned, ends))
+            }
         {
             deliver(WindowEffect::SpawnNextRecall, model, windows, cx);
         }
