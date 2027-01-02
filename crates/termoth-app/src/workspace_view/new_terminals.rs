@@ -16,6 +16,7 @@ use crate::new_terminals::{
     NewTerminalChoice, NewTerminalCommand, SavedNewTerminals, ShellChoice, ShellOption,
     StartFolder, look, shell_options, system_shell_name,
 };
+use crate::state_persist::Choice;
 
 const MAX_MISSING_CHARS: usize = 80;
 
@@ -200,11 +201,11 @@ impl WorkspaceView {
         command: NewTerminalCommand,
         cx: &mut Context<Self>,
     ) {
-        let unsaved = self.layout_pending();
-        let saved = &mut self.new_terminals.saved;
         match command {
             NewTerminalCommand::Shell(shell) => {
-                if saved
+                if self
+                    .new_terminals
+                    .saved
                     .choice
                     .terminal_shell
                     .as_ref()
@@ -213,16 +214,21 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                saved.choose(|choice| choice.terminal_shell = Some(shell), unsaved);
+                let unsaved = self.save_choice(Choice::TerminalShell, &shell);
+                self.new_terminals
+                    .saved
+                    .choose(|choice| choice.terminal_shell = Some(shell), unsaved);
             }
             NewTerminalCommand::Folder(folder) => {
-                if saved.choice.folder() == folder {
+                if self.new_terminals.saved.choice.folder() == folder {
                     return;
                 }
-                saved.choose(|choice| choice.start_folder = Some(folder), unsaved);
+                let unsaved = self.save_choice(Choice::StartFolder, &folder);
+                self.new_terminals
+                    .saved
+                    .choose(|choice| choice.start_folder = Some(folder), unsaved);
             }
         }
-        self.schedule_ui_state_save();
         cx.notify();
     }
 

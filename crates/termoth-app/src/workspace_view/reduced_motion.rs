@@ -5,7 +5,7 @@ use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
 use crate::reduced_motion::MotionChoice;
-use crate::state_persist::SavedSwitch;
+use crate::state_persist::{Choice, SavedSwitch};
 use crate::system::reduced_motion;
 
 #[derive(Debug)]
@@ -52,11 +52,10 @@ impl Motion {
 impl WorkspaceView {
     pub(super) fn choose_motion(&mut self, choice: MotionChoice, cx: &mut Context<Self>) {
         self.settings_animate_enter = false;
-        let unsaved = self.layout_pending();
+        let unsaved = self.save_choice(Choice::ReducedMotion, &choice);
         self.reduced_motion.saved.choose(choice, unsaved);
         self.reduced_motion.system = reduced_motion();
         self.reduced_motion.apply(cx);
-        self.schedule_ui_state_save();
         cx.notify();
     }
 

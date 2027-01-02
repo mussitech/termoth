@@ -110,7 +110,7 @@ pub fn system_shell_name() -> Option<SharedString> {
     Some(shell.path.file_name()?.to_str()?.to_owned().into())
 }
 
-/// The person's choice as saved with the layout; each part is absent until they make it.
+/// The person's choice as saved; each part is absent until they make it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NewTerminalChoice {
     #[serde(

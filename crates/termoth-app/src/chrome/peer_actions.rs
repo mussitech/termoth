@@ -150,7 +150,7 @@ impl<'de> Deserialize<'de> for ForgetAge {
     }
 }
 
-/// The chosen age of one window, as saved in `workspace-ui.json`.
+/// The chosen age of one window.
 #[derive(Debug, Default)]
 pub struct SavedForgetAge {
     pub age: ForgetAge,

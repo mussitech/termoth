@@ -876,3 +876,35 @@ fn a_half_copied_bundle_does_not_count() -> Result<(), Box<dyn std::error::Error
     assert_eq!(settled(whole, look_at_bundle(&bundle)), whole);
     Ok(())
 }
+
+#[test]
+fn two_windows_keep_each_others_choices_and_an_upgrade_keeps_the_old_ones()
+-> Result<(), Box<dyn std::error::Error>> {
+    use termoth_app::state_persist::{Choice, UiStateSaver};
+
+    let temp = TempTestDir::new("choices")?;
+    let path = temp.path().join("state").join("workspace-ui.json");
+    let mut old = PersistedUiState::default();
+    old.panels.sidebar_width = Some(300);
+    old.panels.agent_roster_width = Some(300);
+    old.terminal_font.font_size = Some(18);
+    save_ui_state(&path, &old)?;
+
+    let first = UiStateSaver::spawn(path.clone())?;
+    let second = UiStateSaver::spawn(path.clone())?;
+    assert!(first.save_choice(Choice::FontSize, &20_u8));
+    assert!(second.save_choice(Choice::SidebarWidth, &None::<u16>));
+    // The other window writes its whole layout, from what it loaded before either choice.
+    second.schedule(old);
+    second.finish();
+    write_owner_only(&path.with_file_name("choice-agent_roster_width"), b"{")?;
+
+    let shown = first.with_choices(&load_ui_state(&path)?);
+    assert_eq!(shown.terminal_font.font_size, Some(20));
+    assert_eq!(
+        shown.panels.sidebar_width, None,
+        "a reset width stays reset"
+    );
+    assert_eq!(shown.panels.agent_roster_width, Some(300));
+    Ok(())
+}

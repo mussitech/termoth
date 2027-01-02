@@ -10,7 +10,7 @@ pub const MAX_TERMINAL_TEXT_SIZE: u8 = 28;
 pub const DEFAULT_TERMINAL_TEXT_SIZE: u8 = 14;
 const MAX_FAMILY_CHARS: usize = 128;
 
-/// The person's choice as saved with the layout; each part is absent until they make it.
+/// The person's choice as saved; each part is absent until they make it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TerminalFontChoice {
     #[serde(

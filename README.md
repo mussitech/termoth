@@ -158,12 +158,12 @@ The command remaps local build paths and refuses to produce an archive if it sti
 
 | What | macOS and Linux | Windows |
 | --- | --- | --- |
-| Daemon database (`state.db`) and window layout (`workspace-ui.json`) | `$XDG_STATE_HOME/termoth/`, else `~/.termoth/` | `%LOCALAPPDATA%\termoth\` |
+| Daemon database (`state.db`) and window layout (`workspace-ui.json`) and UI preferences (`choice-*`) | `$XDG_STATE_HOME/termoth/`, else `~/.termoth/` | `%LOCALAPPDATA%\termoth\` |
 | Workflow packs | `$XDG_CONFIG_HOME/termoth/packs/`, else `~/.config/termoth/packs/` | `%APPDATA%\termoth\packs\` |
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
 
-`workspace-ui.json` keeps what is needed to reopen tabs (titles, layout, local folders, and each mthop session's name, tool, last use and whether it is still to be offered or was resumed) and UI preferences such as panel widths, with no commands or screen text.
+`workspace-ui.json` keeps what is needed to reopen tabs (titles, layout, local folders, and each mthop session's name, tool, last use and whether it is still to be offered or was resumed) with no commands or screen text. Each UI preference, such as a panel width or the terminal font, has a `choice-*` file of its own, written only when you change it.
 
 `state.db` keeps no command text. Nothing an agent or a shell sends as text is written to it: no command, arguments, paths, folders, tool input, pane or notification titles, or reasons. What it keeps:
 
