@@ -109,9 +109,9 @@ pub(crate) fn card_text(
     let title = redact(title);
     let command = without_titled_notice(&title, command);
     let preview = one_line(command);
-    // Opened, the reason stands on its own line, apart from the command or plan.
+    // The reason has an element of its own: in the opened text, a command could write a false one.
     let detail = match split_reason(&redacted) {
-        Some((command, reason)) if is_hook && !cut => format!("{command}\n\n\u{2014} {reason}"),
+        Some((command, _)) if is_hook && !cut => command.to_owned(),
         _ => redacted.clone(),
     };
     CardText {
@@ -130,6 +130,9 @@ pub(crate) fn split_reason(detail: &str) -> Option<(&str, &str)> {
         .rsplit_once(" \u{2014} ")
         .filter(|(_, reason)| !reason.is_empty() && !reason.contains('\n'))
 }
+
+/// Lines of the risk reason on an opened card, more than a hook's reason takes.
+pub(crate) const OPEN_REASON_LINES: usize = 64;
 
 /// The risk reason on its own, cut after `lines` lines.
 pub(crate) fn render_reason(theme: &TermothTheme, item: &AsksHubAskItem, lines: usize) -> Div {

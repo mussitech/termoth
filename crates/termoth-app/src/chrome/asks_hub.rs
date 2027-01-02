@@ -15,7 +15,8 @@ use termoth_protocol::{
 use termoth_ui::{TermothTheme, mono_font};
 
 use crate::chrome::ask_decision::{
-    BAR_HEAD_PX, render_decision_bar, render_exact_state, render_preview_with_notice, render_reason,
+    BAR_HEAD_PX, OPEN_REASON_LINES, render_decision_bar, render_exact_state,
+    render_preview_with_notice, render_reason,
 };
 use crate::chrome::card_preview::{is_question_title, render_exact_preview};
 use crate::chrome::exact_command::{render_exact_command_block, short_window};
@@ -1611,8 +1612,10 @@ pub fn render_asks_hub(
                 );
             }
 
-            if (!pinned || short) && !item.reason.is_empty() {
-                card_content = card_content.child(render_reason(theme, item, 3));
+            // Opened, the card holds the whole reason, also when the bar under the list cuts it.
+            if !item.reason.is_empty() {
+                let lines = if item.expanded { OPEN_REASON_LINES } else { 3 };
+                card_content = card_content.child(render_reason(theme, item, lines));
             }
 
             if item.expanded {
