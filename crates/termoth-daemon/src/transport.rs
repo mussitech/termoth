@@ -464,7 +464,14 @@ impl fmt::Debug for BoundListener {
 impl BoundListener {
     /// Takes ownership of `endpoint` and listens on it at once.
     pub(crate) async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
-        EndpointClaim::acquire(endpoint).await?.listen()
+        // No probe on Windows: it takes the owner's only free pipe instance, and the next one is
+        // made once the owner's `accept` wakes, so a start asking right after finds it busy.
+        // `listen` validates the name and refuses a second owner by itself.
+        #[cfg(windows)]
+        let claim = EndpointClaim { endpoint };
+        #[cfg(not(windows))]
+        let claim = EndpointClaim::acquire(endpoint).await?;
+        claim.listen()
     }
 
     pub(crate) fn endpoint(&self) -> &IpcEndpoint {

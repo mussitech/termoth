@@ -58,6 +58,24 @@ fn two_starts_at_once_give_one_primary() -> TestResult {
     })
 }
 
+/// On one thread the primary cannot run between two steps of the later start, so asking must not
+/// depend on what the primary does meanwhile.
+#[test]
+fn a_start_after_the_primary_is_sent_to_it_at_once() -> TestResult {
+    let dir = TempDir::new("after")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        assert!(
+            start(dir.endpoint()).await?,
+            "the first start is the primary"
+        );
+        assert!(!start(dir.endpoint()).await?, "the second is sent to it");
+        Ok(())
+    })
+}
+
 /// What a crash leaves behind: the lock file, no longer locked, and the socket.
 #[cfg(unix)]
 #[test]
