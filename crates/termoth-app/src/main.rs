@@ -186,6 +186,8 @@ fn main() -> ExitCode {
             tracing::warn!(error = %err, "failed to register bundled desktop fonts");
         }
 
+        // Names Termoth to the system's notifications where its bundle does not.
+        cx.set_app_identity(APP_ID, APP_NAME);
         cx.set_global(TermothTheme::dark());
         cx.set_global(tokio_global);
         configure_app_menus(cx);

@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::reduced_motion::{MotionChoice, saved_motion};
+use serde::{Deserialize, Serialize};
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
@@ -262,10 +263,10 @@ pub struct PersistedUiState {
     /// Reduced Motion as the person chose it; absent until they do.
     #[serde(
         default,
-        deserialize_with = "bool_or_none",
+        deserialize_with = "saved_motion",
         skip_serializing_if = "Option::is_none"
     )]
-    pub reduced_motion: Option<bool>,
+    pub reduced_motion: Option<MotionChoice>,
     /// The terminal's font and text size, as the person chose them.
     #[serde(flatten)]
     pub terminal_font: TerminalFontChoice,
@@ -274,21 +275,16 @@ pub struct PersistedUiState {
     pub new_terminals: NewTerminalChoice,
 }
 
-/// A value that is not a boolean counts as never chosen instead of failing the file.
-fn bool_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
-    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
-}
-
-/// A saved on/off choice of one window. While `None` the default stands.
+/// A saved choice of one window, on or off unless said otherwise. While `None` the default stands.
 #[derive(Debug, Default)]
-pub struct SavedSwitch {
-    pub choice: Option<bool>,
+pub struct SavedSwitch<T = bool> {
+    pub choice: Option<T>,
     keep_over_load: bool,
 }
 
-impl SavedSwitch {
+impl<T: Copy> SavedSwitch<T> {
     #[must_use]
-    pub fn new(choice: Option<bool>) -> Self {
+    pub fn new(choice: Option<T>) -> Self {
         Self {
             choice,
             keep_over_load: false,
@@ -296,13 +292,13 @@ impl SavedSwitch {
     }
 
     /// `unsaved` makes the next [`Self::load`] keep this choice.
-    pub fn choose(&mut self, on: bool, unsaved: bool) {
-        self.choice = Some(on);
+    pub fn choose(&mut self, value: T, unsaved: bool) {
+        self.choice = Some(value);
         self.keep_over_load |= unsaved;
     }
 
     /// Takes the choice of a loaded layout. A layout without one never clears a choice.
-    pub fn load(&mut self, stored: Option<bool>) -> Option<bool> {
+    pub fn load(&mut self, stored: Option<T>) -> Option<T> {
         if !std::mem::take(&mut self.keep_over_load) {
             self.choice = stored.or(self.choice);
         }
@@ -778,6 +774,22 @@ fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, St
 
 /// Atomically replaces `path` with `payload`, owner-only, rejecting unsafe targets.
 pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), StatePersistError> {
+    replace_private_file(path, payload, fs::File::sync_all)
+}
+
+/// [`write_private_file`] without waiting for the disk, for what may be lost in a power cut.
+pub(crate) fn write_private_cache_file(
+    path: &Path,
+    payload: &[u8],
+) -> Result<(), StatePersistError> {
+    replace_private_file(path, payload, |_| Ok(()))
+}
+
+fn replace_private_file(
+    path: &Path,
+    payload: &[u8],
+    sync: fn(&fs::File) -> std::io::Result<()>,
+) -> Result<(), StatePersistError> {
     let parent = validate_state_path(path)?;
     platform_fs::ensure_owner_only_dir(parent)?;
     platform_fs::reject_unsafe_target_before_write(path)?;
@@ -791,12 +803,10 @@ pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), Stat
                 path: tmp_path.clone(),
                 source,
             })?;
-        tmp_file
-            .sync_all()
-            .map_err(|source| StatePersistError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
+        sync(&tmp_file).map_err(|source| StatePersistError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
         Ok(())
     })();
 
@@ -821,6 +831,19 @@ pub(crate) fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), Stat
     }
 
     Ok(())
+}
+
+/// Makes `dir` the owner's only, as the folder of the layout file.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StatePersistError> {
+    platform_fs::ensure_owner_only_dir(dir)
+}
+
+/// Opens, creating it, a file that is only ever locked, so that a program that may only read the
+/// disk cannot lock it unseen: on Unix it cannot open it, and on Windows the open here fails while
+/// someone has it open to read.
+pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, StatePersistError> {
+    platform_fs::reject_unsafe_target_before_write(path)?;
+    platform_fs::open_write_only(path)
 }
 
 /// The saved "Check for updates" switch.
@@ -1237,6 +1260,7 @@ mod platform_fs {
 
     const DIR_MODE_OWNER_ONLY: u32 = 0o700;
     const FILE_MODE_OWNER_ONLY: u32 = 0o600;
+    const LOCK_FILE_MODE: u32 = 0o200;
     const MODE_BITS_MASK: u32 = 0o7777;
     const DIR_DISALLOWED_BITS: u32 = 0o7077;
     const FILE_DISALLOWED_BITS: u32 = 0o7177;
@@ -1481,6 +1505,29 @@ mod platform_fs {
         Ok(())
     }
 
+    pub(super) fn open_write_only(path: &Path) -> Result<File, StatePersistError> {
+        let failed = |source| StatePersistError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(LOCK_FILE_MODE)
+            .custom_flags(termoth_daemon::UNIX_OPEN_NOFOLLOW_NONBLOCK)
+            .open(path)
+            .map_err(failed)?;
+        let meta = file.metadata().map_err(failed)?;
+        reject_unsafe_file_meta(path, &meta, termoth_daemon::current_effective_uid(), false)?;
+        // One that was there before may be readable.
+        if meta.permissions().mode() & MODE_BITS_MASK != LOCK_FILE_MODE {
+            file.set_permissions(Permissions::from_mode(LOCK_FILE_MODE))
+                .map_err(failed)?;
+        }
+        Ok(file)
+    }
+
     pub(super) fn open_new_owner_only_file(path: &Path) -> io::Result<File> {
         OpenOptions::new()
             .write(true)
@@ -1635,6 +1682,21 @@ mod platform_fs {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn open_write_only(path: &Path) -> Result<File, StatePersistError> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_SHARE_WRITE | FILE_SHARE_DELETE`: reading is not shared.
+            options.share_mode(0x2 | 0x4);
+        }
+        options.open(path).map_err(|source| StatePersistError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     pub(super) fn open_new_owner_only_file(path: &Path) -> io::Result<File> {

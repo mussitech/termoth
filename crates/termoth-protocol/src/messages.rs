@@ -99,13 +99,18 @@ pub const AGENT_REPORTS_MIN_MINOR: u16 = 17;
 /// [`ClientMessage::ListMthopSessionAccounts`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const MTHOP_SESSION_ACCOUNTS_MIN_MINOR: u16 = 18;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadAgentStates`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const PANE_WAITS_MIN_MINOR: u16 = 21;
+
 /// What the program in a terminal last said about its own turn, over OSC 7501. The moments are
 /// the daemon's wall clock in Unix milliseconds, which counts the time the machine sleeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentActivity {
     /// A turn is running, and began then.
     Working { since_ms: u64 },
-    /// The turn waits for the person or failed, as last said then.
+    /// The turn waits for the person or failed, since then: the same for as long as it does. A
+    /// daemon before [`PANE_WAITS_MIN_MINOR`] may give when it was last said.
     Waiting { at_ms: u64 },
     /// The turn ended, as last said then.
     Idle { at_ms: u64 },
@@ -116,6 +121,14 @@ pub enum AgentActivity {
 pub struct AgentReport {
     pub pane_id: PaneId,
     pub activity: AgentActivity,
+}
+
+/// A pane that waits for the person, for its program or for a task inside it, and since when by
+/// the daemon's wall clock in Unix milliseconds: the same for as long as it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneWait {
+    pub pane_id: PaneId,
+    pub since_ms: u64,
 }
 
 /// A place on a pane's grid, in whole numbers so that none of it can be malformed. The daemon
@@ -1267,6 +1280,10 @@ pub enum ClientMessage {
     /// Asks what was set, answered with [`DaemonMessage::DaemonSettings`]. Same minor as
     /// [`ClientMessage::SetDaemonSettings`].
     GetDaemonSettings,
+    /// [`ClientMessage::ReadAgentReports`] with each pane's wait, answered with
+    /// [`DaemonMessage::AgentStates`]. Send only when the daemon's `Pong` reports at least
+    /// [`PANE_WAITS_MIN_MINOR`].
+    ReadAgentStates,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1357,6 +1374,7 @@ impl fmt::Debug for ClientMessage {
                 .finish_non_exhaustive(),
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
+            Self::ReadAgentStates => f.write_str("ReadAgentStates"),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
             Self::SetDaemonSettings(settings) => {
                 f.debug_tuple("SetDaemonSettings").field(settings).finish()
@@ -1473,6 +1491,7 @@ impl ClientMessage {
             | Self::ReadMthopDismissSupport
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
+            | Self::ReadAgentStates
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings
@@ -1634,6 +1653,12 @@ pub enum DaemonMessage {
     },
     /// Reply to [`ClientMessage::GetDaemonSettings`].
     DaemonSettings(DaemonSettings),
+    /// Reply to [`ClientMessage::ReadAgentStates`]: the panes whose program has said, and the
+    /// panes that wait.
+    AgentStates {
+        reports: Vec<AgentReport>,
+        waits: Vec<PaneWait>,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1813,6 +1838,11 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("AgentReports")
                 .field("reports_len", &reports.len())
                 .finish(),
+            Self::AgentStates { reports, waits } => f
+                .debug_struct("AgentStates")
+                .field("reports_len", &reports.len())
+                .field("waits_len", &waits.len())
+                .finish(),
             Self::PacksList { packs } => f
                 .debug_struct("PacksList")
                 .field("packs_len", &packs.len())
@@ -1858,6 +1888,7 @@ impl DaemonMessage {
             | Self::MthopQuestionsDismissed { .. }
             | Self::PaneTags { .. }
             | Self::AgentReports { .. }
+            | Self::AgentStates { .. }
             | Self::DaemonSettings(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }

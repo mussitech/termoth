@@ -1,6 +1,9 @@
 //! What the program in a terminal says about its own turn, over OSC 7501.
 //!
-//! Only its own reports count: never a title, a shell mark or the status a terminal starts with.
+//! Only its own reports make a turn: never a title, a shell mark or the status a terminal starts
+//! with. The terminal's wait for the person is kept apart, as a task inside the program makes one
+//! too: it begins when neither the program nor a task, which only the pane status says, was
+//! waiting, and keeps that start until neither does.
 //! A shell mark drops nothing either, as a program may print one of its own: a client tells a
 //! report that outlived its program by when that program started.
 //! The answer is read when asked, so a client that attaches late learns when the turn began
@@ -23,8 +26,13 @@ pub(crate) struct ProgramTurn {
     ended: Option<Instant>,
     /// The latest report, in Unix milliseconds.
     heard_ms: Option<u64>,
-    /// Blocked on the person, or failed.
-    waiting: bool,
+    /// Since when it is blocked on the person, or failed. A client tells one wait from the next
+    /// by it, so a repeated report keeps it.
+    waiting_ms: Option<u64>,
+    /// Since when the terminal waits for the person, by its own reports or the pane status.
+    wait_ms: Option<u64>,
+    /// The foreground process group that wait began in.
+    wait_group: Option<u32>,
     /// The terminal's foreground process group when that report came.
     group: Option<u32>,
 }
@@ -57,10 +65,15 @@ impl ProgramTurn {
 
     fn report(&mut self, state: ProgramStatusState, now: Instant, now_ms: u64) {
         self.heard_ms = Some(now_ms);
-        self.waiting = matches!(
+        let waits = matches!(
             state,
             ProgramStatusState::Blocked | ProgramStatusState::Error
         );
+        self.waiting_ms = waits.then(|| self.waiting_ms.unwrap_or(now_ms));
+        // Also where it waits again before the pane status is looked at.
+        if !waits {
+            self.wait_ms = None;
+        }
         match state {
             ProgramStatusState::Working => {
                 self.since_ms = self.running_since(now).or(Some(now_ms));
@@ -78,6 +91,34 @@ impl ProgramTurn {
         }
     }
 
+    /// Takes the pane status after the effects, so that every wait has a start. What another
+    /// foreground job left waiting, as an agent that was killed does, is not this job's wait.
+    // shortcut: no foreground group on Windows, so a killed agent's wait stands there until the
+    // next agent's own report.
+    pub(crate) fn pane_status(
+        &mut self,
+        needs_you: bool,
+        now_ms: u64,
+        foreground_group: impl Fn() -> Option<u32>,
+    ) {
+        if !needs_you && self.waiting_ms.is_none() {
+            self.wait_ms = None;
+            return;
+        }
+        let group = foreground_group();
+        if self.wait_group != group {
+            self.wait_group = group;
+            self.wait_ms = None;
+        }
+        let waits = needs_you || (self.waiting_ms.is_some() && self.group == group);
+        self.wait_ms = waits.then(|| self.wait_ms.unwrap_or(now_ms));
+    }
+
+    /// When the terminal's wait for the person began, in Unix milliseconds.
+    pub(crate) fn wait_since(&self) -> Option<u64> {
+        self.wait_ms
+    }
+
     fn running_since(&self, now: Instant) -> Option<u64> {
         self.since_ms.filter(|_| {
             self.ended
@@ -87,8 +128,8 @@ impl ProgramTurn {
 
     /// `None` when the program has not said.
     pub(crate) fn activity(&self, now: Instant) -> Option<AgentActivity> {
-        if self.waiting {
-            return self.heard_ms.map(|at_ms| AgentActivity::Waiting { at_ms });
+        if let Some(at_ms) = self.waiting_ms {
+            return Some(AgentActivity::Waiting { at_ms });
         }
         match self.running_since(now) {
             Some(since_ms) => Some(AgentActivity::Working { since_ms }),
@@ -138,6 +179,18 @@ mod tests {
             turn.activity(at(20)),
             Some(AgentActivity::Waiting { at_ms: 20_000 })
         );
+        // The same wait said again keeps its start, and the next one has its own.
+        say(&mut turn, ProgramStatusState::Blocked, "", 25, 1);
+        assert_eq!(
+            turn.activity(at(25)),
+            Some(AgentActivity::Waiting { at_ms: 20_000 })
+        );
+        say(&mut turn, ProgramStatusState::Working, "", 26, 1);
+        say(&mut turn, ProgramStatusState::Blocked, "", 27, 1);
+        assert_eq!(
+            turn.activity(at(27)),
+            Some(AgentActivity::Waiting { at_ms: 27_000 })
+        );
         say(&mut turn, ProgramStatusState::Working, "", 30, 1);
         say(&mut turn, ProgramStatusState::Blocked, "task", 30, 1);
         say(&mut turn, ProgramStatusState::Done, "", 40, 1);
@@ -152,5 +205,33 @@ mod tests {
 
         say(&mut turn, ProgramStatusState::Clear, "", 70, 2);
         assert_eq!(turn.activity(at(70)), None);
+
+        // The terminal's wait, by the pane status each report leaves.
+        let pane = |turn: &mut ProgramTurn, needs_you, secs: u64, group| {
+            turn.pane_status(needs_you, secs * 1000, || Some(group));
+            turn.wait_since()
+        };
+        say(&mut turn, ProgramStatusState::Blocked, "", 80, 2);
+        assert_eq!(pane(&mut turn, true, 80, 2), Some(80_000));
+        // A task that goes on working ends neither the program's own wait nor its start.
+        say(&mut turn, ProgramStatusState::Working, "task", 81, 2);
+        assert_eq!(pane(&mut turn, false, 81, 2), Some(80_000));
+        say(&mut turn, ProgramStatusState::Blocked, "", 82, 2);
+        assert_eq!(pane(&mut turn, true, 82, 2), Some(80_000));
+        say(&mut turn, ProgramStatusState::Blocked, "task", 83, 2);
+        assert_eq!(pane(&mut turn, true, 83, 2), Some(80_000));
+
+        // Only a task waits: the terminal does, and the program's turn goes on as it was.
+        say(&mut turn, ProgramStatusState::Working, "", 90, 2);
+        assert_eq!(pane(&mut turn, false, 90, 2), None);
+        say(&mut turn, ProgramStatusState::Blocked, "task", 91, 2);
+        assert_eq!(pane(&mut turn, true, 91, 2), Some(91_000));
+        let working = Some(AgentActivity::Working { since_ms: 90_000 });
+        assert_eq!(turn.activity(at(91)), working);
+
+        // What a killed program left waiting gives the next one no start.
+        say(&mut turn, ProgramStatusState::Blocked, "", 100, 2);
+        assert_eq!(pane(&mut turn, true, 100, 2), Some(91_000));
+        assert_eq!(pane(&mut turn, true, 110, 3), Some(110_000));
     }
 }

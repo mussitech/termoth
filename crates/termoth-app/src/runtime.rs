@@ -26,7 +26,7 @@ use termoth_protocol::{
     MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
     MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
     MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
-    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary,
+    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait,
     PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
@@ -397,6 +397,8 @@ pub enum DaemonUiEvent {
     /// Reply to [`DaemonBridge::read_agent_reports`].
     AgentReports {
         reports: Vec<AgentReport>,
+        /// Empty from a daemon too old to say when a wait began.
+        waits: Vec<PaneWait>,
         connection_generation: u64,
     },
     /// Active IPC connection closed.
@@ -2010,19 +2012,20 @@ impl DaemonBridge {
         let reading = Arc::clone(&self.reading_agent_reports);
         let event_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let answer = run_rpc(client.agent_reports()).await;
+            let answer = run_rpc(client.agent_states()).await;
             reading.store(false, Ordering::Release);
             match answer {
-                Ok(Some(reports)) => {
+                Ok(Some((reports, waits))) => {
                     let _ = event_tx
                         .send(DaemonUiEvent::AgentReports {
                             reports,
+                            waits,
                             connection_generation,
                         })
                         .await;
                 }
                 Ok(None) => {}
-                Err(err) => log_control_plane_rpc_error("agent_reports", &err),
+                Err(err) => log_control_plane_rpc_error("agent_states", &err),
             }
         });
     }

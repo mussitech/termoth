@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use termoth_protocol::{AgentActivity, AgentReport, PaneId};
+use termoth_protocol::{AgentActivity, AgentReport, PaneId, PaneWait};
 use termoth_ui::{SessionBadgeKind, detect_session_badge};
 
 use crate::attention::{WaitReason, Waiting};
@@ -97,7 +97,8 @@ struct AgentPane {
 #[derive(Debug, Clone, Copy)]
 struct Report {
     reported: Reported,
-    /// When the turn began, or for another state when it was said, in Unix milliseconds.
+    /// When the turn or the wait began, or for an ended turn when it was said, in Unix
+    /// milliseconds.
     at_ms: u64,
 }
 
@@ -107,6 +108,8 @@ pub struct AgentPanes {
     panes: HashMap<PaneId, AgentPane>,
     /// Kept apart, so a report that arrives before the first process sample is not lost.
     reports: HashMap<PaneId, Report>,
+    /// When each terminal's wait began.
+    waits: HashMap<PaneId, u64>,
 }
 
 impl AgentPanes {
@@ -171,9 +174,27 @@ impl AgentPanes {
             .collect();
     }
 
+    /// Replaces the starts of the waits with the daemon's latest answer.
+    pub fn set_waits(&mut self, waits: &[PaneWait]) {
+        self.waits = waits
+            .iter()
+            .map(|wait| (wait.pane_id, wait.since_ms))
+            .collect();
+    }
+
+    /// The pane status no longer needs the person: unless the agent itself still does, the start
+    /// kept is of a wait that is over, and must not name the next one.
+    pub fn end_wait(&mut self, pane: PaneId) {
+        let own = self.reports.get(&pane).map(|report| report.reported);
+        if own != Some(Reported::Waiting) {
+            self.waits.remove(&pane);
+        }
+    }
+
     /// A new connection may be to a daemon that cannot say.
     pub fn forget_reports(&mut self) {
         self.reports.clear();
+        self.waits.clear();
     }
 
     /// Whether any terminal runs an agent, so whether reports are worth asking for.
@@ -185,6 +206,7 @@ impl AgentPanes {
     pub fn forget(&mut self, pane: PaneId) {
         self.panes.remove(&pane);
         self.reports.remove(&pane);
+        self.waits.remove(&pane);
     }
 
     #[must_use]
@@ -195,11 +217,21 @@ impl AgentPanes {
     /// What the agent now in the terminal reported: nothing from before its process started.
     #[must_use]
     pub fn reported(&self, pane: PaneId) -> Option<Reported> {
+        self.report(pane).map(|report| report.reported)
+    }
+
+    /// When the terminal's wait began, by the daemon's clock, so the same in every window. It only
+    /// tells one wait from another, so it counts also while the agent's start is not known.
+    #[must_use]
+    pub fn waiting_at(&self, pane: PaneId) -> Option<u64> {
+        self.waits.get(&pane).copied()
+    }
+
+    fn report(&self, pane: PaneId) -> Option<&Report> {
         let started_ms = self.panes.get(&pane)?.started_ms?;
         self.reports
             .get(&pane)
             .filter(|report| report.at_ms >= started_ms)
-            .map(|report| report.reported)
     }
 }
 
