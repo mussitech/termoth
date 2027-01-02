@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use termoth_daemon::{
     DaemonClient, IpcEndpoint, MAX_BROKER_APPROVAL_TIMEOUT_MS, default_ipc_endpoint,
 };
-use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
+use termoth_protocol::{ExactCommand, HookDetail, MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
 pub use decision::{
@@ -134,24 +134,23 @@ pub async fn run_hook_bytes_from(
         return unsent_answer(raw_stdin, options, Cause::TooLarge).await;
     }
 
-    let (redactor, classifier) = match (Redactor::new(), RiskClassifier::new()) {
-        (Ok(r), Ok(c)) => (r, c),
-        _ => {
-            tracing::debug!("failed to initialize redactor/classifier");
-            return unsent_answer(raw_stdin, options, Cause::Failed).await;
-        }
+    let wait = Duration::from_millis(options.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS));
+    let prepare = {
+        let raw = raw_stdin.to_vec();
+        let options = options.clone();
+        move || prepare(&raw, &options)
     };
-
-    let (prepared, detail) = match payload::prepare_with_detail(
-        raw_stdin,
-        options.agent,
-        options.event_override.as_ref(),
-        options.pane_id,
-        options.timeout_ms,
-        &redactor,
-        &classifier,
-    ) {
-        Ok(action) => action,
+    // No work on the payload may outlast the time the agent gives the hook.
+    let Some(prepared) = within(started + wait.max(MIN_PREPARE_TIME), prepare).await else {
+        tracing::debug!("hook payload preparation did not end in time");
+        return unsent_answer(raw_stdin, options, Cause::Failed).await;
+    };
+    let Prepared {
+        action: (prepared, detail),
+        exact,
+        redactor,
+    } = match prepared {
+        Ok(prepared) => prepared,
         Err(err) => {
             tracing::debug!(error = %err, "hook payload preparation failed");
             let cause = match err {
@@ -203,7 +202,6 @@ pub async fn run_hook_bytes_from(
                     open = Some(exchange);
                 }
             }
-            let exact = exact::exact_command(raw_stdin);
             let wait = request.timeout_ms.min(MAX_APPROVAL_TIMEOUT_MS);
             let deadline = started + Duration::from_millis(wait);
             // Nothing left to show it in: the time went before it could be sent.
@@ -231,6 +229,58 @@ pub async fn run_hook_bytes_from(
             }
         }
     }
+}
+
+/// The preparation of a payload is given at least this, however short the chosen wait.
+const MIN_PREPARE_TIME: Duration = Duration::from_secs(2);
+
+/// What the work on a payload gives.
+struct Prepared {
+    action: (PreparedHook, HookDetail),
+    exact: Option<ExactCommand>,
+    redactor: Redactor,
+}
+
+/// All the work on a payload whose time grows with it.
+fn prepare(raw_stdin: &[u8], options: &HookRunOptions) -> Result<Prepared, HookPayloadError> {
+    let redactor = Redactor::new()?;
+    let classifier = RiskClassifier::new()?;
+    let action = payload::prepare_with_detail(
+        raw_stdin,
+        options.agent,
+        options.event_override.as_ref(),
+        options.pane_id,
+        options.timeout_ms,
+        &redactor,
+        &classifier,
+    )?;
+    let exact = matches!(action.0, PreparedHook::Approval { .. })
+        .then(|| exact::exact_command(raw_stdin))
+        .flatten();
+    Ok(Prepared {
+        action,
+        exact,
+        redactor,
+    })
+}
+
+/// Runs `work` on its own thread and waits for it until `deadline`. `None` when it has not ended by
+/// then: the thread is left running, and ends with the process.
+async fn within<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            // Nobody waits for a result that comes too late.
+            let _ = done.send(work());
+        })
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), result)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// The answer for a payload that could not be sent to the daemon for `cause`. The event is the
@@ -272,5 +322,21 @@ fn endpoint_of(options: &HookRunOptions) -> Option<IpcEndpoint> {
         None => default_ipc_endpoint()
             .map_err(|err| tracing::debug!(error = %err, "no default IPC endpoint"))
             .ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn work_that_does_not_end_is_left_at_the_deadline() {
+        // Held until the test ends, so the work cannot end before.
+        let (release, held) = mpsc::channel::<()>();
+        let stuck = within(Instant::now(), move || held.recv().is_ok()).await;
+        assert_eq!(stuck, None);
+        drop(release);
     }
 }

@@ -19,6 +19,12 @@ pub const MAX_UNSOLICITED_FRAMES: usize = 1024;
 /// `Notification`) so informational hooks never stall an external agent CLI.
 pub(crate) const MAX_INFO_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// An ask sent with less than this left of its wait was not given to a person to answer.
+const MIN_ANSWER_TIME: Duration = Duration::from_secs(2);
+
+/// A wait up to this is a short one that was chosen, and what is left of it is not judged.
+const MAX_SHORT_WAIT: Duration = Duration::from_secs(4);
+
 /// Correlated approval outcome returned by `termothd` for a submitted hook request.
 ///
 /// The optional `reason` string is redacted in [`fmt::Debug`] output so structured logs never
@@ -200,7 +206,8 @@ pub(crate) async fn ask_approval_wait(
 ///
 /// A time that runs out is [`HookIpcError::Unanswered`] only after the daemon broadcast the ask to
 /// this connection too, else [`HookIpcError::TimedOut`]: a daemon that hangs, or a broadcast it
-/// dropped, is a failure and never taken for a person who did not answer.
+/// dropped, is a failure and never taken for a person who did not answer. So is a wait over
+/// `MAX_SHORT_WAIT` with less than `MIN_ANSWER_TIME` left when the request is sent.
 pub async fn submit_approval(
     endpoint: &IpcEndpoint,
     request: SubmitApprovalRequest,
@@ -231,6 +238,9 @@ pub(crate) async fn submit_approval_on(
             .map_err(|_| HookIpcError::TimedOut)??,
     };
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    // The time went before the ask was sent, so its running out says nothing of the person.
+    let used_up =
+        Duration::from_millis(request.timeout_ms) > MAX_SHORT_WAIT && left < MIN_ANSWER_TIME;
     request.timeout_ms = u64::try_from(left.as_millis())
         .unwrap_or(u64::MAX)
         .clamp(1, MAX_APPROVAL_TIMEOUT_MS);
@@ -241,11 +251,15 @@ pub(crate) async fn submit_approval_on(
     });
     let reply = match tokio::time::timeout_at(deadline, ask).await {
         Ok(reply) => reply?,
-        Err(_) if exchange.shown => return Err(HookIpcError::Unanswered),
+        Err(_) if exchange.shown && !used_up => return Err(HookIpcError::Unanswered),
         Err(_) => return Err(HookIpcError::TimedOut),
     };
 
     match reply {
+        DaemonMessage::ApprovalSubmissionOutcome {
+            outcome: ApprovalOutcome::TimedOut,
+            ..
+        } if used_up => Err(HookIpcError::TimedOut),
         DaemonMessage::ApprovalSubmissionOutcome {
             approval_id,
             outcome,

@@ -287,6 +287,13 @@ const MAX_SUMMARY_DIR_BYTES: usize = 40;
 const MAX_SHOWN_CONFLICTS: usize = 3;
 /// `CommandLine` values rated one by one. Past it the request is only raised, to keep cost linear.
 const MAX_RATED_COMMAND_LINES: usize = 32;
+/// Bytes of command rated for one payload, so that the time to rate it does not grow with the number
+/// of commands that repeat its arguments. What is likeliest to run is rated first and in full,
+/// whatever its size; past the budget the rest leaves the request not fully checked.
+const MAX_RATED_BYTES: usize = 4 * MAX_HOOK_STDIN_BYTES;
+/// Bytes that one reading may copy into further commands or paths: arguments appended to conflicting
+/// commands, and brace groups written out. Past it the request is not fully checked.
+const MAX_COPIED_BYTES: usize = MAX_HOOK_STDIN_BYTES;
 /// Openers of the notice line after `[`, without whitespace. Untrusted text has them escaped, so an
 /// unescaped one is Termoth's.
 const NOTICE_OPENERS: [&str; 3] = ["conflicting:", "in:", "notshown:"];
@@ -497,7 +504,27 @@ enum ArgTail {
     List(Vec<String>),
 }
 
+impl ArgTail {
+    /// Its bytes, with one for each word.
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len() + 1,
+            Self::List(list) => list.iter().map(|word| word.len() + 1).sum(),
+        }
+    }
+}
+
 impl ExtractedCommand {
+    /// What rating it takes from [`MAX_RATED_BYTES`]. A command with separate arguments is rated
+    /// both as text and as words.
+    fn rating_cost(&self) -> usize {
+        let bytes: usize = self.words().map(|word| word.len() + 1).sum();
+        match self {
+            Self::ShellString(_) | Self::Argv(_) => bytes,
+            Self::ShellWithArgs(..) => bytes.saturating_mul(2),
+        }
+    }
+
     fn raw_byte_len(&self) -> usize {
         match self {
             Self::ShellString(s) => s.len(),
@@ -606,7 +633,7 @@ struct Omissions {
     /// Raw names of fields whose values are not displayed.
     hidden: Vec<String>,
     /// Names of `hidden` fields with a blank value, which the notice lists last.
-    blank: Vec<String>,
+    blank: HashSet<String>,
     /// Set when the shown text loses a hidden character. Not a name in `hidden`, where a field of
     /// the same name would read as it.
     hidden_characters: bool,
@@ -622,8 +649,9 @@ struct Omissions {
     /// runs.
     summary_is_argument: bool,
     /// Other views of what runs, rated and never shown: space-joined commands with separately
-    /// supplied arguments, and a whole input before redaction.
-    rated: Vec<ExtractedCommand>,
+    /// supplied arguments, and a whole input before redaction. `true` marks a view of the primary
+    /// command or of the whole input, which is rated whatever the budget.
+    rated: Vec<(bool, ExtractedCommand)>,
     /// `key=value` options displayed after the target of a call without a command.
     shown: Vec<String>,
     /// Values rated as a path, shown or not: prose, search terms and file filters are left out.
@@ -655,7 +683,9 @@ impl Omissions {
 ///
 /// Custom [`fmt::Debug`] emits only byte lengths and argument counts so raw secrets can never
 /// leak in diagnostics.
-struct ExtractedPayload {
+struct ExtractedPayload<'a> {
+    /// The `CommandLine` values to rate, when they were read as commands.
+    command_lines: Option<CommandLines<'a>>,
     json_event_name: Option<String>,
     tool_name: Option<String>,
     command: Option<ExtractedCommand>,
@@ -674,7 +704,7 @@ struct ExtractedPayload {
     command_line_promoted: bool,
 }
 
-impl fmt::Debug for ExtractedPayload {
+impl fmt::Debug for ExtractedPayload<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtractedPayload")
             .field(
@@ -759,10 +789,17 @@ fn mend_surrogates(raw: &[u8]) -> Option<Vec<u8>> {
 /// wins over another name, so that a repeated key cannot turn an ask into no ask.
 pub(crate) fn sniff_event(raw: &[u8]) -> Option<HookEventKind> {
     const KEYS: [&[u8]; 3] = [b"hook_event_name", b"hookEventName", b"event"];
+    // A key or name written with an escape reads as the parser reads it.
+    let decoded = |quoted: &[u8], text: &[u8]| {
+        text.contains(&b'\\')
+            .then(|| serde_json::from_slice::<String>(quoted).ok())
+            .flatten()
+            .map_or_else(|| text.to_vec(), String::into_bytes)
+    };
     let mut found: Option<HookEventKind> = None;
     let mut depth = 0usize;
     // The last two strings and what stood between them, at the root.
-    let mut key: &[u8] = b"";
+    let mut key: Vec<u8> = Vec::new();
     let mut after_colon = false;
     let mut at = 0;
     while let Some(&byte) = raw.get(at) {
@@ -790,10 +827,12 @@ pub(crate) fn sniff_event(raw: &[u8]) -> Option<HookEventKind> {
                     break;
                 };
                 if depth == 1 {
+                    let quoted = raw.get(start - 1..=at).unwrap_or_default();
                     if !after_colon {
-                        key = text;
-                    } else if KEYS.contains(&key) {
-                        let name = HookEventKind::parse(&String::from_utf8_lossy(text));
+                        key = decoded(quoted, text);
+                    } else if KEYS.contains(&key.as_slice()) {
+                        let value = decoded(quoted, text);
+                        let name = HookEventKind::parse(&String::from_utf8_lossy(&value));
                         if name.requires_approval() {
                             return Some(name);
                         }
@@ -1094,14 +1133,15 @@ pub(crate) fn prepare_with_detail(
     classifier: &RiskClassifier,
 ) -> Result<(PreparedHook, HookDetail), HookPayloadError> {
     let mended = mend_surrogates(raw_stdin);
-    let prepare = |read_command_line| {
+    let mut rater = Rater::new(classifier);
+    let mut prepare = |read_command_line| {
         prepare_reading(
             (raw_stdin, mended.as_deref()),
             agent,
             event_override,
             pane_id,
             timeout_ms,
-            (redactor, classifier),
+            (redactor, &mut rater),
             read_command_line,
         )
     };
@@ -1136,7 +1176,7 @@ fn prepare_reading(
     event_override: Option<&HookEventKind>,
     pane_id: Option<PaneId>,
     timeout_ms: u64,
-    (redactor, classifier): (&Redactor, &RiskClassifier),
+    (redactor, rater): (&Redactor, &mut Rater<'_>),
     read_command_line: bool,
 ) -> Result<Reading, HookPayloadError> {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
@@ -1176,13 +1216,10 @@ fn prepare_reading(
                 Some(name) if !name.is_empty() => HookEventKind::parse(name),
                 _ => HookEventKind::PermissionRequest,
             };
-            // The parser keeps the last of a repeated key, which must not turn an ask into none.
+            // The parser keeps the last of a repeated key, and one of the names a key can have:
+            // neither may turn an ask into none.
             match sniff_event(text) {
-                Some(held)
-                    if repeated_keys && !parsed.requires_approval() && held.requires_approval() =>
-                {
-                    held
-                }
+                Some(held) if !parsed.requires_approval() && held.requires_approval() => held,
                 _ => parsed,
             }
         }
@@ -1212,7 +1249,7 @@ fn prepare_reading(
             extracted
                 .omissions
                 .rated
-                .push(ExtractedCommand::ShellString(text));
+                .push((true, ExtractedCommand::ShellString(text)));
         }
         if !joins {
             extracted.fallback_input = None;
@@ -1362,12 +1399,21 @@ fn prepare_reading(
     }
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
     let mut filtered = Vec::new();
+    let mut written = 0usize;
     for glob in omissions
         .filters
         .iter()
         .flat_map(|filter| split_globs(filter))
     {
-        match expand_braces(glob) {
+        let paths = (written <= MAX_COPIED_BYTES || !glob.contains('{'))
+            .then(|| expand_braces(glob))
+            .flatten()
+            .filter(|paths| {
+                let bytes: usize = paths.iter().map(String::len).sum();
+                written = written.saturating_add(bytes.saturating_sub(glob.len()));
+                written <= MAX_COPIED_BYTES
+            });
+        match paths {
             Some(paths) if !glob.starts_with('!') => {
                 filtered.extend(paths.iter().map(|path| path.replace('*', "")));
             }
@@ -1389,6 +1435,31 @@ fn prepare_reading(
         || extracted.target_path.is_some()
         || extracted.fallback_input.is_some()
         || !omissions.shown.is_empty();
+    // Rated before the texts say what was not checked, in the order of what is likeliest to run, so
+    // that the budget is not spent before it is reached.
+    let primary = extracted.command.as_ref().map(|cmd| rater.always(cmd));
+    let mut views: Vec<Option<RiskAssessment>> = omissions
+        .rated
+        .iter()
+        .map(|(own, cmd)| own.then(|| rater.always(cmd)))
+        .collect();
+    let conflicting: Vec<Option<RiskAssessment>> = omissions
+        .conflicting
+        .iter()
+        .map(|(_, cmd)| rater.within_budget(cmd))
+        .collect();
+    for (view, (_, cmd)) in views.iter_mut().zip(&omissions.rated) {
+        if view.is_none() {
+            *view = rater.within_budget(cmd);
+        }
+    }
+    omissions.not_checked |= conflicting.iter().chain(&views).any(Option::is_none);
+    let lines = extracted
+        .command_lines
+        .take()
+        .map_or_else(Vec::new, |lines| {
+            lines.rate(primary.is_some(), rater, &mut omissions)
+        });
     let texts = compose_texts(
         &mut omissions,
         escape_untrusted(&redacted_command, redactor),
@@ -1396,19 +1467,17 @@ fn prepare_reading(
         command_runs,
         redactor,
     );
-    if texts.command != whole_text {
-        omissions
-            .rated
-            .push(ExtractedCommand::ShellString(whole_text));
-    }
+    let whole = (texts.command != whole_text)
+        .then(|| rater.always(&ExtractedCommand::ShellString(whole_text)));
     // The highest assessment wins; the order keeps the primary command's reason on a tie.
-    let cmd_assessment = omissions
-        .rated
-        .iter()
-        .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd).rev())
-        .chain(extracted.command.as_ref())
-        .map(|cmd| classify_extracted_command(cmd, classifier))
+    let cmd_assessment = lines
+        .into_iter()
+        .chain(views.into_iter().flatten())
+        .chain(whole)
+        .chain(conflicting.into_iter().rev().flatten())
+        .chain(primary)
         .max_by_key(|assessment| assessment.level);
+    let classifier = rater.classifier;
     let path_assessment = filtered
         .iter()
         .chain(&omissions.shown_values)
@@ -1480,7 +1549,7 @@ fn prepare_reading(
     })
 }
 
-fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> ExtractedPayload {
+fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> ExtractedPayload<'_> {
     let promoted = read_command_line
         .then(|| promote_command_line(original))
         .flatten();
@@ -1559,10 +1628,10 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         promoted: command_line,
         found: false,
         announced: false,
-        rated: 0,
+        values: Vec::new(),
     };
     if read_command_line {
-        command_lines.walk_map(original, None, &mut omissions);
+        command_lines.walk_map(original, None, 0, &mut omissions);
     }
     if !input_shown_whole {
         let input_map = tool_input_val.and_then(Value::as_object);
@@ -1613,6 +1682,7 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         omissions,
         has_command_line: command_lines.found,
         command_line_promoted: command_line.is_some(),
+        command_lines: read_command_line.then_some(command_lines),
     }
 }
 
@@ -1660,6 +1730,48 @@ fn promote_command_line(root: &Map<String, Value>) -> Option<(Map<String, Value>
     Some((renamed, value))
 }
 
+/// Rates the commands of one payload within [`MAX_RATED_BYTES`], each distinct one once.
+struct Rater<'c> {
+    classifier: &'c RiskClassifier,
+    left: usize,
+    done: Vec<(ExtractedCommand, RiskAssessment)>,
+}
+
+impl<'c> Rater<'c> {
+    const fn new(classifier: &'c RiskClassifier) -> Self {
+        Self {
+            classifier,
+            left: MAX_RATED_BYTES,
+            done: Vec::new(),
+        }
+    }
+
+    /// For what is likeliest to run: rated whatever the budget, which it still uses.
+    fn always(&mut self, command: &ExtractedCommand) -> RiskAssessment {
+        if let Some((_, known)) = self.done.iter().find(|(seen, _)| seen == command) {
+            return known.clone();
+        }
+        self.left = self.left.saturating_sub(command.rating_cost());
+        let assessment = classify_extracted_command(command, self.classifier);
+        self.done.push((command.clone(), assessment.clone()));
+        assessment
+    }
+
+    /// `None` for a command not yet rated that the budget has no room for.
+    fn within_budget(&mut self, command: &ExtractedCommand) -> Option<RiskAssessment> {
+        let known = self.done.iter().any(|(seen, _)| seen == command);
+        (known || command.rating_cost() <= self.left).then(|| self.always(command))
+    }
+}
+
+/// A value under a `CommandLine`, and the object that holds that `CommandLine`.
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    depth: usize,
+    value: &'a Value,
+    beside: &'a Map<String, Value>,
+}
+
 /// Walks the whole request once. Every value under a `CommandLine` is rated as a command, alone and
 /// with the arguments beside it. Any `CommandLine` other than the command of the request is
 /// announced as not shown.
@@ -1670,8 +1782,8 @@ struct CommandLines<'a> {
     promoted: Option<&'a Value>,
     found: bool,
     announced: bool,
-    /// Values rated so far, at most [`MAX_RATED_COMMAND_LINES`].
-    rated: usize,
+    /// The values that can be rated, as walked.
+    values: Vec<Line<'a>>,
 }
 
 impl<'a> CommandLines<'a> {
@@ -1680,6 +1792,7 @@ impl<'a> CommandLines<'a> {
         &mut self,
         map: &'a Map<String, Value>,
         beside: Option<&'a Map<String, Value>>,
+        depth: usize,
         omissions: &mut Omissions,
     ) {
         for (key, value) in map {
@@ -1695,7 +1808,8 @@ impl<'a> CommandLines<'a> {
                     omissions.hide(key.clone());
                 }
             }
-            self.walk(value, if named { Some(map) } else { beside }, omissions);
+            let beside = if named { Some(map) } else { beside };
+            self.walk(value, beside, depth + 1, omissions);
         }
     }
 
@@ -1703,55 +1817,124 @@ impl<'a> CommandLines<'a> {
         &mut self,
         value: &'a Value,
         beside: Option<&'a Map<String, Value>>,
+        depth: usize,
         omissions: &mut Omissions,
     ) {
-        if let Some(map) = beside {
-            self.rate(value, map, omissions);
+        if let Some(beside) = beside
+            && holds_command(value)
+        {
+            self.values.push(Line {
+                depth,
+                value,
+                beside,
+            });
         }
         match value {
-            Value::Object(map) => self.walk_map(map, beside, omissions),
+            Value::Object(map) => self.walk_map(map, beside, depth, omissions),
             Value::Array(items) => {
                 for item in items {
-                    self.walk(item, beside, omissions);
+                    self.walk(item, beside, depth + 1, omissions);
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
 
-    fn rate(&mut self, value: &Value, beside: &Map<String, Value>, omissions: &mut Omissions) {
-        let Some(command) = command_value(value) else {
-            return;
-        };
-        if self.rated == MAX_RATED_COMMAND_LINES {
-            omissions.not_checked = true;
-            return;
-        }
-        self.rated += 1;
-        let mut tails: Vec<ArgTail> = Vec::new();
+    /// The argument fields that go with a value, from beside it, the input and the root.
+    fn arguments(&self, beside: &'a Map<String, Value>) -> Vec<&'a Value> {
+        let mut arguments: Vec<&Value> = Vec::new();
         for map in [Some(beside), self.input, Some(self.root)]
             .into_iter()
             .flatten()
         {
-            for tail in ARG_KEYS
-                .iter()
-                .filter_map(|key| map.get(*key))
-                .filter(|value| !is_blank(value))
-                .filter_map(arg_tail)
-            {
+            for value in ARG_KEYS.iter().filter_map(|key| map.get(*key)) {
+                let appended = !is_blank(value) && !value.is_object() && !value.is_null();
+                if appended && !arguments.contains(&value) {
+                    arguments.push(value);
+                }
+            }
+        }
+        arguments
+    }
+
+    /// Rates at most [`MAX_RATED_COMMAND_LINES`] values: the command of the request first, then the
+    /// least nested, as a tool's own field is. All are rated alone before any is rated with its
+    /// arguments, which can be large. The first is rated whatever the budget when it is the command
+    /// of the request or there is no other. Returns the ratings with the one to prefer on a tie last.
+    fn rate(
+        &self,
+        has_command: bool,
+        rater: &mut Rater<'_>,
+        omissions: &mut Omissions,
+    ) -> Vec<RiskAssessment> {
+        let promoted = |line: &Line<'_>| self.promoted.is_some_and(|p| ptr::eq(p, line.value));
+        let mut order: Vec<(usize, Line<'a>)> = self.values.iter().copied().enumerate().collect();
+        order.sort_by_key(|(_, line)| (!promoted(line), line.depth));
+        omissions.not_checked |= order.len() > MAX_RATED_COMMAND_LINES;
+        order.truncate(MAX_RATED_COMMAND_LINES);
+
+        // A value with the same arguments as an earlier one has the same ratings.
+        let mut seen: Vec<(&Value, Vec<&Value>)> = Vec::new();
+        order.retain(|(_, line)| {
+            let key = (line.value, self.arguments(line.beside));
+            let new = !seen.contains(&key);
+            if new {
+                seen.push(key);
+            }
+            new
+        });
+        let exempt = order
+            .first()
+            .filter(|(_, line)| !has_command || promoted(line))
+            .map(|(at, _)| *at);
+
+        // Each rating with its place: the order of the walk, then the form.
+        let mut rated: Vec<((usize, u8), RiskAssessment)> = Vec::new();
+        let mut rate = |place, command: &ExtractedCommand, always: bool| {
+            let assessment = if always {
+                Some(rater.always(command))
+            } else {
+                rater.within_budget(command)
+            };
+            omissions.not_checked |= assessment.is_none();
+            rated.extend(assessment.map(|assessment| (place, assessment)));
+        };
+        for &(at, line) in &order {
+            if let Some(command) = command_value(line.value) {
+                rate((at, 2), &command, exempt == Some(at));
+            }
+        }
+        for &(at, line) in &order {
+            let arguments = self.arguments(line.beside);
+            let Some(command) = command_value(line.value).filter(|_| !arguments.is_empty()) else {
+                continue;
+            };
+            let mut tails: Vec<ArgTail> = Vec::new();
+            for tail in arguments.into_iter().filter_map(arg_tail) {
                 if !tails.contains(&tail) {
                     tails.push(tail);
                 }
             }
+            let joined = tails.iter().fold(command, ExtractedCommand::with_tail);
+            rate((at, 1), &joined, exempt == Some(at));
+            if let Some(spaced) = joined.spaced() {
+                rate((at, 0), &spaced, exempt == Some(at));
+            }
         }
-        if !tails.is_empty() {
-            let joined = tails
-                .iter()
-                .fold(command.clone(), ExtractedCommand::with_tail);
-            omissions.rated.extend(joined.spaced());
-            omissions.rated.push(joined);
-        }
-        omissions.rated.push(command);
+        rated.sort_by_key(|(place, _)| *place);
+        rated
+            .into_iter()
+            .map(|(_, assessment)| assessment)
+            .collect()
+    }
+}
+
+/// Whether [`command_value`] reads a command from `value`.
+fn holds_command(value: &Value) -> bool {
+    match value {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => has_text_item(items),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
     }
 }
 
@@ -2150,7 +2333,7 @@ fn note_omissions(
             continue;
         }
         if is_blank(value) {
-            omissions.blank.push(key.to_owned());
+            omissions.blank.insert(key.to_owned());
             // Outside the bulk keys a blank value is only said, so that it never moves the level.
             if !BULK_KEYS.contains(&key) {
                 omissions.hidden.push(key.to_owned());
@@ -2198,25 +2381,36 @@ fn note_omissions(
     }
     // Arguments can also talk the classifier down, so each command is rated without them too.
     if !tails.is_empty() {
-        let alone = command
+        let alone = command.iter().map(|cmd| (true, cmd.clone()));
+        let others = omissions
+            .conflicting
             .iter()
-            .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd));
-        omissions.rated.extend(alone.cloned());
+            .map(|(_, cmd)| (false, cmd.clone()));
+        omissions.rated.extend(alone.chain(others));
     }
 
     let with_tails = |cmd: ExtractedCommand| tails.iter().fold(cmd, ExtractedCommand::with_tail);
-    omissions.conflicting = std::mem::take(&mut omissions.conflicting)
-        .into_iter()
-        .map(|(key, cmd)| (key, with_tails(cmd)))
-        .collect();
+    // Each conflicting command takes its own copy of the arguments.
+    let tail_bytes: usize = tails.iter().map(ArgTail::byte_len).sum();
+    let mut copied = 0usize;
+    for (key, cmd) in std::mem::take(&mut omissions.conflicting) {
+        copied = copied.saturating_add(tail_bytes);
+        if copied <= MAX_COPIED_BYTES {
+            omissions.conflicting.push((key, with_tails(cmd)));
+        } else {
+            omissions.not_checked = true;
+            omissions.hide(key);
+        }
+    }
     let command = command.map(with_tails);
     if !tails.is_empty() {
-        omissions.rated.extend(
-            command
-                .iter()
-                .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
-                .filter_map(ExtractedCommand::spaced),
-        );
+        let own = command.iter().map(|cmd| (true, cmd));
+        let others = omissions.conflicting.iter().map(|(_, cmd)| (false, cmd));
+        let spaced: Vec<(bool, ExtractedCommand)> = own
+            .chain(others)
+            .filter_map(|(own, cmd)| cmd.spaced().map(|spaced| (own, spaced)))
+            .collect();
+        omissions.rated.extend(spaced);
     }
     command
 }
@@ -2441,11 +2635,14 @@ fn argv_item(item: &Value) -> String {
     }
 }
 
-fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
-    let has_non_empty_string = items
+fn has_text_item(items: &[Value]) -> bool {
+    items
         .iter()
-        .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()));
-    has_non_empty_string.then(|| ExtractedCommand::Argv(items.iter().map(argv_item).collect()))
+        .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn extract_argv_command(items: &[Value]) -> Option<ExtractedCommand> {
+    has_text_item(items).then(|| ExtractedCommand::Argv(items.iter().map(argv_item).collect()))
 }
 
 fn suffix_utf8_bytes(input: &str, max_bytes: usize) -> &str {
