@@ -129,11 +129,11 @@ pub fn render_footer(
     };
 
     let on_reconnect = Rc::clone(&actions.on_reconnect);
-    // No room for all of the notice, the resumed tab and an error: words and the size give way.
-    let crowded = compact_chrome
-        && model.daemon_restart_offered
-        && model.resumed_behind
-        && model.error_notice.is_some();
+    // A narrow window gives a notice the room of the connection's word and of the terminal size:
+    // what happened must be readable.
+    let noticed = compact_chrome && model.error_notice.is_some();
+    // No room for all of the daemon notice, the resumed tab and an error: its words give way.
+    let crowded = noticed && model.daemon_restart_offered && model.resumed_behind;
 
     let mut daemon_chip = div()
         .id("footer-daemon-status")
@@ -149,7 +149,7 @@ pub fn render_footer(
                 .rounded(theme.geometry.radius_pill)
                 .bg(daemon_dot_color),
         )
-        .children((!crowded || can_reconnect).then(|| {
+        .children((!noticed || can_reconnect).then(|| {
             div()
                 .text_color(if can_reconnect {
                     theme.colors.papel
@@ -442,7 +442,7 @@ pub fn render_footer(
         .gap(px(8.0))
         .child(telemetry_pill);
 
-    if let Some((cols, rows)) = model.size.filter(|_| !crowded) {
+    if let Some((cols, rows)) = model.size.filter(|_| !noticed) {
         right = right.child(v_sep()).child(
             div()
                 .font(metric_font)

@@ -69,8 +69,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Only the pane the person is looking at: the focused one, in the active window. The
-    /// footer says that it happened, never what was written.
+    /// Only the pane the person is looking at: the focused one, in the active window, with nothing
+    /// over it. The footer says that it happened, never what was written.
     pub(super) fn apply_clipboard_write(
         &mut self,
         pane_id: PaneId,
@@ -80,13 +80,14 @@ impl WorkspaceView {
     ) {
         if self.clipboard_write()
             && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+            && !self.has_overlay()
             && window.is_window_active()
             && self.workspace.active_pane() == Some(pane_id)
         {
             let size = size_text(text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             let pane = self.pane_display_title(pane_id);
-            self.notices.clipboard = Some(format!("{pane} copied {size} to the clipboard."));
+            self.notices.clipboard = Some(format!("Copied {size} to clipboard from {pane}"));
             cx.notify();
         }
     }
