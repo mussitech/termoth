@@ -1182,21 +1182,39 @@ impl PaneActor {
             status: &mut self.status,
             last_exit_code: &mut self.last_exit_code,
         };
-        let outcome = process_vt_effects_to_store(
+        let mut outcome = process_vt_effects_to_store(
             self.pane_id,
             effects,
             &self.redactor,
             &self.store,
             &mut state,
         );
-        self.turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pane_status(
+        let waits = {
+            let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            turn.pane_status(
                 self.status == PaneStatus::NeedsYou,
                 now_ms,
                 foreground_group,
             );
+            turn.wait_since().is_some()
+        };
+        // A report sets the status by itself alone, while another in the pane may still wait. A
+        // shell mark that came later still stands.
+        let reported_last = effects.iter().rev().find_map(|effect| match effect {
+            VtEffect::ProgramStatus { .. } => Some(true),
+            VtEffect::SemanticPrompt { .. } => Some(false),
+            _ => None,
+        });
+        if waits
+            && reported_last == Some(true)
+            && !matches!(
+                self.status,
+                PaneStatus::NeedsYou | PaneStatus::Exited { .. }
+            )
+        {
+            self.status = PaneStatus::NeedsYou;
+            outcome.metadata_changed = true;
+        }
 
         for reply_bytes in outcome.write_pty_replies {
             if let Some(input) = &self.input
