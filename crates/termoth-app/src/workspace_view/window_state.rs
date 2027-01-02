@@ -21,6 +21,7 @@ use super::resume::ResumeView;
 use super::settings_screen::SettingsScreen;
 use super::terminal_font::TerminalFont;
 use super::update_flow::UpdateFlow;
+use super::window_place::WindowPlace;
 use super::{FooterNotices, LiveDragState, PeerNotice, dismiss, find, quota, workspace_close};
 use crate::app_model::WindowKey;
 use crate::ask_before_closing::AskBeforeClosing;
@@ -122,6 +123,7 @@ pub(super) struct WindowState {
     pub(super) hovered_sidebar_tab: Option<TabId>,
     pub(super) sidebar_open: bool,
     pub(super) was_fullscreen: bool,
+    pub(super) place: WindowPlace,
     pub(super) palette: PaletteState,
     pub(super) find_bar: FindState,
     pub(super) find_search: find::FindSearch,

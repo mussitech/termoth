@@ -168,7 +168,7 @@ pub struct Spot {
 /// A move seen together with a change of the screens or of their visible areas is the system's.
 // shortcut: plain values cannot tell who moved a window, so a move the system reports after it
 // reported the new screens counts as the person's, and one the person makes in the same
-// observation as a screen change does not; observe once the platform has settled, if it shows.
+// observation as a screen change does not; the window waits for the platform to settle first.
 #[derive(Debug, Clone)]
 pub struct RememberedSpot {
     saved: Spot,
