@@ -27,6 +27,14 @@ impl WorkspaceView {
         }
     }
 
+    /// Puts a new window in step with the ones already open.
+    pub(super) fn join_model(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_choices();
+        let shared = self.app.model.update(cx, |model, _| model.join(&shown));
+        self.app.took(shown);
+        self.take_choices(shared, cx);
+    }
+
     /// Runs after every change of the view, so that no way of choosing is forgotten.
     pub(super) fn publish_choices(&mut self, cx: &mut Context<Self>) {
         let mine = self.shown_choices();

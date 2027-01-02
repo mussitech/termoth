@@ -1088,7 +1088,7 @@ impl WorkspaceView {
             resume: ResumeState::watch(window, cx),
             _pid_poll_task: pid_poll_task,
         };
-        view.app.took(view.shown_choices());
+        view.join_model(cx);
         view
     }
 

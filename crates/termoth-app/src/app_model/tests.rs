@@ -42,7 +42,7 @@ fn two_windows_share_one_choice_and_never_an_id(cx: &mut TestAppContext) {
 
 fn share_and_count(cx: &mut TestAppContext) -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("termoth-model-{}", std::process::id()));
-    let file = dir.join("paste-warning");
+    let file = dir.join("choice-paste_warning");
     let model = cx.new(|_| AppModel::new(Some(dir.join("ui.json"))));
     let first = cx.add_window(|_, cx| Probe::new(model.clone(), cx));
     let second = cx.add_window(|_, cx| Probe::new(model.clone(), cx));

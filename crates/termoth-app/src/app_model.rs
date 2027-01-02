@@ -119,6 +119,8 @@ pub struct AppModel {
     /// The layout as read when the app started.
     opened: PersistedUiState,
     choices: Choices,
+    /// Whether a window has told what it shows.
+    joined: bool,
     redactor: Option<Rc<Redactor>>,
     ids: Rc<Ids>,
     daemon: DaemonSettingsState,
@@ -177,6 +179,7 @@ impl AppModel {
             saver: saver.map(Rc::new),
             opened,
             choices,
+            joined: false,
             redactor,
             ids: Rc::default(),
             daemon,
@@ -206,6 +209,16 @@ impl AppModel {
     #[must_use]
     pub fn ids(&self) -> Rc<Ids> {
         Rc::clone(&self.ids)
+    }
+
+    /// For a new window: what it must show. The first one is taken as it is, as only a window
+    /// knows what the system and its own files say.
+    pub fn join(&mut self, shown: &Choices) -> Choices {
+        if !self.joined {
+            self.joined = true;
+            self.choices.clone_from(shown);
+        }
+        self.choices.clone()
     }
 
     /// Takes what a window changed and tells every window. The window has saved it already, so
