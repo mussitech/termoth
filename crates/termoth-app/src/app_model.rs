@@ -24,6 +24,8 @@ use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path
 use crate::terminal_font::TerminalFontChoice;
 
 mod daemon_settings;
+mod shows;
+pub(crate) use shows::{ChoiceFields, ShowsChoices};
 #[cfg(test)]
 mod tests;
 

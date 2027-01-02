@@ -7,40 +7,48 @@ use termoth_protocol::PaneId;
 use termoth_ui::layout::{LayoutError, ProjectId, TabId};
 
 use super::WorkspaceView;
-use crate::app_model::{AppModel, Choices, ModelEvent};
+use crate::app_model::{AppLink, AppModel, ChoiceFields, Choices, ModelEvent, ShowsChoices};
 
-impl WorkspaceView {
-    /// What this window shows now.
-    pub(super) fn shown_choices(&self) -> Choices {
-        Choices {
-            panels: self.panels.widths,
-            forget_age: self.forget_age.age,
-            reduced_motion: self.reduced_motion.saved.choice,
-            system_motion: self.reduced_motion.system,
-            ask_before_closing: self.ask_before_closing.choice,
-            terminal_font: self.terminal_font.saved.choice.clone(),
-            new_terminals: self.new_terminals.saved.choice.clone(),
-            paste_warning: self.pastes.warning.choice,
-            copy_on_select: self.copy_on_select.choice,
-            clipboard_write: self.clipboard_write.choice,
-            notify: self.notifications.on,
+impl ShowsChoices for WorkspaceView {
+    fn link(&mut self) -> &mut AppLink {
+        &mut self.app
+    }
+
+    fn choice_fields(&mut self) -> ChoiceFields<'_> {
+        ChoiceFields {
+            panels: &mut self.panels,
+            forget_age: &mut self.forget_age.age,
+            reduced_motion: &mut self.reduced_motion.saved.choice,
+            system_motion: &mut self.reduced_motion.system,
+            ask_before_closing: &mut self.ask_before_closing.choice,
+            terminal_font: &mut self.terminal_font.saved.choice,
+            new_terminals: &mut self.new_terminals.saved.choice,
+            paste_warning: &mut self.pastes.warning.choice,
+            copy_on_select: &mut self.copy_on_select.choice,
+            clipboard_write: &mut self.clipboard_write.choice,
+            notify: &mut self.notifications.on,
         }
     }
 
-    /// Puts a new window in step with the ones already open.
-    pub(super) fn join_model(&mut self, cx: &mut Context<Self>) {
-        let shown = self.shown_choices();
-        let shared = self.app.model.update(cx, |model, _| model.join(&shown));
-        self.app.took(shown);
-        self.take_choices(shared, cx);
+    fn apply_choices(&mut self, before: &Choices, taken: &Choices, cx: &mut Context<Self>) {
+        if before.reduced_motion != taken.reduced_motion
+            || before.system_motion != taken.system_motion
+        {
+            self.reduced_motion.apply(cx);
+        }
+        if before.terminal_font != taken.terminal_font {
+            self.apply_terminal_font(cx);
+        }
+        if before.copy_on_select != taken.copy_on_select {
+            self.apply_copy_on_select(cx);
+        }
+        if before.notify != taken.notify {
+            self.refresh_notification_choice(cx);
+        }
     }
+}
 
-    /// Runs after every change of the view, so that no way of choosing is forgotten.
-    pub(super) fn publish_choices(&mut self, cx: &mut Context<Self>) {
-        let mine = self.shown_choices();
-        self.app.publish(mine, cx);
-    }
-
+impl WorkspaceView {
     pub(super) fn on_model_event(
         &mut self,
         model: Entity<AppModel>,
@@ -50,44 +58,6 @@ impl WorkspaceView {
         match event {
             ModelEvent::Choices => self.take_choices(model.read(cx).choices().clone(), cx),
         }
-    }
-
-    fn take_choices(&mut self, choices: Choices, cx: &mut Context<Self>) {
-        let mine = self.shown_choices();
-        if mine == choices {
-            self.app.took(mine);
-            return;
-        }
-        // A border being dragged here is published when it is let go.
-        if self.panels.dragged().is_none() {
-            self.panels.widths = choices.panels;
-        }
-        self.forget_age.age = choices.forget_age;
-        self.ask_before_closing.choice = choices.ask_before_closing;
-        self.new_terminals.saved.choice = choices.new_terminals;
-        self.pastes.warning.choice = choices.paste_warning;
-        self.clipboard_write.choice = choices.clipboard_write;
-        if mine.reduced_motion != choices.reduced_motion
-            || mine.system_motion != choices.system_motion
-        {
-            self.reduced_motion.saved.choice = choices.reduced_motion;
-            self.reduced_motion.system = choices.system_motion;
-            self.reduced_motion.apply(cx);
-        }
-        if mine.terminal_font != choices.terminal_font {
-            self.terminal_font.saved.choice = choices.terminal_font;
-            self.apply_terminal_font(cx);
-        }
-        if mine.copy_on_select != choices.copy_on_select {
-            self.copy_on_select.choice = choices.copy_on_select;
-            self.apply_copy_on_select(cx);
-        }
-        if mine.notify != choices.notify {
-            self.refresh_notification_choice(cx);
-        }
-        let now = self.shown_choices();
-        self.app.took(now);
-        cx.notify();
     }
 
     pub(super) fn alloc_project_id(&self) -> ProjectId {

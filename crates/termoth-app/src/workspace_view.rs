@@ -75,7 +75,7 @@ use self::settings_screen::SettingsScreen;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
 use self::workspace_close::CloseTarget;
-use crate::app_model::{AppLink, AppModel, Ids};
+use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _};
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -8541,6 +8541,8 @@ impl Render for WorkspaceView {
             && self.panels.finish()
         {
             self.save_panel_width(panel);
+            // Nothing else may change after the release, and the other windows wait for it.
+            cx.defer_in(window, |this, _, cx| this.publish_choices(cx));
         }
 
         let mut theme = cx.global::<TermothTheme>().clone();
