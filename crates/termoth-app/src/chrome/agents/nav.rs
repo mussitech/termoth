@@ -7,7 +7,7 @@ use gpui::{
     Div, FontWeight, InteractiveElement, MouseButton, ParentElement, ScrollHandle, SharedString,
     Stateful, StatefulInteractiveElement, Styled, div, px,
 };
-use termoth_protocol::MthopBusState;
+use termoth_protocol::{MthopBusState, PendingAskPriority};
 use termoth_ui::{TermothTheme, icon, ui_font};
 
 use super::widgets::pressed;
@@ -59,10 +59,13 @@ fn line(
     compact: bool,
     actions: &AgentViewActions,
 ) -> Stateful<Div> {
+    let waiting = model.asks_for_you();
     let (path, count, gold) = match page {
+        // What waits for the person, else the questions the agents ask each other, quietly.
+        AgentsPage::Overview if waiting > 0 => (icon::OVERVIEW, Some(waiting), true),
         AgentsPage::Overview => {
-            let waiting = model.asks_for_you();
-            (icon::OVERVIEW, (waiting > 0).then_some(waiting), true)
+            let between = model.agent_questions_count;
+            (icon::OVERVIEW, (between > 0).then_some(between), false)
         }
         AgentsPage::Activity => (icon::ACTIVITY, None, false),
         AgentsPage::Peers => (icon::PEERS, peer_count(model), false),
@@ -74,7 +77,8 @@ fn line(
         move |window, cx| on_show(page, window, cx),
     );
     // A narrow menu only has room for what waits for the person.
-    let count = count.filter(|_| gold || !compact);
+    let count = count.filter(|_| page == AgentsPage::Overview || !compact);
+    let critical = model.highest_ask_priority == Some(PendingAskPriority::P0Critical);
     line.children(count.map(|count| {
         let badge = div()
             .flex_shrink_0()
@@ -95,7 +99,11 @@ fn line(
             })
             .child(SharedString::from(count.to_string()));
         let badge = if gold {
-            badge.bg(theme.colors.cursor)
+            badge.bg(if critical {
+                theme.colors.erro
+            } else {
+                theme.colors.cursor
+            })
         } else {
             badge
         };

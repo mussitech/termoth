@@ -17,9 +17,6 @@ use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
 use crate::mthop_notice::{Asked, Place, Why};
 
-/// Keeps the card under the Agent View's own header buttons.
-const AGENT_VIEW_HEADER_PX: f32 = 48.0;
-
 /// What a corner hides, from the least to the most worth keeping in sight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Hides {
@@ -433,6 +430,13 @@ impl WorkspaceView {
         view: WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        // Never over an approval or a page's buttons: Agents has the questions on Overview and
+        // counts them in its menu.
+        if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
+            && !self.win.control_plane.settings_shown
+        {
+            return None;
+        }
         let shared = self.shared.read(cx);
         let shown = shared
             .mthop_questions
@@ -524,6 +528,6 @@ fn mthop_notice_top(bottom: bool, terminal: bool, theme: &TermothTheme, window: 
             + f32::from(theme.geometry.pane_header_height)
             + MTHOP_NOTICE_GAP_PX
     } else {
-        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX + AGENT_VIEW_HEADER_PX
+        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX
     }
 }
