@@ -21,9 +21,9 @@ use crate::chrome::segmented::{segment, segmented_choices, segmented_track};
 use crate::chrome::terminal_font_rows::{FontCommand, TerminalFontModel, terminal_font_rows};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, copy_command_button,
-    format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, format_text_size_shortcut, keycap_badge, mono_metric_font,
-    overlay_hairline, text_tooltip, ui_body_font, ui_label_font,
+    format_palette_shortcut, format_primary_alt_shortcut, format_primary_shortcut,
+    format_secondary_shift_shortcut, format_split_down_shortcut, format_text_size_shortcut,
+    keycap_badge, mono_metric_font, overlay_hairline, text_tooltip, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{SettingsSection, SurfaceMode};
 use crate::daemon_settings::DaemonSettingsCommand;
@@ -1204,7 +1204,7 @@ fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyEleme
         ("Split Down", format_split_down_shortcut()),
         ("Toggle Pane Zoom", format_secondary_shift_shortcut("Z")),
         ("Close Active Pane", format_primary_shortcut("W")),
-        ("Command Palette", format_primary_shortcut("K")),
+        ("Command Palette", format_palette_shortcut()),
         ("Pending Asks Hub", format_primary_shortcut("J")),
         (
             "Go to Next Waiting Tab",

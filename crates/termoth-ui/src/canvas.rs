@@ -856,6 +856,31 @@ impl TerminalCanvas {
         had_selection
     }
 
+    /// Selects what is on screen, down to its last written row. The history is the daemon's.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let written = |row: &u16| {
+            !TerminalSelection::line_at(&self.viewport, *row)
+                .extract_text(&self.viewport)
+                .is_empty()
+        };
+        let Some(last) = (0..self.viewport.rows()).rev().find(written) else {
+            return;
+        };
+        let screen = self.screen();
+        let mut held = HeldSelection::new(
+            screen.point(GridPoint::new(0, 0)),
+            screen.point(GridPoint::new(last, self.viewport.cols().saturating_sub(1))),
+            SelectionMode::Normal,
+            screen,
+        );
+        if let Some(held) = held.as_mut() {
+            held.active = true;
+        }
+        self.selection = held;
+        self.selection_dragging = false;
+        cx.notify();
+    }
+
     /// Copies the currently selected terminal text to the system clipboard.
     ///
     /// Returns `true` when non-empty selected text was written to the clipboard.

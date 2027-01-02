@@ -52,7 +52,8 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | Split right | `⌘D` | `Ctrl+Shift+D` |
 | Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
 | Agent View | `⌘⇧V` | `Ctrl+Alt+Shift+V` |
-| Command palette | `⌘K` | `Ctrl+Shift+K` |
+| Command palette | `⌘⇧P` | `Ctrl+Shift+P` |
+| Select all on screen | `⌘A` | `Ctrl+Shift+A` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
 | Next tab waiting for you | `⌘⇧U` | `Ctrl+Alt+Shift+U` |
 | Hook Inspector | `⌘⇧H` | `Ctrl+Alt+Shift+H` |

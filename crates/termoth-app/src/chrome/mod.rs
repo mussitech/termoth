@@ -1436,6 +1436,16 @@ pub fn format_secondary_shift_shortcut(key: &str) -> SharedString {
     }
 }
 
+/// The command palette's badge.
+#[must_use]
+pub fn format_palette_shortcut() -> SharedString {
+    if cfg!(target_os = "macos") {
+        format_secondary_shift_shortcut("P")
+    } else {
+        format_primary_shortcut("P")
+    }
+}
+
 /// Resolves text color for CPU/RAM telemetry readouts (`#8b918a` neutral, `#d9b36a` >75%, `#e0736b` >90%).
 #[must_use]
 pub const fn telemetry_text_color(theme: &TermothTheme, severity: TelemetrySeverity) -> Hsla {

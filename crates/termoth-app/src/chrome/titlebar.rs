@@ -10,7 +10,7 @@ use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::update_pill::render_update_pill;
 use crate::chrome::{
-    UiAction, UiCallback, chrome_hairline, format_primary_shortcut, is_compact_chrome,
+    UiAction, UiCallback, chrome_hairline, format_palette_shortcut, is_compact_chrome,
     mono_metric_font, overlay_hairline, srgb, ui_body_font,
 };
 use crate::control_plane_state::SurfaceMode;
@@ -32,11 +32,11 @@ pub const COMMAND_HEADER_HEIGHT_PX: f32 = 40.0;
 /// (when the sidebar is open so no hidden-sidebar breadcrumb competes for left-zone space).
 pub const MODE_SWITCHER_LABELED_MIN_WIDTH_PX: f32 = 940.0;
 
-/// Fixed width of the true window-centered `⌘K` pill on non-compact (`> 760px`) viewports.
+/// Fixed width of the true window-centered `⌘⇧P` pill on non-compact (`> 760px`) viewports.
 pub const CENTERED_COMMAND_PILL_WIDTH_PX: f32 = 300.0;
 
 /// Minimum non-macOS window width at which Split Down stays visible alongside CSD window controls
-/// without encroaching on the centered `300px` `⌘K` pill.
+/// without encroaching on the centered `300px` `⌘⇧P` pill.
 pub const NON_MACOS_SPLIT_DOWN_MIN_WIDTH_PX: f32 = 860.0;
 
 /// Responsive presentation density for the left-zone Surface Mode Switcher (`Terminal` | `Agents`).
@@ -49,7 +49,7 @@ pub enum ModeSwitcherDensity {
 }
 
 /// Pure geometric budget computed for the `40px` Window Command Header to guarantee zero overlap
-/// between left controls, the centered `300px` `⌘K` pill, and the right tool dock across widths.
+/// between left controls, the centered `300px` `⌘⇧P` pill, and the right tool dock across widths.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TitlebarLayoutBudget {
     pub compact: bool,
@@ -88,7 +88,7 @@ pub fn resolve_titlebar_left_inset_px(
 }
 
 /// Resolves whether the Surface Mode Switcher renders glyph+label segments or compact icon-only
-/// segments so it never collides with the centered `300px` `⌘K` pill or hidden-sidebar breadcrumb.
+/// segments so it never collides with the centered `300px` `⌘⇧P` pill or hidden-sidebar breadcrumb.
 #[must_use]
 pub fn resolve_mode_switcher_density(window_width: f32, sidebar_open: bool) -> ModeSwitcherDensity {
     if window_width.is_finite()
@@ -102,7 +102,7 @@ pub fn resolve_mode_switcher_density(window_width: f32, sidebar_open: bool) -> M
 }
 
 /// Returns `true` when the Split Down button fits cleanly in the right tool dock without crowding
-/// the `⌘K` pill on compact (`<= 760px`) or narrow non-macOS CSD windows.
+/// the `⌘⇧P` pill on compact (`<= 760px`) or narrow non-macOS CSD windows.
 #[must_use]
 pub fn should_show_split_down(is_macos: bool, window_width: f32) -> bool {
     if is_compact_chrome(window_width) {
@@ -546,9 +546,9 @@ pub fn render_titlebar(
     let search_well_hover_bg = srgb(0x18, 0x1a, 0x1d);
     let search_well_hover_border = theme.colors.papel.alpha(0.14);
     let shortcut_hint = if !cfg!(target_os = "macos") && compact_chrome {
-        SharedString::from("^⇧K")
+        SharedString::from("^⇧P")
     } else {
-        format_primary_shortcut("K")
+        format_palette_shortcut()
     };
 
     let mut command_pill = div()

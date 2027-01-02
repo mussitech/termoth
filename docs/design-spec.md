@@ -60,7 +60,7 @@ Every terminal pane and sidebar session indicator reports one of four mutually e
 
 | Region / Property | Value | Notes |
 | --- | --- | --- |
-| Window Command Header | `40px` height | Single-row header combining macOS fullscreen-aware traffic-light gutter, sidebar toggle (+ hidden-sidebar session breadcrumb), centered recessed Command/Search pill (`⌘K`), and minimalist right tool dock; session tabs live exclusively in the Sidebar. In the breadcrumb the tab title truncates before the workspace name |
+| Window Command Header | `40px` height | Single-row header combining macOS fullscreen-aware traffic-light gutter, sidebar toggle (+ hidden-sidebar session breadcrumb), centered recessed Command/Search pill (`⌘⇧P`), and minimalist right tool dock; session tabs live exclusively in the Sidebar. In the breadcrumb the tab title truncates before the workspace name |
 | Collapsible sidebar | `244px` default width, resizable | Exclusive home for borderless workspace accordion sections (`30px` single-row header with a fixed `+` and hover `× ⋮`) and `46px` session tab rows with `22px` circular badges and fixed-width actions |
 | Status footer | `26px` height (`24–26px` band) | Active pane state, cwd/branch (hidden on compact `<= 760px` viewports), live CPU/RAM pill, `cols×rows`, consistent `·` separators, universal `tabular-nums` |
 | Split divider (visual) | `1px` | Rendered in `linha` (`#3a3d3e`) |

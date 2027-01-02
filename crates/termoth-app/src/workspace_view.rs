@@ -13,6 +13,7 @@ mod quota;
 mod resume;
 mod tab_keys;
 mod terminal_font;
+mod text_keys;
 mod update_flow;
 mod workspace_close;
 
@@ -6394,7 +6395,7 @@ impl WorkspaceView {
 
         // 3. Command Palette modal captures keyboard navigation and query editing.
         if self.palette.open {
-            if is_chrome_primary_modifier(mods) && key.eq_ignore_ascii_case("k") {
+            if text_keys::is_palette_shortcut(mods, key) {
                 self.palette.close();
                 self.sync_focus(window, cx);
                 cx.stop_propagation();
@@ -6807,6 +6808,15 @@ impl WorkspaceView {
             return;
         }
 
+        if text_keys::is_palette_shortcut(mods, key) {
+            self.close_transient_overlays(cx);
+            self.palette.open_fresh();
+            self.sync_focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if is_chrome_primary_modifier(mods) {
             if let Some(tab_index) = parse_tab_shortcut_index(key) {
                 self.action_tab_number(tab_index, window, cx);
@@ -6822,12 +6832,11 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
-                "k" => {
-                    self.close_transient_overlays(cx);
-                    self.palette.open_fresh();
-                    self.sync_focus(window, cx);
+                "a" => {
+                    if !in_agent_view {
+                        self.action_select_all(cx);
+                    }
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "j" => {
@@ -10284,7 +10293,7 @@ impl Render for WorkspaceView {
         root = root.children(self.render_app_restart(&theme, view.clone()));
         root = root.children(self.render_workspace_close(&theme, view.clone()));
 
-        // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
+        // Opaque `Cmd/Ctrl+Shift+P` Command Palette overlay (zero backdrop blur).
         if self.palette.open {
             let palette_actions = PaletteActions {
                 on_execute: {
