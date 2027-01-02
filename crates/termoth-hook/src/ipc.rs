@@ -19,6 +19,12 @@ pub const MAX_UNSOLICITED_FRAMES: usize = 1024;
 /// `Notification`) so informational hooks never stall an external agent CLI.
 pub(crate) const MAX_INFO_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// An ask sent with less than this left of its wait was not given to a person to answer.
+const MIN_ANSWER_TIME: Duration = Duration::from_secs(2);
+
+/// A wait up to this is a short one that was chosen, and what is left of it is not judged.
+const MAX_SHORT_WAIT: Duration = Duration::from_secs(4);
+
 /// Correlated approval outcome returned by `termothd` for a submitted hook request.
 ///
 /// The optional `reason` string is redacted in [`fmt::Debug`] output so structured logs never
@@ -200,7 +206,8 @@ pub(crate) async fn ask_approval_wait(
 ///
 /// A time that runs out is [`HookIpcError::Unanswered`] only after the daemon broadcast the ask to
 /// this connection too, else [`HookIpcError::TimedOut`]: a daemon that hangs, or a broadcast it
-/// dropped, is a failure and never taken for a person who did not answer.
+/// dropped, is a failure and never taken for a person who did not answer. So is a wait over
+/// `MAX_SHORT_WAIT` with less than `MIN_ANSWER_TIME` left when the request is sent.
 pub async fn submit_approval(
     endpoint: &IpcEndpoint,
     request: SubmitApprovalRequest,
@@ -231,6 +238,9 @@ pub(crate) async fn submit_approval_on(
             .map_err(|_| HookIpcError::TimedOut)??,
     };
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    // The time went before the ask was sent, so its running out says nothing of the person.
+    let used_up =
+        Duration::from_millis(request.timeout_ms) > MAX_SHORT_WAIT && left < MIN_ANSWER_TIME;
     request.timeout_ms = u64::try_from(left.as_millis())
         .unwrap_or(u64::MAX)
         .clamp(1, MAX_APPROVAL_TIMEOUT_MS);
@@ -241,11 +251,15 @@ pub(crate) async fn submit_approval_on(
     });
     let reply = match tokio::time::timeout_at(deadline, ask).await {
         Ok(reply) => reply?,
-        Err(_) if exchange.shown => return Err(HookIpcError::Unanswered),
+        Err(_) if exchange.shown && !used_up => return Err(HookIpcError::Unanswered),
         Err(_) => return Err(HookIpcError::TimedOut),
     };
 
     match reply {
+        DaemonMessage::ApprovalSubmissionOutcome {
+            outcome: ApprovalOutcome::TimedOut,
+            ..
+        } if used_up => Err(HookIpcError::TimedOut),
         DaemonMessage::ApprovalSubmissionOutcome {
             approval_id,
             outcome,
@@ -324,5 +338,63 @@ pub async fn emit_hook_event(
             DaemonMessage::Error { code, .. } => Err(HookIpcError::Remote { code }),
             _ => Err(HookIpcError::UnexpectedReply),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use termoth_daemon::IpcListener;
+    use termoth_protocol::ApprovalRiskLevel;
+
+    use super::*;
+
+    /// A long wait with less than `MIN_ANSWER_TIME` left was never a person's to answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_wait_sent_with_its_time_used_up_is_not_unanswered() -> Result<(), Box<dyn Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("tmh-used-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let endpoint = IpcEndpoint::from_path(dir.join("s").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let daemon = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id: ApprovalId(1),
+                outcome: ApprovalOutcome::TimedOut,
+                reason: None,
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+        let request = SubmitApprovalRequest {
+            pane_id: None,
+            agent_kind: "agy".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: "Bash".to_owned(),
+            redacted_command: "true".to_owned(),
+            payload_sha256: [0; 32],
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: String::new(),
+            timeout_ms: 25_000,
+        };
+        let deadline = Instant::now() + Duration::from_millis(1_900);
+
+        let result = submit_approval_on(None, &endpoint, request, None, None, deadline).await;
+
+        daemon.abort();
+        std::fs::remove_dir_all(&dir)?;
+        assert!(matches!(result, Err(HookIpcError::TimedOut)), "{result:?}");
+        Ok(())
     }
 }
