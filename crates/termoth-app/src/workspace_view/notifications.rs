@@ -82,10 +82,10 @@ impl WorkspaceView {
     /// Called once the window is there.
     pub(super) fn attach_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.win.handle = Some(window.window_handle());
-        self.shared
-            .notifications
-            .set_front(window.is_window_active());
-        if self.shared.notifications.on {
+        self.shared.update(cx, |shared, _| {
+            shared.notifications.set_front(window.is_window_active())
+        });
+        if self.shared.read(cx).notifications.on {
             self.listen_for_notification_clicks(cx);
         }
     }
@@ -95,7 +95,9 @@ impl WorkspaceView {
         let Some(window) = self.win.handle else {
             return;
         };
-        if std::mem::replace(&mut self.shared.notifications.listening, true) {
+        if self.shared.update(cx, |shared, _| {
+            std::mem::replace(&mut shared.notifications.listening, true)
+        }) {
             return;
         }
         let view = cx.weak_entity();
@@ -115,7 +117,9 @@ impl WorkspaceView {
         window.activate_window();
         // The system may have opened it with `Enter` or `Space`, still held.
         self.win.enter_repeat_guard.arm_opening(Instant::now());
-        self.shared.notifications.clicked = Some((tag, Instant::now()));
+        self.shared.update(cx, |shared, _| {
+            shared.notifications.clicked = Some((tag, Instant::now()))
+        });
         self.open_clicked_notification(window, cx);
     }
 
@@ -126,23 +130,25 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-            || !self.shared.control_plane.has_snapshot()
+        if !matches!(
+            self.shared.read(cx).daemon_state,
+            DaemonConnectionState::Connected
+        ) || !self.shared.read(cx).control_plane.has_snapshot()
         {
             return;
         }
-        let Some(target) = self
-            .shared
-            .notifications
-            .clicked
-            .take()
-            .filter(|(_, at)| at.elapsed() < CLICK_KEPT)
-            .and_then(|(tag, _)| clicked(&tag))
-        else {
+        let Some(target) = self.shared.update(cx, |shared, _| {
+            shared
+                .notifications
+                .clicked
+                .take()
+                .filter(|(_, at)| at.elapsed() < CLICK_KEPT)
+                .and_then(|(tag, _)| clicked(&tag))
+        }) else {
             return;
         };
         let (pane, list) = match target {
-            Clicked::More { run } | Clicked::Wait { run, .. } if run != self.daemon_run() => {
+            Clicked::More { run } | Clicked::Wait { run, .. } if run != self.daemon_run(cx) => {
                 return;
             }
             Clicked::Wait {
@@ -158,9 +164,10 @@ impl WorkspaceView {
                 None,
                 !self
                     .shared
+                    .read(cx)
                     .panes
                     .keys()
-                    .any(|&pane| self.pane_needs_you(pane).is_some()),
+                    .any(|&pane| self.pane_needs_you(pane, cx).is_some()),
             ),
         };
         self.dismiss_inline_rename_if_active(window, cx);
@@ -176,8 +183,8 @@ impl WorkspaceView {
     }
 
     /// The daemon run that pane and approval ids belong to.
-    fn daemon_run(&self) -> u64 {
-        let daemon = self.shared.layout_daemon;
+    fn daemon_run(&self, cx: &App) -> u64 {
+        let daemon = self.shared.read(cx).layout_daemon;
         daemon
             .instance_id
             .or(daemon.pid.map(u64::from))
@@ -187,25 +194,36 @@ impl WorkspaceView {
     /// Tells the system of the waits that began, and takes back those that ended.
     pub(super) fn sync_notifications(&mut self, cx: &mut Context<Self>) {
         // Until this connection lists its asks, no wait is known to have ended.
-        if !self.shared.notifications.on
-            || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-            || !self.shared.control_plane.has_snapshot()
+        if !self.shared.read(cx).notifications.on
+            || !matches!(
+                self.shared.read(cx).daemon_state,
+                DaemonConnectionState::Connected
+            )
+            || !self.shared.read(cx).control_plane.has_snapshot()
         {
             return;
         }
-        let Some(connection) = self.shared.control_plane.active_connection_generation() else {
+        let Some(connection) = self
+            .shared
+            .read(cx)
+            .control_plane
+            .active_connection_generation()
+        else {
             return;
         };
         let answering: Vec<(PaneId, Option<u64>)> = self
             .shared
+            .read(cx)
             .panes
             .keys()
             .copied()
-            .filter(|&pane| self.agent_kind(pane).is_some() && self.pane_needs_you(pane).is_some())
-            .map(|pane| (pane, self.shared.agent_bar.panes.waiting_at(pane)))
+            .filter(|&pane| {
+                self.agent_kind(pane, cx).is_some() && self.pane_needs_you(pane, cx).is_some()
+            })
+            .map(|pane| (pane, self.shared.read(cx).agent_bar.panes.waiting_at(pane)))
             .collect();
         let waits = waits(
-            &self.shared.control_plane.pending_asks,
+            &self.shared.read(cx).control_plane.pending_asks,
             &answering,
             |pane| {
                 let workspace = pane.and_then(|pane| {
@@ -215,50 +233,55 @@ impl WorkspaceView {
                         .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane)))
                 });
                 (
-                    pane.and_then(|pane| self.agent_kind(pane)),
-                    workspace.map_or_else(String::new, |p| self.shared.sanitize(&p.name)),
+                    pane.and_then(|pane| self.agent_kind(pane, cx)),
+                    workspace.map_or_else(String::new, |p| self.shared.read(cx).sanitize(&p.name)),
                 )
             },
         );
-        let run = self.daemon_run();
-        let notices = self.shared.notifications.notifier.update(
-            Instant::now(),
-            run,
-            connection,
-            &waits,
-            &mut self.shared.notifications.windows.turn(),
-        );
+        let run = self.daemon_run(cx);
+        let notices = self.shared.update(cx, |shared, _| {
+            let notifications = &mut shared.notifications;
+            notifications.notifier.update(
+                Instant::now(),
+                run,
+                connection,
+                &waits,
+                &mut notifications.windows.turn(),
+            )
+        });
         post(notices, cx);
     }
 
     /// Takes up a change of the setting made in another window.
     pub(super) fn refresh_notification_choice(&mut self, cx: &mut Context<Self>) {
-        let on = self.shared.notifications.windows.on();
-        let problem = (
-            self.shared.notifications.windows.unsaved(),
-            self.shared.notifications.windows.unreadable(),
-        );
-        if problem
-            != (
-                self.shared.notifications.unsaved,
-                self.shared.notifications.unreadable,
-            )
-        {
+        let (on, was_on, problem_changed) = self.shared.update(cx, |shared, _| {
+            let notifications = &mut shared.notifications;
+            let on = notifications.windows.on();
+            let problem = (
+                notifications.windows.unsaved(),
+                notifications.windows.unreadable(),
+            );
+            let problem_changed = problem != (notifications.unsaved, notifications.unreadable);
+            (notifications.unsaved, notifications.unreadable) = problem;
             (
-                self.shared.notifications.unsaved,
-                self.shared.notifications.unreadable,
-            ) = problem;
+                on,
+                std::mem::replace(&mut notifications.on, on),
+                problem_changed,
+            )
+        });
+        if problem_changed {
             cx.notify();
         }
-        if on == self.shared.notifications.on {
+        if on == was_on {
             return;
         }
-        self.shared.notifications.on = on;
         if on {
             self.listen_for_notification_clicks(cx);
         } else {
-            self.shared.notifications.permission = None;
-            let notices = self.shared.notifications.withdraw_all();
+            let notices = self.shared.update(cx, |shared, _| {
+                shared.notifications.permission = None;
+                shared.notifications.withdraw_all()
+            });
             post(notices, cx);
         }
         cx.notify();
@@ -266,11 +289,12 @@ impl WorkspaceView {
 
     /// Takes back what this window shows, as it goes away.
     pub(super) fn take_back_notifications(&mut self, cx: &mut App) -> Vec<Task<()>> {
-        self.shared.notifications.set_front(false);
-        self.shared.notifications.on = false;
-        self.shared
-            .notifications
-            .withdraw_all()
+        let notices = self.shared.update(cx, |shared, _| {
+            shared.notifications.set_front(false);
+            shared.notifications.on = false;
+            shared.notifications.withdraw_all()
+        });
+        notices
             .into_iter()
             .filter_map(|notice| match notice {
                 Notice::Dismiss(tag) => Some(cx.dismiss_system_notification(&tag)),
@@ -282,13 +306,14 @@ impl WorkspaceView {
     pub(super) fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.refresh_notification_choice(cx);
         // Choosing again what could not be saved or read writes it.
-        if on == self.shared.notifications.on
-            && !self.shared.notifications.unsaved
-            && !self.shared.notifications.unreadable
+        if on == self.shared.read(cx).notifications.on
+            && !self.shared.read(cx).notifications.unsaved
+            && !self.shared.read(cx).notifications.unreadable
         {
             return;
         }
-        self.shared.notifications.windows.choose(on);
+        self.shared
+            .update(cx, |shared, _| shared.notifications.windows.choose(on));
         self.refresh_notification_choice(cx);
         cx.notify();
         if on {
@@ -302,22 +327,25 @@ impl WorkspaceView {
         cx.background_executor()
             .spawn(async move { ask_notification_permission(answer) })
             .detach();
-        self.shared.notifications._answer =
-            Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                if let Ok(permission) = answered.recv().await {
-                    let _ = this.update(cx, |view, cx| {
-                        view.shared.notifications.permission = Some(permission);
-                        cx.notify();
+        let answer = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(permission) = answered.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.shared.update(cx, |shared, _| {
+                        shared.notifications.permission = Some(permission)
                     });
-                }
-            }));
+                    cx.notify();
+                });
+            }
+        });
+        self.shared
+            .update(cx, |shared, _| shared.notifications._answer = Some(answer));
     }
 
     /// The window is in front again, maybe from the system's settings. A refusal means the system
     /// already asked, so asking again shows no dialog.
     pub(super) fn recheck_notification_refusal(&mut self, cx: &mut Context<Self>) {
-        if self.shared.notifications.on
-            && self.shared.notifications.permission == Some(Permission::Refused)
+        if self.shared.read(cx).notifications.on
+            && self.shared.read(cx).notifications.permission == Some(Permission::Refused)
         {
             self.ask_to_notify(cx);
         }
@@ -327,7 +355,7 @@ impl WorkspaceView {
     pub(super) fn open_notification_row(&mut self, cx: &mut Context<Self>) {
         self.refresh_notification_choice(cx);
         // Not for a setting that only could not be read, as asking may show the system's dialog.
-        if self.shared.notifications.on && !self.shared.notifications.unreadable {
+        if self.shared.read(cx).notifications.on && !self.shared.read(cx).notifications.unreadable {
             self.ask_to_notify(cx);
         }
     }

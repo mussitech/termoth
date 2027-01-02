@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use gpui::{Context, SharedString, Window};
+use gpui::{App, Context, SharedString, Window};
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_ui::TermothTheme;
 use termoth_ui::layout::{ProjectId, TabState};
@@ -18,10 +18,11 @@ use crate::control_plane_state::SurfaceMode;
 
 impl WorkspaceView {
     /// [`Self::pane_waiting`], or a wait known only from what the agent reports.
-    pub(super) fn pane_needs_you(&self, pane_id: PaneId) -> Option<Waiting> {
-        self.shared.pane_waiting(pane_id).or_else(|| {
-            let reported = self.agent_kind(pane_id).is_some()
-                && self.shared.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
+    pub(super) fn pane_needs_you(&self, pane_id: PaneId, cx: &App) -> Option<Waiting> {
+        let shared = self.shared.read(cx);
+        shared.pane_waiting(pane_id).or_else(|| {
+            let reported = self.agent_kind(pane_id, cx).is_some()
+                && shared.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
             reported.then_some(Waiting {
                 reason: WaitReason::Attention,
                 since_ms: None,
@@ -31,44 +32,51 @@ impl WorkspaceView {
 
     /// The wait a pending ask makes, leaving out the pane status, which a task inside an agent
     /// changes too.
-    pub(super) fn pane_ask_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
-        self.shared.waiting_with_status(pane_id, PaneStatus::Idle)
+    pub(super) fn pane_ask_waiting(&self, pane_id: PaneId, cx: &App) -> Option<Waiting> {
+        self.shared
+            .read(cx)
+            .waiting_with_status(pane_id, PaneStatus::Idle)
     }
 
     /// A terminal the daemon no longer lists after a reconnect has ended, and waits for nobody.
     pub(super) fn drop_dead_pane_status(&mut self, live: &HashSet<PaneId>, cx: &mut Context<Self>) {
         let dead: Vec<PaneId> = self
             .shared
+            .read(cx)
             .panes
             .keys()
             .filter(|pane_id| !live.contains(pane_id))
             .copied()
             .collect();
         for pane_id in dead {
-            // An exit already heard keeps its code.
-            if let Some(entry) = self.shared.panes.get_mut(&pane_id)
-                && !matches!(entry.status, PaneStatus::Exited { .. })
-            {
-                entry.status = PaneStatus::Exited { code: UNKNOWN_EXIT };
-            }
-            self.shared.agent_bar.forget(pane_id);
+            self.shared.update(cx, |shared, _| {
+                // An exit already heard keeps its code.
+                if let Some(entry) = shared.panes.get_mut(&pane_id)
+                    && !matches!(entry.status, PaneStatus::Exited { .. })
+                {
+                    entry.status = PaneStatus::Exited { code: UNKNOWN_EXIT };
+                }
+                shared.agent_bar.forget(pane_id);
+            });
             self.sync_pane_attention(pane_id, cx);
         }
     }
 
-    pub(super) fn forget_ended_wait(&mut self, pane_id: PaneId) {
-        if self.shared.pane_waiting(pane_id).is_none() {
-            self.shared.waiting_seen_ms.remove(&pane_id);
+    pub(super) fn forget_ended_wait(&mut self, pane_id: PaneId, cx: &mut App) {
+        if self.shared.read(cx).pane_waiting(pane_id).is_none() {
+            self.shared
+                .update(cx, |shared, _| shared.waiting_seen_ms.remove(&pane_id));
         }
     }
 
-    pub(super) fn sidebar_waiting(&self, tab: &TabState) -> Option<SidebarWaiting> {
+    pub(super) fn sidebar_waiting(&self, tab: &TabState, cx: &App) -> Option<SidebarWaiting> {
         let queue: Vec<(PaneId, Waiting)> = tab
             .root
             .pane_ids()
             .into_iter()
             .filter_map(|pane_id| {
                 self.shared
+                    .read(cx)
                     .pane_waiting(pane_id)
                     .map(|waiting| (pane_id, waiting))
             })
@@ -84,11 +92,10 @@ impl WorkspaceView {
         })
     }
 
-    pub(super) fn any_pane_waiting(&self) -> bool {
-        self.shared
-            .panes
-            .keys()
-            .any(|pane_id| self.shared.pane_waiting(*pane_id).is_some())
+    pub(super) fn any_pane_waiting(&self, cx: &App) -> bool {
+        let shared = self.shared.read(cx);
+        let mut panes = shared.panes.keys();
+        panes.any(|pane_id| shared.pane_waiting(*pane_id).is_some())
     }
 
     /// Goes to the next waiting pane, of one workspace or of all.
@@ -108,7 +115,7 @@ impl WorkspaceView {
             .flat_map(|project| project.tabs.iter())
             .flat_map(|tab| tab.root.pane_ids())
             .filter_map(|pane_id| {
-                self.pane_needs_you(pane_id)
+                self.pane_needs_you(pane_id, cx)
                     .map(|waiting| (pane_id, waiting))
             })
             .collect();

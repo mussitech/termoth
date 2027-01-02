@@ -1,12 +1,19 @@
-//! What the whole process will share and `AppModel` does not hold yet: the daemon connection and
-//! its event pump, the control plane, the pane runtimes, what hangs on a pane id and kept answers.
+//! What the whole process shares: the daemon connection and its event pump, the control plane, the
+//! pane runtimes, what hangs on a pane id and kept answers.
+//!
+//! It is one entity, which a window reads with `read(cx)` and changes with `update(cx, ..)`.
+//! Inside an update nothing reads or updates the same entity, a view or the model again, as GPUI
+//! panics on it: what a window must do is returned as a
+//! [`WindowEffect`](super::window_effects::WindowEffect). Nobody notifies the entity, as every
+//! window that read it in a frame would be drawn again.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{Subscription, Task};
+use gpui::Task;
 use termoth_protocol::{PaneId, PanePidInfo, TerminalSize};
 use termoth_redact::Redactor;
 
@@ -70,8 +77,28 @@ pub(super) struct SharedState {
     pub(super) default_cwd: PathBuf,
     pub(super) home_dir: Option<String>,
     pub(super) last_reported_sizes: HashMap<PaneId, TerminalSize>,
-    pub(super) _app_quit_sub: Subscription,
     pub(super) _daemon_pump: Task<()>,
     pub(super) resume: ResumeState,
-    pub(super) _pid_poll_task: Task<()>,
+}
+
+impl SharedState {
+    /// Gives a terminal not yet told where it is the folder it was asked to open in.
+    pub(super) fn fill_cwd(&mut self, pane_id: PaneId, cwd: Option<&Path>) {
+        if let Some(entry) = self.panes.get_mut(&pane_id)
+            && entry.cwd.is_none()
+        {
+            entry.cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+        }
+    }
+}
+
+impl fmt::Debug for SharedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedState")
+            .field("daemon_state", &self.daemon_state)
+            .field("daemon_embedded", &self.daemon_embedded)
+            .field("control_plane", &self.control_plane)
+            .field("pane_count", &self.panes.len())
+            .finish_non_exhaustive()
+    }
 }

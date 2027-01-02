@@ -1,6 +1,6 @@
 //! How a window stays in step with the model's choices.
 
-use gpui::Context;
+use gpui::{App, Context};
 
 use super::{AppLink, Choices};
 use crate::ask_before_closing::AskBeforeClosing;
@@ -23,20 +23,20 @@ pub(crate) struct ChoiceFields<'a> {
     pub copy_on_select: &'a mut Option<bool>,
     pub clipboard_write: &'a mut Option<bool>,
     /// Read from its own file by [`ShowsChoices::apply_choices`], never assigned from here.
-    pub notify: &'a mut bool,
+    pub notify: bool,
 }
 
 pub(crate) trait ShowsChoices: Sized + 'static {
     fn link(&mut self) -> &mut AppLink;
 
-    fn choice_fields(&mut self) -> ChoiceFields<'_>;
+    fn choice_fields(&mut self, cx: &App) -> ChoiceFields<'_>;
 
     /// Puts into effect what was just taken; `before` is what the window showed until now.
     fn apply_choices(&mut self, before: &Choices, taken: &Choices, cx: &mut Context<Self>);
 
     /// What this window shows now.
-    fn shown_choices(&mut self) -> Choices {
-        let fields = self.choice_fields();
+    fn shown_choices(&mut self, cx: &App) -> Choices {
+        let fields = self.choice_fields(cx);
         Choices {
             panels: fields.panels.widths,
             forget_age: *fields.forget_age,
@@ -48,13 +48,13 @@ pub(crate) trait ShowsChoices: Sized + 'static {
             paste_warning: *fields.paste_warning,
             copy_on_select: *fields.copy_on_select,
             clipboard_write: *fields.clipboard_write,
-            notify: *fields.notify,
+            notify: fields.notify,
         }
     }
 
     /// Puts a new window in step with the ones already open.
     fn join_model(&mut self, cx: &mut Context<Self>) {
-        let shown = self.shown_choices();
+        let shown = self.shown_choices(cx);
         let model = self.link().model.clone();
         let shared = model.update(cx, |model, _| model.join(&shown));
         self.link().took(shown);
@@ -64,20 +64,20 @@ pub(crate) trait ShowsChoices: Sized + 'static {
     /// Runs after every change of the window, so that no way of choosing is forgotten. A width
     /// being dragged is told when the drag ends.
     fn publish_choices(&mut self, cx: &mut Context<Self>) {
-        let mut mine = self.shown_choices();
-        if self.choice_fields().panels.dragged().is_some() {
+        let mut mine = self.shown_choices(cx);
+        if self.choice_fields(cx).panels.dragged().is_some() {
             mine.panels = self.link().synced.panels;
         }
         self.link().publish(mine, cx);
     }
 
     fn take_choices(&mut self, choices: Choices, cx: &mut Context<Self>) {
-        let mine = self.shown_choices();
+        let mine = self.shown_choices(cx);
         if mine == choices {
             self.link().took(mine);
             return;
         }
-        let fields = self.choice_fields();
+        let fields = self.choice_fields(cx);
         // A border being dragged here is published when it is let go.
         let dragging = fields.panels.dragged().is_some();
         if !dragging {
@@ -93,7 +93,7 @@ pub(crate) trait ShowsChoices: Sized + 'static {
         *fields.copy_on_select = choices.copy_on_select;
         *fields.clipboard_write = choices.clipboard_write;
         self.apply_choices(&mine, &choices, cx);
-        let mut now = self.shown_choices();
+        let mut now = self.shown_choices(cx);
         // The dragged width is not told yet.
         if dragging {
             now.panels = choices.panels;

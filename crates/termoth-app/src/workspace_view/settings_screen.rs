@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
+    AnyElement, App, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
     WeakEntity, Window, div, px,
 };
 use termoth_protocol::HookDetailKind;
@@ -177,7 +177,7 @@ impl WorkspaceView {
         self.win.settings.animate = false;
         self.win.copied_command = None;
         self.win._copy_reset_task = None;
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
         self.sync_focus(window, cx);
     }
 
@@ -246,9 +246,10 @@ impl WorkspaceView {
             _ => {}
         }
         self.read_daemon_settings(cx);
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
         if active_before && section == SettingsSection::Agents {
             self.shared
+                .read(cx)
                 .daemon
                 .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
         }
@@ -371,8 +372,9 @@ impl WorkspaceView {
         }
     }
 
-    fn settings_hook_events(&self) -> Vec<SettingsHookEventItem> {
-        self.shared
+    fn settings_hook_events(&self, cx: &App) -> Vec<SettingsHookEventItem> {
+        let shared = self.shared.read(cx);
+        shared
             .control_plane
             .hook_events
             .iter()
@@ -380,14 +382,14 @@ impl WorkspaceView {
             .map(|entry| {
                 let ev = &entry.event;
                 let or = |raw: &str, otherwise: &'static str| {
-                    let shown = self.shared.sanitize(raw);
+                    let shown = shared.sanitize(raw);
                     if shown.trim().is_empty() {
                         SharedString::from(otherwise)
                     } else {
                         SharedString::from(shown)
                     }
                 };
-                let mut detail = self.shared.sanitize(&ev.detail);
+                let mut detail = shared.sanitize(&ev.detail);
                 if entry.detail_kind == HookDetailKind::Description && !detail.is_empty() {
                     detail.insert_str(0, "Agent's description: ");
                 }
@@ -399,7 +401,7 @@ impl WorkspaceView {
                     outcome: ev
                         .outcome
                         .as_deref()
-                        .map(|raw| self.shared.sanitize(raw))
+                        .map(|raw| shared.sanitize(raw))
                         .filter(|s| !s.trim().is_empty())
                         .map(SharedString::from),
                     exit_code: ev.exit_code,
@@ -427,15 +429,15 @@ impl WorkspaceView {
                 .map(|setting| (setting, self.setting_state(setting, cx)))
                 .collect(),
             hook_events: if section == SettingsSection::Agents {
-                self.settings_hook_events()
+                self.settings_hook_events(cx)
             } else {
                 Vec::new()
             },
             hook_cmd_copied: self.win.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
             about: AboutModel {
-                daemon_state: self.shared.daemon_state.clone(),
-                daemon_embedded: self.shared.daemon_embedded,
-                daemon_build: self.shared.daemon_build.clone(),
+                daemon_state: self.shared.read(cx).daemon_state.clone(),
+                daemon_embedded: self.shared.read(cx).daemon_embedded,
+                daemon_build: self.shared.read(cx).daemon_build.clone(),
                 details_copied: self.win.copied_command == Some(about::DETAILS_COPIED),
                 update_line: updates.status_line(enabled).into(),
                 update_found: updates.notice().is_some(),
@@ -558,6 +560,7 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.shared
+                            .read(cx)
                             .daemon
                             .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
                         cx.notify();
@@ -578,9 +581,9 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         let daemon = about::daemon_report(
-                            &this.shared.daemon_state,
-                            this.shared.daemon_embedded,
-                            &this.shared.daemon_build,
+                            &this.shared.read(cx).daemon_state,
+                            this.shared.read(cx).daemon_embedded,
+                            &this.shared.read(cx).daemon_build,
                         );
                         this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
                         cx.notify();

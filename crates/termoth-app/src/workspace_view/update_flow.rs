@@ -102,11 +102,13 @@ impl WorkspaceView {
         &self,
         theme: &TermothTheme,
         view: WeakEntity<Self>,
+        cx: &App,
     ) -> Option<AnyElement> {
+        let shared = self.shared.read(cx);
         let dialog = self.win.update.dialog.as_ref()?;
         let text = restart_confirmation(
-            self.shared.daemon.hosts_daemon(),
-            matches!(self.shared.daemon_state, DaemonConnectionState::Connected),
+            shared.daemon.hosts_daemon(),
+            matches!(shared.daemon_state, DaemonConnectionState::Connected),
         );
         let actions = DaemonRestartActions {
             on_confirm: {

@@ -5,7 +5,7 @@ use crate::app_model::WindowKey;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{Context, Entity, Task, WeakEntity, Window};
+use gpui::{App, Context, Entity, Task, WeakEntity, Window};
 use termoth_protocol::{FindOutcome, FindStep, PaneId};
 use termoth_ui::TerminalCanvas;
 
@@ -139,13 +139,17 @@ pub(super) fn find_bar_actions(view: &WeakEntity<WorkspaceView>) -> FindBarActio
 }
 
 impl WorkspaceView {
-    fn canvas_of(&self, pane: Option<PaneId>) -> Option<Entity<TerminalCanvas>> {
-        pane.and_then(|id| self.shared.panes.get(&id))
+    pub(super) fn canvas_of(
+        &self,
+        pane: Option<PaneId>,
+        cx: &App,
+    ) -> Option<Entity<TerminalCanvas>> {
+        pane.and_then(|id| self.shared.read(cx).panes.get(&id))
             .map(|entry| entry.canvas.clone())
     }
 
-    fn active_canvas(&self) -> Option<Entity<TerminalCanvas>> {
-        self.canvas_of(self.win.workspace.active_pane())
+    fn active_canvas(&self, cx: &App) -> Option<Entity<TerminalCanvas>> {
+        self.canvas_of(self.win.workspace.active_pane(), cx)
     }
 
     /// The query, its case, the pane or the connection changed.
@@ -153,11 +157,11 @@ impl WorkspaceView {
         self.win.find_search.stop_waiting();
         let pane = self.win.workspace.active_pane();
         if self.win.find_search.wanted.pane != pane {
-            self.close_daemon_search();
+            self.close_daemon_search(cx);
         }
-        let connected = self.shared.daemon.accepts_pane_ops();
-        self.win.find_bar.screen_only = connected && !self.shared.daemon.takes_find();
-        let Some(canvas) = self.canvas_of(pane) else {
+        let connected = self.shared.read(cx).daemon.accepts_pane_ops();
+        self.win.find_bar.screen_only = connected && !self.shared.read(cx).daemon.takes_find();
+        let Some(canvas) = self.canvas_of(pane, cx) else {
             self.win.find_bar.status = FindStatus::Idle;
             return;
         };
@@ -178,7 +182,7 @@ impl WorkspaceView {
         }
         canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
         if empty {
-            self.close_daemon_search();
+            self.close_daemon_search(cx);
             self.win.find_bar.status = FindStatus::Idle;
         } else if !connected {
             self.win.find_bar.status = FindStatus::Disconnected;
@@ -209,7 +213,7 @@ impl WorkspaceView {
             return;
         };
         let ticket = self.win.find_search.wanted.ask(pane_id);
-        let sent = self.shared.daemon.find_in_pane(FindRequest {
+        let sent = self.shared.read(cx).daemon.find_in_pane(FindRequest {
             pane_id,
             query: self.win.find_bar.query.clone(),
             case_sensitive: self.win.find_bar.case_sensitive,
@@ -234,12 +238,13 @@ impl WorkspaceView {
     }
 
     /// Ends the daemon's search, which leaves its view where the match is.
-    fn close_daemon_search(&mut self) {
+    fn close_daemon_search(&mut self, cx: &App) {
+        let shared = self.shared.read(cx);
         if let Some(pane_id) = self.win.find_search.wanted.pane.take()
-            && self.shared.panes.contains_key(&pane_id)
+            && shared.panes.contains_key(&pane_id)
         {
             // No answer to this is wanted. Without a connection there is no search to end.
-            self.shared.daemon.find_in_pane(FindRequest {
+            shared.daemon.find_in_pane(FindRequest {
                 pane_id,
                 query: String::new(),
                 case_sensitive: false,
@@ -259,7 +264,7 @@ impl WorkspaceView {
         };
         self.win.find_search.slow = None;
         self.win.find_search.wanted.out = false;
-        let canvas = self.canvas_of(Some(pane_id));
+        let canvas = self.canvas_of(Some(pane_id), cx);
         match reply {
             FindReply::Answered(FindOutcome::Found {
                 total,
@@ -315,7 +320,7 @@ impl WorkspaceView {
         self.win.find_search.stop_waiting();
         self.win.find_search.wanted.pane = None;
         self.win.find_bar.screen_only = false;
-        if let Some(canvas) = self.active_canvas() {
+        if let Some(canvas) = self.active_canvas(cx) {
             canvas.update(cx, |canvas, cx| canvas.follow_history_match(false, cx));
         }
         self.win.find_bar.status = if self.win.find_bar.query.is_empty() {
@@ -351,7 +356,7 @@ impl WorkspaceView {
     ) {
         if self.win.find_bar.open
             && self.win.workspace.active_pane() == Some(pane_id)
-            && let Some(canvas) = self.active_canvas()
+            && let Some(canvas) = self.active_canvas(cx)
         {
             let before = self.win.find_bar.status;
             if self.win.find_bar.screen_only {
@@ -379,7 +384,7 @@ impl WorkspaceView {
         if !self.win.find_bar.open || prev_pane == self.win.workspace.active_pane() {
             return;
         }
-        if let Some(old_canvas) = self.canvas_of(prev_pane) {
+        if let Some(old_canvas) = self.canvas_of(prev_pane, cx) {
             old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
         }
         self.win.find_bar.position.reset();
@@ -398,6 +403,7 @@ impl WorkspaceView {
     pub(super) fn end_find(&mut self, cx: &mut Context<Self>) {
         let canvases: Vec<Entity<TerminalCanvas>> = self
             .shared
+            .read(cx)
             .panes
             .values()
             .map(|entry| entry.canvas.clone())
@@ -406,7 +412,7 @@ impl WorkspaceView {
             canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
         }
         self.win.find_search.stop_waiting();
-        self.close_daemon_search();
+        self.close_daemon_search(cx);
         self.win.find_bar.close();
     }
 
@@ -437,7 +443,7 @@ impl WorkspaceView {
             return;
         }
         if self.win.find_bar.screen_only {
-            let Some(canvas) = self.active_canvas() else {
+            let Some(canvas) = self.active_canvas(cx) else {
                 return;
             };
             let summary = canvas.update(cx, |canvas, cx| {
