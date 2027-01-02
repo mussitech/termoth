@@ -237,10 +237,113 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     },
 ];
 
+/// How far before a value its assigned name is looked for. A bound keeps the scan linear.
+const ASSIGNMENT_LOOKBACK_BYTES: usize = 96;
+
+/// Names that end like a secret's and configure a tokenizer.
+const TOKENIZER_NAMES: &[&str] = &[
+    "pad_token",
+    "eos_token",
+    "bos_token",
+    "unk_token",
+    "sep_token",
+    "cls_token",
+    "mask_token",
+];
+
+/// Values a tokenizer name is given. A closed list, so that no secret can be one of them.
+const SPECIAL_TOKENS: &[&str] = &[
+    "</s>",
+    "<pad>",
+    "<unk>",
+    "<eos>",
+    "<bos>",
+    "<sep>",
+    "<cls>",
+    "<mask>",
+    "[PAD]",
+    "[UNK]",
+    "[SEP]",
+    "[CLS]",
+    "[MASK]",
+    "<|pad|>",
+    "<|endoftext|>",
+    "<|end_of_text|>",
+    "<|eot_id|>",
+    "<|im_end|>",
+];
+
+const TOKEN_LIMIT_NAMES: &[&str] = &["max_token", "min_token"];
+
+/// Names that end in `PASSWORD` and switch a password policy on or off.
+const PASSWORD_SWITCH_NAMES: &[&str] = &[
+    "allow_empty_password",
+    "allow_empty_root_password",
+    "random_root_password",
+];
+
+/// A caller's rule that borrows the `env_secret` kind is never exempted.
+fn is_builtin_env_secret(rule_index: usize, kind: &str) -> bool {
+    rule_index < BUILTIN_RULES.len() && kind == "env_secret"
+}
+
+/// Returns `true` for the few assignments the `env_secret` rules match that hold no secret. Both
+/// the name and the value have to be known ones; anything else stays hidden.
+fn is_harmless_assignment(input: &str, value_start: usize, value: &str) -> bool {
+    let window = input.floor_char_boundary(value_start.saturating_sub(ASSIGNMENT_LOOKBACK_BYTES));
+    let Some(before) = input.get(window..value_start) else {
+        return false;
+    };
+    let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
+    let Some(before) = before.trim_end().strip_suffix('=') else {
+        return false;
+    };
+    let before = before.trim_end();
+    let name_start =
+        match before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            Some(at) => next_char_boundary(before, at),
+            // The name may run on before the window.
+            None if window > 0 => return false,
+            None => 0,
+        };
+    let Some(name) = before.get(name_start..) else {
+        return false;
+    };
+    let name = name
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    let is_one_of = |names: &[&str]| {
+        names.iter().any(|known| {
+            name.strip_suffix(known)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('_'))
+        })
+    };
+    let value = value.trim_end_matches([';', ',', ')']);
+
+    if is_one_of(TOKENIZER_NAMES) {
+        let referenced = value
+            .strip_prefix("self.")
+            .unwrap_or(value)
+            .strip_prefix("tokenizer.");
+        SPECIAL_TOKENS.contains(&value) || referenced.is_some_and(|r| TOKENIZER_NAMES.contains(&r))
+    } else if TOKEN_LIMIT_NAMES.contains(&name.as_str()) {
+        // No prefix: `SMS_MAX_TOKEN` or the like may well be a code.
+        (1..=7).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        is_one_of(PASSWORD_SWITCH_NAMES)
+            && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"))
+    }
+}
+
 /// A caller-supplied secret detection rule.
 ///
 /// If the pattern defines a named capture group `(?P<secret>...)`, only that span
 /// is replaced; otherwise the entire matched span is replaced.
+///
+/// Limit: [`Redactor::redact`] and [`Redactor::redact_with_report`] find one match at a place, so a
+/// custom rule does not see text that a built-in rule matched, even where the built-in rule then
+/// keeps the value (a known harmless assignment). The other entry points run each rule on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomRule {
     /// Tag identifier emitted inside `[REDACTED:<kind>:<sha256-4>]`.
@@ -637,7 +740,10 @@ impl Redactor {
             let Some(secret_text) = input.get(range.start..range.end) else {
                 continue;
             };
-            if is_already_redacted(secret_text) {
+            if is_already_redacted(secret_text)
+                || (is_builtin_env_secret(pid.as_usize(), kind)
+                    && is_harmless_assignment(input, range.start, secret_text))
+            {
                 continue;
             }
 
@@ -745,6 +851,8 @@ impl Redactor {
                     if !range.is_empty()
                         && let Some(secret_text) = input.get(range.start..range.end)
                         && !is_already_redacted(secret_text)
+                        && !(is_builtin_env_secret(rule_index, &rule.kind)
+                            && is_harmless_assignment(input, range.start, secret_text))
                     {
                         raw_spans.push((range.start, range.end, rule_index, rule.kind.as_str()));
                     }
@@ -919,17 +1027,27 @@ impl Redactor {
         };
 
         let (has_collapsed_controls, collapsed_len, report_collapsed_findings) = {
-            let collapsed = build_collapsed_view(&pre_cleaned, false);
+            let collapsed = build_collapsed_view(&pre_cleaned, Collapse::Controls);
             let has_controls = matches!(collapsed, Cow::Owned(_));
             let len = collapsed.len();
             let findings = self.redact_collapsed_with_report(&collapsed).findings;
             (has_controls, len, findings)
         };
 
+        // A pass of its own, so that it can only add to what the others hide.
+        let (joined_len, report_joined_findings) = if pre_cleaned.contains("\\\n") {
+            let joined = build_collapsed_view(&pre_cleaned, Collapse::ContinuedLines);
+            let findings = self.redact_collapsed_with_report(&joined).findings;
+            (joined.len(), findings)
+        } else {
+            (0, Vec::new())
+        };
+
         let total_findings = report_raw.findings.len()
             + report_pre_findings.len()
             + report_boundary_findings.len()
-            + report_collapsed_findings.len();
+            + report_collapsed_findings.len()
+            + report_joined_findings.len();
         if total_findings == 0 {
             return (
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
@@ -974,9 +1092,17 @@ impl Redactor {
         push_collapsed_findings(
             &pre_cleaned,
             collapsed_len,
-            false,
+            Collapse::Controls,
             report_collapsed_findings,
             3,
+            &mut intervals,
+        );
+        push_collapsed_findings(
+            &pre_cleaned,
+            joined_len,
+            Collapse::ContinuedLines,
+            report_joined_findings,
+            4,
             &mut intervals,
         );
 
@@ -1037,7 +1163,7 @@ impl Redactor {
     ///     `\r\n`, bare `\r`, `U+0085`, `U+2028`, and `U+2029` are always redacted while stripping
     ///     synthetic line separators rather than emitting extra `\n` bytes so caller 1-based line
     ///     numbers remain exact.
-    ///   - Runs an **intra-line collapsed pass** (`build_collapsed_view(&lf_clean, true)`) that
+    ///   - Runs an **intra-line collapsed pass** (`Collapse::ControlsButLineFeed`) that
     ///     strips all ANSI escapes, BiDi/invisible format characters, C0/C1 controls, and `\t`
     ///     while **intentionally preserving literal `\n` as a document line boundary** so adjacent
     ///     Markdown lines (lists, tables, headings, code fences) are never glued together and
@@ -1110,7 +1236,7 @@ impl Redactor {
         };
 
         let (intra_collapsed_len, report_intra_collapsed) = {
-            let collapsed = build_collapsed_view(&lf_clean, true);
+            let collapsed = build_collapsed_view(&lf_clean, Collapse::ControlsButLineFeed);
             let findings = self.redact_collapsed_with_report(&collapsed).findings;
             (collapsed.len(), findings)
         };
@@ -1179,7 +1305,7 @@ impl Redactor {
         push_collapsed_findings(
             &lf_clean,
             intra_collapsed_len,
-            true,
+            Collapse::ControlsButLineFeed,
             report_intra_collapsed,
             4,
             &mut intervals,
@@ -1239,6 +1365,7 @@ const fn is_unsafe_invisible_format(ch: char) -> bool {
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
@@ -1258,8 +1385,8 @@ const fn is_unicode_line_separator(ch: char) -> bool {
 }
 
 /// Returns `true` for C0/C1 control characters and Unicode `Default_Ignorable_Code_Point`,
-/// BiDi override/isolate, variation-selector, filler, and tag characters that can split
-/// tokens or spoof terminal/UI display.
+/// BiDi override/isolate, variation-selector, filler, and tag characters, and the blank braille
+/// pattern, that can split tokens or spoof terminal/UI display.
 #[must_use]
 pub fn is_unsafe_invisible_or_control(ch: char) -> bool {
     ch.is_control() || is_unsafe_invisible_format(ch)
@@ -1637,33 +1764,54 @@ fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
     map
 }
 
-fn is_collapsed_control(ch: char, keep_lf: bool) -> bool {
-    is_unsafe_invisible_or_control(ch) && (!keep_lf || ch != '\n')
+/// What a collapsed view leaves out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collapse {
+    /// Every control and invisible character.
+    Controls,
+    /// The same, but `\n` stays as the boundary between document lines.
+    ControlsButLineFeed,
+    /// `Controls`, and the `\` that continues a shell line, so that the two halves meet.
+    ContinuedLines,
 }
 
-fn build_collapsed_view(pre: &str, keep_lf: bool) -> Cow<'_, str> {
-    if pre.chars().any(|ch| is_collapsed_control(ch, keep_lf)) {
-        Cow::Owned(
-            pre.chars()
-                .filter(|&ch| !is_collapsed_control(ch, keep_lf))
-                .collect(),
-        )
-    } else {
+/// Whether the `\` at `at` continues its line: it ends an odd run of them, right before `\n`.
+fn continues_line(pre: &str, at: usize) -> bool {
+    let bytes = pre.as_bytes();
+    bytes.get(at + 1) == Some(&b'\n')
+        && bytes
+            .get(..=at)
+            .is_some_and(|head| head.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1)
+}
+
+/// The characters of `pre` that `collapse` keeps, each with its byte offset.
+fn collapsed_chars(pre: &str, collapse: Collapse) -> impl Iterator<Item = (usize, char)> {
+    pre.char_indices().filter(move |&(at, ch)| match ch {
+        '\n' if collapse == Collapse::ControlsButLineFeed => true,
+        '\\' if collapse == Collapse::ContinuedLines => !continues_line(pre, at),
+        _ => !is_unsafe_invisible_or_control(ch),
+    })
+}
+
+fn build_collapsed_view(pre: &str, collapse: Collapse) -> Cow<'_, str> {
+    let kept: usize = collapsed_chars(pre, collapse)
+        .map(|(_, ch)| ch.len_utf8())
+        .sum();
+    if kept == pre.len() {
         Cow::Borrowed(pre)
+    } else {
+        Cow::Owned(collapsed_chars(pre, collapse).map(|(_, ch)| ch).collect())
     }
 }
 
 fn build_collapsed_to_pre_maps(
     pre_cleaned: &str,
     collapsed_len: usize,
-    keep_lf: bool,
+    collapse: Collapse,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut to_pre_start = Vec::with_capacity(collapsed_len);
     let mut to_pre_end = Vec::with_capacity(collapsed_len);
-    for (pre_start, ch) in pre_cleaned.char_indices() {
-        if is_collapsed_control(ch, keep_lf) {
-            continue;
-        }
+    for (pre_start, ch) in collapsed_chars(pre_cleaned, collapse) {
         let ch_len = ch.len_utf8();
         let pre_end = pre_start + ch_len;
         for _ in 0..ch_len {
@@ -1732,7 +1880,7 @@ fn push_direct_findings(
 fn map_collapsed_findings(
     pre_cleaned: &str,
     collapsed_len: usize,
-    keep_lf: bool,
+    collapse: Collapse,
     findings: Vec<RedactionFinding>,
     mut on_span: impl FnMut(usize, usize, String),
 ) {
@@ -1741,7 +1889,7 @@ fn map_collapsed_findings(
     }
     let max_pre = pre_cleaned.len();
     let (collapsed_to_pre_start, collapsed_to_pre_end) =
-        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len, keep_lf);
+        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len, collapse);
     for finding in findings {
         if finding.byte_range.is_empty() {
             continue;
@@ -1766,7 +1914,7 @@ fn map_collapsed_findings(
 fn push_collapsed_findings(
     pre_cleaned: &str,
     collapsed_len: usize,
-    keep_lf: bool,
+    collapse: Collapse,
     findings: Vec<RedactionFinding>,
     priority: u8,
     intervals: &mut Vec<(usize, usize, u8, String)>,
@@ -1781,7 +1929,7 @@ fn push_collapsed_findings(
     map_collapsed_findings(
         pre_cleaned,
         collapsed_len,
-        keep_lf,
+        collapse,
         findings,
         |start, end, kind| intervals.push((start, end, priority, kind)),
     );
@@ -2081,6 +2229,44 @@ mod tests {
     }
 
     #[test]
+    fn only_known_harmless_assignments_keep_their_value() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let redactor = Redactor::new()?;
+        for shown in [
+            "tokenizer.pad_token = tokenizer.eos_token",
+            "llm --pad-token='<|endoftext|>'",
+            "generate --max_token=4096",
+            "docker run -e MYSQL_ALLOW_EMPTY_PASSWORD=true mysql",
+        ] {
+            assert_eq!(redactor.redact(shown), shown);
+            assert_eq!(redactor.redact_and_sanitize(shown, false, 1024), shown);
+        }
+        for hidden in [
+            "pad_token=fakefakefake",
+            "pad_token=<fakefakefake>",
+            "max_token=fake1234",
+            "SMS_MAX_TOKEN=482913",
+            "PASSWORD=true",
+            "MONGO_PASSWORD=false",
+            "ALLOW_EMPTY_PASSWORD=fakefakefake",
+        ] {
+            assert!(
+                redactor.redact(hidden).contains("[REDACTED:env_secret:"),
+                "shown: {hidden}"
+            );
+        }
+        // A harmless line inside a quoted secret does not show the lines around it.
+        for quote in ['"', '\''] {
+            let block = format!(
+                "export APP_SECRET={quote}DB_PASS=fakefakefake\nMYSQL_ALLOW_EMPTY_PASSWORD=true\nmax_token=4096\n{quote}"
+            );
+            let cleaned = redactor.redact_and_sanitize(&block, false, 1024);
+            assert!(!cleaned.contains("fakefakefake"), "shown: {cleaned}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn truncated_pem_mixed_eol_and_quotes_redact_all_lines_and_preserve_prose()
     -> Result<(), Box<dyn std::error::Error>> {
         let redactor = Redactor::new()?;
@@ -2174,6 +2360,7 @@ mod tests {
             format!("key={aws_left}\u{202E}{aws_right}"),
             format!("key={aws_left}\0{aws_right}"),
             format!("key={aws_left}\u{3164}{aws_right}"),
+            format!("key={aws_left}\u{2800}{aws_right}"),
         ] {
             let out = redactor.redact_and_sanitize(&payload, true, 1024);
             assert_eq!(out, format!("key={expected_tag}"), "input: {payload:?}");
@@ -2197,6 +2384,17 @@ mod tests {
                 assert_eq!(out, lf_expected, "{input:?} single_line={single_line}");
                 assert!(!out.contains(&aws_left));
                 assert!(!out.contains(aws_right));
+            }
+        }
+
+        // A shell joins a line ending in `\` to the next one, so a secret cut there is one secret.
+        for (head, tail) in [("echo ", ""), ("API_KEY=", " done")] {
+            for line_end in ["\n", "\r\n"] {
+                let input = format!("{head}{aws_left}\\{line_end}{aws_right}{tail}");
+                let out = redactor.redact_and_sanitize(&input, false, 1024);
+                assert!(out.starts_with(&format!("{head}[REDACTED:")), "{out:?}");
+                assert!(out.ends_with(&format!("]{tail}")), "{out:?}");
+                assert!(!out.contains(&aws_left) && !out.contains(aws_right));
             }
         }
 

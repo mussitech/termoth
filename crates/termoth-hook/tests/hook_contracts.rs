@@ -2547,6 +2547,14 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
 #[tokio::test(flavor = "current_thread")]
 async fn a_broken_character_is_shown_as_altered_and_the_time_counts_from_the_start()
 -> Result<(), Box<dyn Error>> {
+    // With ten seconds gone a person still had time to answer.
+    broken_character_sent_after(Duration::from_secs(10), Cause::Unanswered).await
+}
+
+async fn broken_character_sent_after(
+    gone: Duration,
+    cause: Cause<'_>,
+) -> Result<(), Box<dyn Error>> {
     let tmp = TempDirGuard::new("lt")?;
     let endpoint = IpcEndpoint::from_path(tmp.path().join("s").join("h.sock"));
     let listener = IpcListener::bind(endpoint.clone()).await?;
@@ -2584,21 +2592,96 @@ async fn a_broken_character_is_shown_as_altered_and_the_time_counts_from_the_sta
 
     let mut opts = HookRunOptions::new(HookAgent::Agy);
     opts.endpoint = Some(endpoint);
-    let started = Instant::now()
-        .checked_sub(Duration::from_secs(10))
-        .ok_or("clock too young")?;
+    let started = Instant::now().checked_sub(gone).ok_or("clock too young")?;
     assert_eq!(
         run_hook_bytes_from(payload, &opts, started, Duration::ZERO, None).await,
-        answer_for(
-            HookAgent::Agy,
-            &HookEventKind::PreToolUse,
-            Cause::Unanswered
-        )
+        answer_for(HookAgent::Agy, &HookEventKind::PreToolUse, cause)
     );
     server_task
         .await
         .map_err(|err| format!("mock join failed: {err}"))?
         .map_err(|err| format!("mock failed: {err}"))?;
+    Ok(())
+}
+
+/// Arguments that many commands repeat are rated within a budget. What is past it is said to be
+/// unchecked, and the least nested command is rated before the others.
+#[test]
+fn a_payload_past_the_rating_budget_is_not_fully_checked() -> Result<(), Box<dyn Error>> {
+    let (redactor, classifier) = (Redactor::new()?, RiskClassifier::new()?);
+    let big = "a ".repeat(300_000);
+    let decoys: Vec<_> = (0..8)
+        .map(|step| serde_json::json!({ "CommandLine": format!("echo {step}") }))
+        .collect();
+    // The arguments of the input go with every command in it.
+    let repeated = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_command",
+        "tool_input": {
+            "AAA": [decoys],
+            "CommandLine": "rm -rf /",
+            "args": big,
+        },
+    });
+    // One command is rated in full, however long.
+    let ordinary = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "toolCall": { "name": "run_command", "args": {
+            "CommandLine": format!("echo {big}; rm -rf /"),
+        }},
+    });
+    for (payload, unchecked) in [(repeated, true), (ordinary, false)] {
+        let bytes = serde_json::to_vec(&payload)?;
+        let PreparedHook::Approval { request, .. } = prepare_hook_action(
+            &bytes,
+            HookAgent::Agy,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?
+        else {
+            return Err("expected PreparedHook::Approval".into());
+        };
+        assert_eq!(request.risk_level, ApprovalRiskLevel::Critical);
+        assert_eq!(
+            request.redacted_command.contains("not fully checked"),
+            unchecked
+        );
+    }
+    Ok(())
+}
+
+/// A second name of the event, or one written with an escape, never turns an ask into none.
+#[test]
+fn an_ask_under_any_name_of_the_event_wins() -> Result<(), Box<dyn Error>> {
+    let (redactor, classifier) = (Redactor::new()?, RiskClassifier::new()?);
+    for names in [
+        r#""hook_event_name":"PostToolUse","event":"PreToolUse""#,
+        r#""hook_event_name":"PreToolUse","hook_\u0065vent_name":"Stop""#,
+    ] {
+        let payload = format!(r#"{{{names},"tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#);
+        let prepared = prepare_hook_action(
+            payload.as_bytes(),
+            HookAgent::Claude,
+            None,
+            None,
+            30_000,
+            &redactor,
+            &classifier,
+        )?;
+        assert!(
+            matches!(
+                prepared,
+                PreparedHook::Approval {
+                    event: HookEventKind::PreToolUse,
+                    ..
+                }
+            ),
+            "{names}"
+        );
+    }
     Ok(())
 }
 

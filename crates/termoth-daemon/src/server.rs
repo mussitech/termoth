@@ -271,6 +271,8 @@ impl DaemonState {
         let handle = reg.live.remove(&pane_id)?;
         reg.tags.remove(&pane_id);
         reg.closing.insert(pane_id, handle.clone());
+        // Under the panes' lock, so no client sees the pane closing and still approves.
+        self.control_plane.refuse_approvals_for(pane_id);
         Some(handle)
     }
 
@@ -475,6 +477,7 @@ impl DaemonServer {
                         // wait: it refuses the asks left over and saves them itself, under one
                         // limit for all.
                         let control_plane = Arc::clone(&self.state.control_plane);
+                        control_plane.refuse_approvals_for(pane_id);
                         let superseded = control_plane.supersede_for_pane(pane_id, "pane exited");
                         tokio::pin!(superseded);
                         tokio::select! {
@@ -1266,7 +1269,7 @@ async fn dispatch_client_message(
         }
         ClientMessage::FrameAck { pane_id, seq } => {
             if let Some(handle) = state.get_pane(pane_id) {
-                handle.frame_ack(client_id, seq);
+                handle.frame_ack(client_id, seq).await;
             }
             optional_reply(req_id, DaemonMessage::Ack)
         }
