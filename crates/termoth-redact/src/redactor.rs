@@ -329,7 +329,7 @@ fn is_harmless_assignment(input: &str, value_start: usize, value: &str) -> bool 
         SPECIAL_TOKENS.contains(&value) || referenced.is_some_and(|r| TOKENIZER_NAMES.contains(&r))
     } else if TOKEN_LIMIT_NAMES.contains(&name.as_str()) {
         // No prefix: `SMS_MAX_TOKEN` or the like may well be a code.
-        value.len() <= 7 && value.bytes().all(|b| b.is_ascii_digit())
+        (1..=7).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
     } else {
         is_one_of(PASSWORD_SWITCH_NAMES)
             && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"))
@@ -2254,6 +2254,14 @@ mod tests {
                 redactor.redact(hidden).contains("[REDACTED:env_secret:"),
                 "shown: {hidden}"
             );
+        }
+        // A harmless line inside a quoted secret does not show the lines around it.
+        for quote in ['"', '\''] {
+            let block = format!(
+                "export APP_SECRET={quote}DB_PASS=fakefakefake\nMYSQL_ALLOW_EMPTY_PASSWORD=true\nmax_token=4096\n{quote}"
+            );
+            let cleaned = redactor.redact_and_sanitize(&block, false, 1024);
+            assert!(!cleaned.contains("fakefakefake"), "shown: {cleaned}");
         }
         Ok(())
     }
