@@ -7,10 +7,11 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, Entity, ScrollHandle, WeakEntity, Window};
+use termoth_protocol::PaneId;
 use termoth_redact::{TextPiece, display_pieces};
-use termoth_ui::{TerminalCanvas, TermothTheme};
+use termoth_ui::{TerminalCanvas, TermothTheme, paste_has_controls};
 
-use super::WorkspaceView;
+use super::{DaemonConnectionState, DaemonNotice, SurfaceMode, WorkspaceView};
 use crate::chrome::daemon_restart::{
     ConfirmationText, DaemonRestartActions, PressGuard, render_confirmation,
 };
@@ -42,11 +43,41 @@ impl Pastes {
 pub(super) struct PasteWarning {
     canvas: WeakEntity<TerminalCanvas>,
     text: String,
+    /// As the program was when the question was asked.
+    bracketed: bool,
     pub(super) confirm_focused: bool,
     presses: PressGuard,
 }
 
 impl WorkspaceView {
+    /// Whether text pasted or dropped now reaches a terminal, said in the footer when not. A
+    /// field that holds the keys, such as the find bar, does not stop it.
+    pub(super) fn takes_paste(&mut self, cx: &mut Context<Self>) -> bool {
+        let why = if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            "Not pasted: the daemon is not connected."
+        } else if self.has_overlay()
+            || self.inline_rename.is_some()
+            || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+        {
+            "Not pasted: close what is over the terminal first."
+        } else {
+            return true;
+        };
+        self.notices.daemon_failed(DaemonNotice {
+            text: why.to_owned(),
+            important: false,
+        });
+        cx.notify();
+        false
+    }
+
+    pub(super) fn send_pasted(&mut self, pane_id: PaneId, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.takes_paste(cx) {
+            self.resume.memory.note_input(pane_id);
+            self.daemon.send_input_async(pane_id, bytes.to_vec());
+        }
+    }
+
     /// Whether a paste of several lines, or with control characters, is asked about.
     pub fn paste_warning(&self) -> bool {
         self.pastes.warning.choice.unwrap_or(PASTE_WARNING_DEFAULT)
@@ -74,6 +105,7 @@ impl WorkspaceView {
         self.pastes.dialog = Some(PasteWarning {
             canvas: canvas.downgrade(),
             text: text.to_owned(),
+            bracketed: canvas.read(cx).viewport().key_mode_state().bracketed_paste,
             confirm_focused: false,
             presses: PressGuard::new(Instant::now()),
         });
@@ -122,7 +154,7 @@ impl WorkspaceView {
         };
         Some(render_confirmation(
             theme,
-            question(&dialog.text),
+            question(&dialog.text, dialog.bracketed),
             dialog.confirm_focused,
             &dialog.presses,
             &self.confirmation_scroll,
@@ -132,14 +164,20 @@ impl WorkspaceView {
     }
 }
 
-fn question(text: &str) -> ConfirmationText {
+fn question(text: &str, bracketed: bool) -> ConfirmationText {
     let breaks = line_breaks(text);
     let ends_broken = text.ends_with(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']);
     let lines = breaks + usize::from(!ends_broken);
-    let (title, body) = if breaks == 0 {
+    let controls = paste_has_controls(text);
+    let (title, body) = if breaks == 0 || (bracketed && controls) {
         (
             "Paste text with control characters?".to_owned(),
-            "The program reads them as key presses.",
+            "They are left out of what is sent.",
+        )
+    } else if controls {
+        (
+            format!("Paste {lines} lines with control characters?"),
+            "Each line break works as Enter. The other control characters are left out.",
         )
     } else if lines == 1 {
         (
@@ -167,10 +205,9 @@ fn question(text: &str) -> ConfirmationText {
 
 /// The start of `text` with every hidden character written out, and how much is left out.
 fn shown(text: &str) -> String {
-    let mut lines = text
-        .split_inclusive(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
-        // The `\n` of a `\r\n` is no line of its own.
-        .filter(|line| *line != "\n" || !text.contains("\r\n"));
+    // `\r\n` is one break; a blank line is still a line.
+    let text = text.replace("\r\n", "\n");
+    let mut lines = text.split_inclusive(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']);
     let mut shown: Vec<String> = lines.by_ref().take(SHOWN_LINES).map(shown_line).collect();
     let left = lines.count();
     if left > 0 {

@@ -1,7 +1,7 @@
 //! Keys that act on the terminal's text, the palette's chord, and copying on select.
 
 use gpui::{ClipboardItem, Context, Modifiers, Window};
-use termoth_protocol::PaneId;
+use termoth_protocol::{MAX_PANE_TEXT_BYTES, PaneId};
 
 use crate::state_persist::Choice;
 
@@ -25,6 +25,14 @@ pub const COPY_ON_SELECT_DEFAULT: bool = false;
 
 /// "Programs may write the clipboard" until the person says otherwise.
 pub const CLIPBOARD_WRITE_DEFAULT: bool = true;
+
+fn size_text(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} bytes"),
+        1024..1_048_576 => format!("{} KiB", bytes / 1024),
+        _ => format!("{} MiB", bytes / 1_048_576),
+    }
+}
 
 impl WorkspaceView {
     /// Whether letting go of a selection copies it.
@@ -61,9 +69,10 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Only the pane the person is looking at: the focused one, in the active window.
+    /// Only the pane the person is looking at: the focused one, in the active window. The
+    /// footer says that it happened, never what was written.
     pub(super) fn apply_clipboard_write(
-        &self,
+        &mut self,
         pane_id: PaneId,
         text: String,
         window: &Window,
@@ -74,8 +83,50 @@ impl WorkspaceView {
             && window.is_window_active()
             && self.workspace.active_pane() == Some(pane_id)
         {
+            let size = size_text(text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            let pane = self.pane_display_title(pane_id);
+            self.notices.clipboard = Some(format!("{pane} copied {size} to the clipboard."));
+            cx.notify();
         }
+    }
+
+    /// Copies all the pane holds, which the daemon has.
+    pub(super) fn copy_all(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            self.daemon.copy_pane_text(pane_id);
+        } else {
+            self.copy_failed("Copy failed: the daemon is not connected.", cx);
+        }
+    }
+
+    pub(super) fn apply_pane_text(
+        &mut self,
+        outcome: Result<Option<(String, bool)>, ()>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(Some((text, truncated))) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.notices.clipboard = truncated.then(|| {
+                    format!(
+                        "Copied the newest {}. Older lines were left out.",
+                        size_text(MAX_PANE_TEXT_BYTES)
+                    )
+                });
+                cx.notify();
+            }
+            Ok(None) => self.copy_failed("Copy failed: restart the daemon to copy all.", cx),
+            Err(()) => self.copy_failed("Copy failed: the pane's text could not be read.", cx),
+        }
+    }
+
+    fn copy_failed(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.notices.daemon_failed(DaemonNotice {
+            text: why.to_owned(),
+            important: false,
+        });
+        cx.notify();
     }
 
     /// `Cmd+K` (`Ctrl+Shift+K`): the daemon forgets the pane's history and the screen above the

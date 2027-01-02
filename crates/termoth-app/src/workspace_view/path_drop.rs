@@ -9,7 +9,7 @@ use gpui::{
 use termoth_protocol::PaneId;
 
 use super::{DaemonNotice, WorkspaceView};
-use crate::quote_paths::{Quoting, quoted_paths};
+use crate::quote_paths::{Quoting, quoted_paths, quoted_paths_for_unknown_shell};
 
 /// Makes `canvas` take files dropped on it.
 pub(super) fn target(
@@ -36,19 +36,21 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_overlay() {
+        if !self.takes_paste(cx) {
             return;
         }
         let Some(canvas) = self.panes.get(&pane_id).map(|entry| entry.canvas.clone()) else {
             return;
         };
-        let (line, left_out) = quoted_paths(paths, self.pane_quoting(pane_id));
+        let (line, left_out) = self.typed_paths(pane_id, paths);
+        let before = self.workspace.active_pane();
         let _ = self.workspace.select_pane(pane_id);
+        self.sync_find_after_pane_switch(before, cx);
         self.sync_focus(window, cx);
         if left_out > 0 {
             self.notices.daemon_failed(DaemonNotice {
                 text: format!(
-                    "Drop left out {left_out} of {} files: their names cannot be typed safely.",
+                    "Drop left out {left_out} of {} files: their names cannot be typed safely here.",
                     paths.len()
                 ),
                 important: false,
@@ -58,18 +60,20 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// By the pane's shell, else by the one new terminals start.
-    fn pane_quoting(&self, pane_id: PaneId) -> Quoting {
-        let program = self
-            .pane_pids
-            .1
-            .iter()
-            .find(|pane| pane.pane_id == pane_id)
-            .and_then(|pane| pane.shell_pid)
-            .and_then(termoth_monitor::process_name)
-            .or_else(|| {
-                termoth_pty::default_shell().map(|shell| shell.path.to_string_lossy().into_owned())
-            });
-        Quoting::of_program(program.as_deref().unwrap_or_default())
+    /// Quoted for the shell in the foreground of the pane. With none known there, as under an
+    /// agent or `ssh`, by the shell of Settings, and only names no shell reads otherwise.
+    fn typed_paths(&self, pane_id: PaneId, paths: &[PathBuf]) -> (String, usize) {
+        let running = self
+            .monitor_state
+            .foreground_process(pane_id)
+            .and_then(Quoting::of_shell);
+        if let Some(quoting) = running {
+            return quoted_paths(paths, quoting);
+        }
+        let chosen = self.shell_for_new_terminal().or_else(|| {
+            termoth_pty::default_shell().map(|shell| shell.path.to_string_lossy().into_owned())
+        });
+        let guess = Quoting::of_program(chosen.as_deref().unwrap_or_default());
+        quoted_paths_for_unknown_shell(paths, guess)
     }
 }

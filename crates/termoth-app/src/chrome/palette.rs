@@ -56,10 +56,15 @@ pub enum PaletteCommand {
     BiggerText,
     SmallerText,
     DefaultTextSize,
+    SelectAll,
+    ClearTerminal,
+    NextTab,
+    PreviousTab,
+    LastTab,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 34] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 39] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -94,6 +99,11 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 34] = [
     PaletteCommand::BiggerText,
     PaletteCommand::SmallerText,
     PaletteCommand::DefaultTextSize,
+    PaletteCommand::SelectAll,
+    PaletteCommand::ClearTerminal,
+    PaletteCommand::NextTab,
+    PaletteCommand::PreviousTab,
+    PaletteCommand::LastTab,
 ];
 
 impl PaletteCommand {
@@ -135,6 +145,11 @@ impl PaletteCommand {
             Self::BiggerText => "Bigger Terminal Text",
             Self::SmallerText => "Smaller Terminal Text",
             Self::DefaultTextSize => "Default Terminal Text Size",
+            Self::SelectAll => "Select All",
+            Self::ClearTerminal => "Clear Terminal",
+            Self::NextTab => "Next Tab",
+            Self::PreviousTab => "Previous Tab",
+            Self::LastTab => "Last Tab",
         }
     }
 
@@ -149,7 +164,10 @@ impl PaletteCommand {
             | Self::RenameTab
             | Self::TogglePinTab
             | Self::CycleWorkspaceColor
-            | Self::ClosePane => "Workspace",
+            | Self::ClosePane
+            | Self::NextTab
+            | Self::PreviousTab
+            | Self::LastTab => "Workspace",
             Self::RenamePane
             | Self::SplitRight
             | Self::SplitDown
@@ -175,7 +193,9 @@ impl PaletteCommand {
             | Self::RestartShell
             | Self::ResumeHere
             | Self::ResumeAll
-            | Self::DismissResume => "Terminal",
+            | Self::DismissResume
+            | Self::SelectAll
+            | Self::ClearTerminal => "Terminal",
         }
     }
 
@@ -206,6 +226,11 @@ impl PaletteCommand {
             Self::BiggerText => Some(format_text_size_shortcut("+")),
             Self::SmallerText => Some(format_text_size_shortcut("-")),
             Self::DefaultTextSize => Some(format_text_size_shortcut("0")),
+            Self::SelectAll => Some(format_primary_shortcut("A")),
+            Self::ClearTerminal => Some(format_primary_shortcut("K")),
+            Self::NextTab => Some("Ctrl+Tab".into()),
+            Self::PreviousTab => Some("Ctrl+Shift+Tab".into()),
+            Self::LastTab => Some(format_primary_shortcut("9")),
             Self::RenameWorkspace
             | Self::RenameTab
             | Self::RenamePane

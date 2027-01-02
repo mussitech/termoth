@@ -57,6 +57,8 @@ pub struct FooterModel {
     pub dialog_open: bool,
     /// Latest daemon error, shown in place of the working directory until dismissed.
     pub error_notice: Option<SharedString>,
+    /// `error_notice` says something that failed, not only what happened.
+    pub notice_is_error: bool,
 }
 
 /// Responsive viewport state passed into [`render_footer`].
@@ -245,7 +247,11 @@ pub fn render_footer(
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .text_color(theme.colors.erro)
+            .text_color(if model.notice_is_error {
+                theme.colors.erro
+            } else {
+                theme.colors.papel
+            })
             .child(div().min_w(px(0.0)).truncate().child(error.clone()))
             .child(
                 // Only this dismisses: a click on a cut error must not lose it.

@@ -712,16 +712,16 @@ mod tests {
                 .map(|word| ExactText::new((*word).to_owned()))
                 .collect(),
         };
-        let lines = |parts, missing_bytes| {
+        let lines = |parts| {
             command_lines(&ExactCommand {
                 parts,
-                missing_bytes,
+                missing_bytes: 0,
                 missing_words: 0,
             })
         };
-        assert_eq!(lines(vec![part(false, &["ls\n"])], 0), 1);
-        assert_eq!(lines(vec![part(false, &["a\r\nb\rc\u{2028}d"])], 0), 4);
-        assert_eq!(lines(vec![part(true, &["sh", "-c", "a\n", "b"])], 0), 2);
+        assert_eq!(lines(vec![part(false, &["ls\n"])]), 1);
+        assert_eq!(lines(vec![part(false, &["a\r\nb\rc\u{2028}d"])]), 4);
+        assert_eq!(lines(vec![part(true, &["sh", "-c", "a\n", "b"])]), 2);
     }
 
     #[test]

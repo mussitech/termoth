@@ -190,6 +190,11 @@ fn terminal_line_height(font_size: f32) -> f32 {
 pub enum TerminalCanvasEvent {
     /// Encoded VT/Kitty input bytes ready to forward to the pane PTY.
     Input(Vec<u8>),
+    /// Pasted or dropped text, encoded. Apart from [`Self::Input`] so that it reaches the pane
+    /// while a field of the shell, such as the find bar, holds the keys.
+    Paste(Vec<u8>),
+    /// Copy everything the pane holds: its history is the daemon's.
+    CopyAll,
     /// A paste that waits for the person's answer.
     ConfirmPaste(String),
     /// Measured terminal grid and pixel dimensions changed after layout.
@@ -220,6 +225,11 @@ impl fmt::Debug for TerminalCanvasEvent {
                 .debug_struct("ConfirmPaste")
                 .field("len", &text.len())
                 .finish(),
+            Self::Paste(bytes) => f
+                .debug_struct("Paste")
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::CopyAll => f.write_str("CopyAll"),
             Self::Input(bytes) => f
                 .debug_struct("Input")
                 .field("bytes_len", &bytes.len())
@@ -258,6 +268,9 @@ pub struct TerminalCanvas {
     focus_handle: FocusHandle,
     selection: Option<HeldSelection>,
     selection_dragging: bool,
+    /// Everything the pane holds is selected, also what is not on screen. Never with a
+    /// `selection`.
+    all: bool,
     /// Whether letting go of a selection copies it.
     copy_on_select: bool,
     scrolling: Scrolling,
@@ -368,6 +381,7 @@ impl TerminalCanvas {
             focus_handle: cx.focus_handle(),
             selection: None,
             selection_dragging: false,
+            all: false,
             copy_on_select: false,
             scrolling: Scrolling::default(),
             program_mouse: ProgramMouse::default(),
@@ -857,33 +871,17 @@ impl TerminalCanvas {
     }
 
     fn clear_selection_state(&mut self) -> bool {
-        let had_selection = self.selection.take().is_some_and(|held| held.active);
+        let had_selection =
+            std::mem::take(&mut self.all) | self.selection.take().is_some_and(|held| held.active);
         self.selection_dragging = false;
         had_selection
     }
 
-    /// Selects what is on screen, down to its last written row. The history is the daemon's.
+    /// Selects the whole history and the screen. It shows on whatever is scrolled into view,
+    /// until a key, a press or another selection.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        let written = |row: &u16| {
-            !TerminalSelection::line_at(&self.viewport, *row)
-                .extract_text(&self.viewport)
-                .is_empty()
-        };
-        let Some(last) = (0..self.viewport.rows()).rev().find(written) else {
-            return;
-        };
-        let screen = self.screen();
-        let mut held = HeldSelection::new(
-            screen.point(GridPoint::new(0, 0)),
-            screen.point(GridPoint::new(last, self.viewport.cols().saturating_sub(1))),
-            SelectionMode::Normal,
-            screen,
-        );
-        if let Some(held) = held.as_mut() {
-            held.active = true;
-        }
-        self.selection = held;
-        self.selection_dragging = false;
+        self.clear_selection_state();
+        self.all = true;
         cx.notify();
     }
 
@@ -894,13 +892,17 @@ impl TerminalCanvas {
     /// Whether some text is selected.
     #[must_use]
     pub fn has_selection(&self) -> bool {
-        self.selection.as_ref().is_some_and(|held| held.active)
+        self.all || self.selection.as_ref().is_some_and(|held| held.active)
     }
 
     /// Copies the currently selected terminal text to the system clipboard.
     ///
     /// Returns `true` when non-empty selected text was written to the clipboard.
     pub fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        if self.all {
+            cx.emit(TerminalCanvasEvent::CopyAll);
+            return true;
+        }
         let Some(text) = self
             .selection
             .as_ref()
@@ -926,14 +928,14 @@ impl TerminalCanvas {
     }
 
     /// Sends pasted text to the pane PTY, wrapping in bracketed paste
-    /// (`\x1b[200~...\x1b[201~`) and stripping ESC, C1 CSI, and NUL bytes in a single
-    /// linear pass when bracketed paste mode is enabled.
+    /// (`\x1b[200~...\x1b[201~`) when bracketed paste mode is enabled, without control
+    /// characters but tab and line breaks. The selection stays.
     pub fn send_paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste_bytes(text, self.viewport.key_mode_state().bracketed_paste);
         if !bytes.is_empty() {
             self.link_hover = None;
-            self.clear_selection_state();
-            self.emit_input(bytes, cx);
+            self.forget_pending_scrolls();
+            cx.emit(TerminalCanvasEvent::Paste(bytes));
             cx.notify();
         }
     }
@@ -1333,6 +1335,10 @@ impl TerminalCanvas {
             }
             cx.stop_propagation();
             return;
+        }
+
+        if std::mem::take(&mut self.all) {
+            cx.notify();
         }
 
         if self.program_owns_mouse(event.modifiers) {
@@ -2012,6 +2018,15 @@ impl Element for TerminalGridElement {
                 paint_search_highlights(&canvas.search, viewport, metrics, theme, window);
 
                 // 6. Active selection highlight (#4a7a40 soft tint).
+                if canvas.all {
+                    let last_col = viewport.cols().saturating_sub(1);
+                    paint_selection_highlight(
+                        (0..viewport.rows()).map(|row| (row, 0, last_col)),
+                        metrics,
+                        theme,
+                        window,
+                    );
+                }
                 if let Some(held) = &canvas.selection {
                     paint_selection_highlight(
                         held.highlight(canvas.screen(), viewport.cols()),

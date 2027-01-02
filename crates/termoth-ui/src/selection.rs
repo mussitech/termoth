@@ -342,20 +342,25 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
         .then_some(normalized)
 }
 
-/// Whether pasting `text` would run or press something by itself: a program that did not ask for
-/// bracketed paste reads every line break and control character as a key.
+/// Whether `text` holds a control character other than tab and the line breaks `\r` and `\n`.
+#[must_use]
+pub fn paste_has_controls(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+}
+
+/// Whether the person is asked before `text` is pasted: it holds control characters, or the
+/// program did not ask for bracketed paste and so reads every line break as a key.
 #[must_use]
 pub fn paste_needs_warning(text: &str, bracketed_paste: bool) -> bool {
-    !bracketed_paste
-        && text
-            .chars()
-            .any(|ch| ch != '\t' && (ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')))
+    paste_has_controls(text)
+        || (!bracketed_paste && text.contains(['\r', '\n', '\u{2028}', '\u{2029}']))
 }
 
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
-/// (`\x1b[200~...\x1b[201~`) when `bracketed_paste` is enabled and stripping ESC
-/// (`\x1b`), C1 CSI (`\u{009b}`), and NUL (`\0`) in a single linear pass so pasted
-/// input cannot break out of bracketed paste mode.
+/// (`\x1b[200~...\x1b[201~`) when `bracketed_paste` is enabled. In either mode no control
+/// character but tab and the line breaks is sent, so pasted text can neither break out of the
+/// brackets nor interrupt the program (`^C`).
 #[must_use]
 pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     if text.is_empty() {
@@ -372,11 +377,11 @@ pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
         return Vec::new();
     }
 
+    let sanitized = sendable_paste(bounded, bracketed_paste);
     if !bracketed_paste {
-        return bounded.as_bytes().to_vec();
+        return sanitized.into_bytes();
     }
 
-    let sanitized = strip_bracketed_paste_escapes(bounded);
     let mut out = Vec::with_capacity(
         BRACKETED_PASTE_START
             .len()
@@ -891,11 +896,24 @@ fn has_one_mail_recipient(rest: &str) -> bool {
         })
 }
 
-fn strip_bracketed_paste_escapes(input: &str) -> String {
+/// A control character a paste never sends: any of C0, DEL and C1 but tab and the line breaks.
+fn is_unpasteable(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\u{85}')
+}
+
+/// `input` as it may be sent: nothing in it can interrupt a line editor or end a bracketed
+/// paste. `NEL` becomes a line feed, and without bracketed paste a `\r\n` is one Enter.
+fn sendable_paste(input: &str, bracketed_paste: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if !matches!(ch, '\x1b' | '\u{009b}' | '\0') {
-            out.push(ch);
+    let mut chars = input.chars().filter(|&ch| !is_unpasteable(ch)).peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if !bracketed_paste && chars.peek() == Some(&'\n') => {
+                chars.next();
+                out.push('\r');
+            }
+            '\u{85}' => out.push('\n'),
+            _ => out.push(ch),
         }
     }
     out

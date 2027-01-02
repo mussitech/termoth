@@ -1196,7 +1196,7 @@ fn render_hooks_tab(
 }
 
 fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyElement {
-    let entries: [(&'static str, SharedString); 21] = [
+    let entries: [(&'static str, SharedString); 26] = [
         ("Quick Terminal", format_primary_shortcut("N")),
         ("New Tab", format_primary_shortcut("T")),
         ("New Workspace", format_secondary_shift_shortcut("N")),
@@ -1227,6 +1227,11 @@ fn render_shortcuts_tab(theme: &TermothTheme, scroll: &ScrollHandle) -> AnyEleme
         ("Bigger Terminal Text", format_text_size_shortcut("+")),
         ("Smaller Terminal Text", format_text_size_shortcut("-")),
         ("Default Terminal Text Size", format_text_size_shortcut("0")),
+        ("Select All", format_primary_shortcut("A")),
+        ("Clear Terminal", format_primary_shortcut("K")),
+        ("Next Tab", "Ctrl+Tab".into()),
+        ("Previous Tab", "Ctrl+Shift+Tab".into()),
+        ("Last Tab", format_primary_shortcut("9")),
     ];
 
     let nav_entries: [(&'static str, SharedString); 4] = [

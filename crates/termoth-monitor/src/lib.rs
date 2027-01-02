@@ -164,20 +164,6 @@ pub fn format_cpu_compact(cpu: f32) -> String {
     format!("{rounded}%")
 }
 
-/// The program name of one live process.
-#[must_use]
-pub fn process_name(pid: u32) -> Option<String> {
-    let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[pid]),
-        sysinfo::ProcessRefreshKind::new(),
-    );
-    system
-        .process(pid)
-        .map(|process| process.name().to_string_lossy().into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

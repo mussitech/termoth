@@ -488,6 +488,13 @@ pub enum DaemonUiEvent {
         text: String,
         connection_generation: u64,
     },
+    /// Answers [`DaemonBridge::copy_pane_text`]: the text, and whether older text was left
+    /// out. `Ok(None)` from a daemon too old to read it.
+    PaneText {
+        pane_id: PaneId,
+        outcome: Result<Option<(String, bool)>, ()>,
+        connection_generation: u64,
+    },
     /// External or shell-integration hook event notice.
     HookEventNotice {
         notice: HookEventNotice,
@@ -694,6 +701,10 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("pane_id", pane_id)
                 .field("bytes", &text.len())
                 .finish(),
+            Self::PaneText { pane_id, .. } => f
+                .debug_struct("PaneText")
+                .field("pane_id", pane_id)
+                .finish_non_exhaustive(),
             Self::HookEventNotice {
                 notice,
                 connection_generation,
@@ -2292,6 +2303,32 @@ impl DaemonBridge {
             tracing::debug!(%pane_id, "dropping a clear because the fast-lane queue is full or closed");
         }
         takes
+    }
+
+    /// Asks for the history and screen of `pane_id`, answered by [`DaemonUiEvent::PaneText`].
+    pub fn copy_pane_text(&self, pane_id: PaneId) {
+        let Some((client, expected_generation)) = self
+            .pane_connection()
+            .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
+        else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let state = Arc::clone(&self.state);
+        self.rt.spawn(async move {
+            let outcome = run_rpc(client.pane_text(pane_id)).await.map_err(|err| {
+                tracing::warn!(%pane_id, error = %err, "failed to read a pane's text");
+            });
+            if is_connection_generation_current(&state, expected_generation) {
+                let _ = event_tx
+                    .send(DaemonUiEvent::PaneText {
+                        pane_id,
+                        outcome,
+                        connection_generation: expected_generation,
+                    })
+                    .await;
+            }
+        });
     }
 
     /// Moves the view of `pane_id` over its history without waiting for a reply.

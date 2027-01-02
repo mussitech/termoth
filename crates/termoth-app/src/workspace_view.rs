@@ -465,6 +465,8 @@ struct FooterNotices {
     daemon: Option<DaemonNotice>,
     /// An action was refused for lack of a daemon; not true once one answers.
     offline: bool,
+    /// What happened to the clipboard; not an error.
+    clipboard: Option<String>,
 }
 
 impl FooterNotices {
@@ -487,6 +489,15 @@ impl FooterNotices {
         self.restart = None;
     }
 
+    fn has_error(&self) -> bool {
+        self.resume.is_some()
+            || self.resume_slow
+            || self.update.is_some()
+            || self.restart.is_some()
+            || self.daemon.is_some()
+            || self.offline
+    }
+
     fn text(&self) -> Option<String> {
         let said = [
             self.resume.as_deref(),
@@ -495,6 +506,7 @@ impl FooterNotices {
             self.restart.as_ref().map(|notice| notice.text.as_str()),
             self.daemon.as_ref().map(|notice| notice.text.as_str()),
             self.offline.then_some(NOT_CONNECTED_NOTICE),
+            self.clipboard.as_deref(),
         ];
         let said: Vec<&str> = said.into_iter().flatten().collect();
         (!said.is_empty()).then(|| said.join(" · "))
@@ -3981,11 +3993,10 @@ impl WorkspaceView {
                 self.resume.memory.note_input(pane_id);
                 self.daemon.send_input_async(pane_id, bytes.clone());
             }
+            TerminalCanvasEvent::Paste(bytes) => self.send_pasted(pane_id, bytes, cx),
+            TerminalCanvasEvent::CopyAll => self.copy_all(pane_id, cx),
             TerminalCanvasEvent::ConfirmPaste(text) => {
-                if matches!(self.daemon_state, DaemonConnectionState::Connected)
-                    && !self.has_modal_or_inline_focus()
-                    && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
-                {
+                if self.takes_paste(cx) {
                     self.ask_paste(canvas, text, window, cx);
                 }
             }
@@ -4649,6 +4660,15 @@ impl WorkspaceView {
             } => {
                 if self.daemon.accept_connection(connection_generation) {
                     self.apply_clipboard_write(pane_id, text, window, cx);
+                }
+            }
+            DaemonUiEvent::PaneText {
+                outcome,
+                connection_generation,
+                ..
+            } => {
+                if self.daemon.accept_connection(connection_generation) {
+                    self.apply_pane_text(outcome, cx);
                 }
             }
             DaemonUiEvent::HookEventNotice { .. } => {}
@@ -6059,6 +6079,11 @@ impl WorkspaceView {
         self.palette.close();
         match cmd {
             PaletteCommand::QuickTerminal => self.action_quick_terminal(cx),
+            PaletteCommand::SelectAll
+            | PaletteCommand::ClearTerminal
+            | PaletteCommand::NextTab
+            | PaletteCommand::PreviousTab
+            | PaletteCommand::LastTab => self.action_palette_text_or_tab(cmd, window, cx),
             PaletteCommand::NewTab => self.action_new_tab(cx),
             PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
             PaletteCommand::RenameWorkspace => {
@@ -7903,6 +7928,7 @@ impl WorkspaceView {
                 || self.workspace_close.is_some()
                 || self.quota.sheet_open(),
             error_notice: self.notices.text().map(SharedString::from),
+            notice_is_error: self.notices.has_error(),
         }
     }
 

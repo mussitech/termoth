@@ -17,14 +17,23 @@ impl Quoting {
     /// From a program's name or path. A shell that is not known reads as the system's does.
     #[must_use]
     pub fn of_program(program: &str) -> Self {
+        Self::of_shell(program).unwrap_or(if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Posix
+        })
+    }
+
+    /// `None` for a program that is not a known shell.
+    #[must_use]
+    pub fn of_shell(program: &str) -> Option<Self> {
         let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
         let name = file.trim_start_matches('-').to_ascii_lowercase();
         match name.strip_suffix(".exe").unwrap_or(&name) {
-            "pwsh" | "powershell" => Self::PowerShell,
-            "cmd" => Self::Cmd,
-            "sh" | "bash" | "zsh" | "fish" | "dash" => Self::Posix,
-            _ if cfg!(windows) => Self::PowerShell,
-            _ => Self::Posix,
+            "pwsh" | "powershell" => Some(Self::PowerShell),
+            "cmd" => Some(Self::Cmd),
+            "sh" | "bash" | "zsh" | "fish" | "dash" => Some(Self::Posix),
+            _ => None,
         }
     }
 }
@@ -46,6 +55,29 @@ pub fn quoted_paths(paths: &[PathBuf], quoting: Quoting) -> (String, usize) {
         }
     }
     (line, left_out)
+}
+
+/// As [`quoted_paths`] when what reads the line is not a known shell: a name that some shell
+/// would not take as written is left out, whatever quotes `guess` puts around it.
+#[must_use]
+pub fn quoted_paths_for_unknown_shell(paths: &[PathBuf], guess: Quoting) -> (String, usize) {
+    // A backslash separates folders on Windows, where `cmd` does not know single quotes.
+    let special = if cfg!(windows) {
+        "'\"`$%!&|<>^"
+    } else {
+        "'\"`$%!\\"
+    };
+    let safe: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| {
+            path.to_str().is_some_and(|path| {
+                !path.contains(|ch| special.contains(ch) || matches!(ch, '\u{2018}'..='\u{201f}'))
+            })
+        })
+        .cloned()
+        .collect();
+    let (line, left_out) = quoted_paths(&safe, guess);
+    (line, left_out + paths.len() - safe.len())
 }
 
 fn quoted(path: &str, quoting: Quoting) -> Option<String> {
@@ -112,6 +144,9 @@ mod tests {
             "'C:\\it''s ’’$x' "
         );
         assert_eq!(line("C:\\a & b", Quoting::Cmd), "\"C:\\a & b\" ");
+        let names = [PathBuf::from("a b"), PathBuf::from("it's $(x)")];
+        let (typed, left_out) = quoted_paths_for_unknown_shell(&names, Quoting::Posix);
+        assert_eq!((typed.as_str(), left_out), ("'a b' ", 1));
         for quoting in [Quoting::Posix, Quoting::PowerShell, Quoting::Cmd] {
             let (typed, left_out) = quoted_paths(&[PathBuf::from("a\nrm x")], quoting);
             assert_eq!((typed.as_str(), left_out), ("", 1));
