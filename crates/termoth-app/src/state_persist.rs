@@ -29,6 +29,9 @@ use crate::session_memory::{RememberedSession, lenient_sessions};
 use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
 use crate::terminal_font::TerminalFontChoice;
 
+mod window_layout;
+pub use window_layout::{MAX_PERSISTED_WINDOWS, PersistedWindow};
+
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
 
@@ -225,6 +228,13 @@ pub struct PersistedWorkspace {
     /// only tie a terminal to what was saved about it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recall: Vec<PersistedTab>,
+    /// Id of its window among [`PersistedUiState::windows`]; none while there is one window.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window: Option<u32>,
 }
 
 impl PersistedWorkspace {
@@ -247,6 +257,13 @@ pub struct PersistedUiState {
     pub version: u32,
     #[serde(default)]
     pub workspaces: Vec<PersistedWorkspace>,
+    /// The windows; none means one window holding every workspace.
+    #[serde(
+        default,
+        deserialize_with = "window_layout::lenient_windows",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub windows: Vec<PersistedWindow>,
     /// Daemon instance the saved pane ids belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_instance: Option<u64>,
@@ -324,6 +341,7 @@ impl Default for PersistedUiState {
         Self {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces: Vec::new(),
+            windows: Vec::new(),
             daemon_instance: None,
             daemon_pid: None,
             daemon_stamped: true,
@@ -403,6 +421,7 @@ impl PersistedUiState {
                     active: workspace.active_project_id() == Some(project.id),
                     tabs,
                     recall: Vec::new(),
+                    window: None,
                 }
             })
             .collect();
@@ -410,6 +429,7 @@ impl PersistedUiState {
         Self {
             version: UI_STATE_SCHEMA_VERSION,
             workspaces,
+            windows: Vec::new(),
             daemon_instance: None,
             daemon_pid: None,
             daemon_stamped: true,
@@ -503,6 +523,7 @@ impl PersistedUiState {
                 }
             }
         }
+        self.settle_windows();
         self
     }
 
@@ -540,6 +561,7 @@ impl PersistedUiState {
                 tab.layout.truncate(MAX_SPLIT_STEPS);
             }
         }
+        self.settle_windows();
         self
     }
 
