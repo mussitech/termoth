@@ -75,9 +75,12 @@ pub(crate) struct EffectSink {
     render_hold: bool,
     kitty_reset_pending: bool,
     allow_clipboard_write: bool,
-    /// Writes to the program queued so far.
-    pty_writes: u64,
+    /// The clipboard write last queued may still be refused by the terminal's own answer.
+    write_unanswered: bool,
 }
+
+/// How OSC 5522 starts telling a program that its write was refused. OSC 52 answers nothing.
+const KITTY_WRITE_REFUSED: &[u8] = b"\x1b]5522;type=write:status=EPERM";
 
 impl EffectSink {
     fn new(grid_size: GridSizePx) -> Self {
@@ -94,13 +97,30 @@ impl EffectSink {
             render_hold: false,
             kitty_reset_pending: false,
             allow_clipboard_write: false,
-            pty_writes: 0,
+            write_unanswered: false,
+        }
+    }
+
+    /// Queues what the program asked to copy. OSC 5522 answers right after the write callback
+    /// returns, before anything else is queued, and that answer takes the write back.
+    fn push_clipboard_write(&mut self, effect: Option<VtEffect>) {
+        self.write_unanswered = false;
+        if let Some(effect) = effect
+            && effect_approx_bytes(&effect) <= MAX_QUEUE_BYTES
+        {
+            self.push_effect(effect);
+            self.write_unanswered = true;
         }
     }
 
     fn push_effect(&mut self, effect: VtEffect) {
-        if matches!(effect, VtEffect::WritePty(_)) {
-            self.pty_writes = self.pty_writes.wrapping_add(1);
+        if core::mem::take(&mut self.write_unanswered)
+            && matches!(&effect, VtEffect::WritePty(bytes) if bytes.starts_with(KITTY_WRITE_REFUSED))
+            && let Some(refused) = self.queue.pop_back()
+        {
+            self.queue_bytes = self
+                .queue_bytes
+                .saturating_sub(effect_approx_bytes(&refused));
         }
         let item_bytes = effect_approx_bytes(&effect);
         if item_bytes > MAX_QUEUE_BYTES {
@@ -1035,16 +1055,8 @@ unsafe extern "C" fn on_clipboard_write(
             None
         };
 
-        // SAFETY: Short-lived reads of the counter; no borrow outlives them.
-        let pty_writes = || {
-            let mut count = 0;
-            unsafe { with_sink_mut(userdata, |sink| count = sink.pty_writes) };
-            count
-        };
-        let before = pty_writes();
-
         // Reply strictly AFTER any `EffectSink` borrow has ended, because `reply_fn`
-        // may synchronously re-enter `on_write_pty` to transmit OSC 5522 status.
+        // may synchronously re-enter a callback.
         if let Some(reply_fn) = req.reply {
             let mut reply = GhosttyClipboardWriteReply::init_sized();
             reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
@@ -1054,14 +1066,8 @@ unsafe extern "C" fn on_clipboard_write(
             unsafe { reply_fn(write, &raw const reply) };
         }
 
-        // A protocol that hears the answer (OSC 5522) was just told `DENIED`: its text is not
-        // taken. OSC 52 hears nothing.
-        if let Some(effect) = write_effect
-            && pty_writes() == before
-        {
-            // SAFETY: the reply has returned, so no other reference to the sink exists.
-            unsafe { with_sink_mut(userdata, |sink| sink.push_effect(effect)) };
-        }
+        // SAFETY: the reply has returned, so no other reference to the sink exists.
+        unsafe { with_sink_mut(userdata, |sink| sink.push_clipboard_write(write_effect)) };
     });
 }
 
