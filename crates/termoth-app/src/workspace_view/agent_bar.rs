@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use gpui::{AppContext as _, Context, Entity, SharedString, Window};
+use gpui::{App, AppContext as _, Context, Entity, SharedString, Window};
 use termoth_protocol::{
     AgentReport, MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus, PaneWait,
 };
@@ -11,6 +11,7 @@ use termoth_ui::layout::{ProjectState, TabState};
 use termoth_ui::{SessionBadgeKind, smart_session_title};
 
 use super::WorkspaceView;
+use super::shared_state::SharedState;
 use crate::agent_panes::{AgentPanes, AgentState, Reported, agent_state};
 use crate::chrome::agent_header::{AgentHeader, ClockTick, ElapsedClock};
 use crate::control_plane_state::is_ask_resolvable;
@@ -45,45 +46,7 @@ impl WorkspaceView {
                 now,
             );
         }
-        self.sync_agent_clocks(cx);
-    }
-
-    /// Takes what the daemon says the agents are doing.
-    pub(super) fn apply_agent_reports(
-        &mut self,
-        reports: &[AgentReport],
-        waits: &[PaneWait],
-        cx: &mut Context<Self>,
-    ) {
-        self.shared.agent_bar.panes.set_reports(reports);
-        self.shared.agent_bar.panes.set_waits(waits);
-        self.sync_agent_clocks(cx);
-    }
-
-    /// Keeps a clock for each terminal shown here whose agent is working, and no other.
-    fn sync_agent_clocks(&mut self, cx: &mut Context<Self>) {
-        let AgentBar {
-            panes,
-            clocks,
-            tick,
-        } = &mut self.shared.agent_bar;
-        clocks.retain(|&pane_id, _| {
-            self.shared.panes.contains_key(&pane_id)
-                && matches!(panes.reported(pane_id), Some(Reported::Working { .. }))
-        });
-        for &pane_id in self.shared.panes.keys() {
-            if let Some(Reported::Working { since_ms }) = panes.reported(pane_id)
-                && clocks
-                    .get(&pane_id)
-                    .is_none_or(|(began, _)| *began != since_ms)
-            {
-                let tick = tick
-                    .get_or_insert_with(|| cx.new(|_| ClockTick::default()))
-                    .clone();
-                let clock = cx.new(|cx| ElapsedClock::new(since_ms, tick, cx));
-                clocks.insert(pane_id, (since_ms, clock));
-            }
-        }
+        self.shared.sync_agent_clocks(cx);
     }
 
     /// The agent of a terminal that still runs, which is what has a bar.
@@ -176,5 +139,45 @@ impl WorkspaceView {
             self.scroll_asks_hub_to_selected();
         }
         cx.notify();
+    }
+}
+
+impl SharedState {
+    /// Takes what the daemon says the agents are doing.
+    pub(super) fn apply_agent_reports(
+        &mut self,
+        reports: &[AgentReport],
+        waits: &[PaneWait],
+        cx: &mut App,
+    ) {
+        self.agent_bar.panes.set_reports(reports);
+        self.agent_bar.panes.set_waits(waits);
+        self.sync_agent_clocks(cx);
+    }
+
+    /// Keeps a clock for each terminal shown here whose agent is working, and no other.
+    pub(super) fn sync_agent_clocks(&mut self, cx: &mut App) {
+        let AgentBar {
+            panes,
+            clocks,
+            tick,
+        } = &mut self.agent_bar;
+        clocks.retain(|&pane_id, _| {
+            self.panes.contains_key(&pane_id)
+                && matches!(panes.reported(pane_id), Some(Reported::Working { .. }))
+        });
+        for &pane_id in self.panes.keys() {
+            if let Some(Reported::Working { since_ms }) = panes.reported(pane_id)
+                && clocks
+                    .get(&pane_id)
+                    .is_none_or(|(began, _)| *began != since_ms)
+            {
+                let tick = tick
+                    .get_or_insert_with(|| cx.new(|_| ClockTick::default()))
+                    .clone();
+                let clock = cx.new(|cx| ElapsedClock::new(since_ms, tick, cx));
+                clocks.insert(pane_id, (since_ms, clock));
+            }
+        }
     }
 }

@@ -365,7 +365,7 @@ impl WorkspaceView {
                     let here = MthopPeerLocation::InPane(pane_id);
                     let places = &self.shared.control_plane.mthop_places;
                     places.iter().filter(|place| place.location == here).count() == 1
-                        && self.pane_waiting(pane_id).is_some()
+                        && self.shared.pane_waiting(pane_id).is_some()
                 });
                 if waits {
                     Asked::Cannot(Why::WaitingForYou)

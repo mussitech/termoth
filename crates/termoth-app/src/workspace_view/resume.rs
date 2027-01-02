@@ -26,6 +26,7 @@ use termoth_protocol::{
 use termoth_ui::SessionBadgeKind;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
+use super::shared_state::SharedState;
 use super::{
     ATTACH_WITHOUT_RESIZE, DaemonNotice, JumpTrigger, PendingResume, Selection, WorkspaceView,
     resume_takes_focus, sanitize_local_cwd,
@@ -1186,31 +1187,12 @@ impl WorkspaceView {
         self.shared.last_reported_sizes.remove(&pane_id);
     }
 
-    /// Learns from the latest peer list which terminal runs which session. `true` when that
-    /// changed, for [`Self::show_sessions`].
-    pub(super) fn observe_sessions(&mut self) -> bool {
-        let live: HashSet<PaneId> = self
-            .shared
-            .panes
-            .iter()
-            .filter(|(_, entry)| !matches!(entry.status, PaneStatus::Exited { .. }))
-            .map(|(pane, _)| *pane)
-            .collect();
-        self.shared.resume.memory.observe(
-            &self.shared.control_plane.mthop_peers,
-            &self.shared.control_plane.mthop_places,
-            &live,
-            Instant::now(),
-        )
-    }
-
-    /// Names the tabs after the sessions as now known, and saves them.
+    /// Names the tabs after the sessions as now known.
     pub(super) fn show_sessions(&mut self) {
         let panes: Vec<PaneId> = self.shared.panes.keys().copied().collect();
         for pane in panes {
             self.refresh_tab_metadata_for_pane(pane);
         }
-        self.autosave_layout();
     }
 
     /// The session a terminal was resumed with, which names it while it runs.
@@ -1535,6 +1517,25 @@ impl WorkspaceView {
             }
             self.schedule_ui_state_save();
         }
+    }
+}
+
+impl SharedState {
+    /// Learns from the latest peer list which terminal runs which session. `true` when that
+    /// changed, for [`Self::show_sessions`].
+    pub(super) fn observe_sessions(&mut self) -> bool {
+        let live: HashSet<PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.status, PaneStatus::Exited { .. }))
+            .map(|(pane, _)| *pane)
+            .collect();
+        self.resume.memory.observe(
+            &self.control_plane.mthop_peers,
+            &self.control_plane.mthop_places,
+            &live,
+            Instant::now(),
+        )
     }
 }
 

@@ -349,6 +349,8 @@ pub struct ControlPlaneState {
     /// Why [`Self::mthop_peers`] is empty, when the daemon says.
     pub mthop_bus: Option<MthopBusState>,
     pub timeline: Vec<TimelineEventSummary>,
+    /// The terminal `timeline` is listed for; `None` for the whole one.
+    timeline_pane: Option<PaneId>,
     /// Newest first.
     pub hook_events: Vec<HookHistoryEntry>,
     /// Who decided the approvals among them, by event id.
@@ -579,6 +581,19 @@ impl ControlPlaneState {
 
     /// Applies a timeline snapshot, retaining the newest [`MAX_TIMELINE_EVENTS`] entries with
     /// bounded string lengths.
+    /// Takes a timeline only if it was listed for the terminal the held one is for.
+    pub(crate) fn apply_timeline_for(
+        &mut self,
+        pane: Option<PaneId>,
+        events: Vec<TimelineEventSummary>,
+    ) -> bool {
+        let wanted = pane == self.timeline_pane;
+        if wanted {
+            self.apply_timeline(events);
+        }
+        wanted
+    }
+
     fn apply_timeline(&mut self, mut events: Vec<TimelineEventSummary>) {
         if events.len() > MAX_TIMELINE_EVENTS {
             let excess = events.len() - MAX_TIMELINE_EVENTS;
@@ -688,7 +703,10 @@ impl ControlPlaneState {
         self.hook_cut = cut;
     }
 
-    fn clear_timeline(&mut self) {
+    /// The timeline held from now on is the one of `pane`, or the whole one; its rows are still
+    /// to be listed.
+    fn set_timeline_pane(&mut self, pane: Option<PaneId>) {
+        self.timeline_pane = pane;
         self.timeline.clear();
         self.bump_generation();
     }
@@ -888,7 +906,9 @@ impl ControlPlaneState {
     /// Prunes pane-scoped `HookApproval` asks, optimistic entries and in-flight resolution
     /// locks targeting `pane_id` when a pane closes or restarts,
     /// tombstoning pruned approval IDs so an in-flight pre-close snapshot cannot flash them back.
-    fn on_pane_closed(&mut self, pane_id: PaneId) {
+    /// Takes a closed or restarted terminal's asks, and the timeline of it alone. Returns
+    /// whether the whole timeline is to be listed again.
+    pub(crate) fn on_pane_closed(&mut self, pane_id: PaneId) -> bool {
         let mut removed_approvals: BTreeSet<ApprovalId> = BTreeSet::new();
         self.pending_asks.retain(|ask| {
             let matches_pane =
@@ -913,6 +933,11 @@ impl ControlPlaneState {
         }
 
         self.bump_generation();
+        let of_pane = self.timeline_pane == Some(pane_id);
+        if of_pane {
+            self.set_timeline_pane(None);
+        }
+        of_pane
     }
 
     /// Clears all remote control-plane snapshots, optimistic/tombstone tracking, connection
@@ -928,6 +953,7 @@ impl ControlPlaneState {
         self.mthop_can_forget = false;
         self.mthop_bus = None;
         self.timeline.clear();
+        self.timeline_pane = None;
         self.hook_events.clear();
         self.hook_deciders.clear();
         self.hook_instance = None;
@@ -1183,7 +1209,8 @@ mod tests {
         }
 
         fn on_pane_closed(&mut self, pane_id: PaneId) -> bool {
-            self.view.pane_closed(&mut self.plane, pane_id)
+            self.plane.on_pane_closed(pane_id);
+            self.view.pane_gone(&self.plane, pane_id)
         }
 
         fn begin_resolution(
@@ -1200,7 +1227,7 @@ mod tests {
         }
 
         fn apply_timeline(&mut self, pane: Option<PaneId>, events: Vec<TimelineEventSummary>) {
-            self.view.apply_timeline(&mut self.plane, pane, events);
+            self.plane.apply_timeline_for(pane, events);
         }
 
         fn select_ask(&mut self, ask_id: &str) -> bool {
