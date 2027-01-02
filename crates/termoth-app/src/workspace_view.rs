@@ -4354,11 +4354,17 @@ impl WorkspaceView {
                     entry.last_applied_seq = Some(seq);
                     entry.canvas.clone()
                 };
-                canvas.update(cx, |canvas, cx| {
+                let resized = canvas.update(cx, |canvas, cx| {
+                    let grid = (canvas.viewport().cols(), canvas.viewport().rows());
                     if let Err(err) = canvas.apply_delta(&delta, cx) {
                         tracing::debug!(%pane_id, error = %err, "failed to apply render delta");
                     }
+                    grid != (canvas.viewport().cols(), canvas.viewport().rows())
                 });
+                // The footer shows the grid, also of a terminal that something covers.
+                if resized {
+                    effects.push(WindowEffect::Redraw);
+                }
                 self.shared.daemon.frame_ack(pane_id, seq);
                 effects.push(WindowEffect::ShowOutput(pane_id));
             }
@@ -4770,8 +4776,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Terminal output is drawn by its own canvas. What else shows it asks for the window:
+        // [`WindowEffect::ShowOutput`], and a `Redraw` when the grid changes size.
+        let output = matches!(
+            event,
+            DaemonUiEvent::RenderDelta { .. } | DaemonUiEvent::KeyModeChanged { .. }
+        );
         self.handle_daemon_event(event, effects, cx);
-        effects.push(WindowEffect::Redraw);
+        if !output {
+            effects.push(WindowEffect::Redraw);
+        }
         self.apply_window_effects(effects, window, cx);
         self.open_clicked_notification(window, cx);
         self.sync_notifications(cx);
