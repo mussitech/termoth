@@ -27,7 +27,7 @@ use crate::chrome::asks_hub::{
 use crate::chrome::find_bar::render_query_box;
 use crate::chrome::panel_resize::PanelBorder;
 use crate::chrome::peer_actions::{ForgetAge, ForgetPlan, ForgetReport, ForgetSummary};
-use crate::chrome::settings_sheet::format_hook_timing;
+use crate::chrome::settings::format_hook_timing;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{
     TooltipLine, UiAction, UiCallback, bounded_utf8_prefix, caption_font, chrome_hairline,

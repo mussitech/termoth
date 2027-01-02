@@ -4,19 +4,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, Global, Modifiers, ScrollHandle, SharedString, Subscription, Task,
-    WeakEntity, point, px,
+    App, Context, Entity, Global, ScrollHandle, SharedString, Subscription, Task, WeakEntity,
 };
-use termoth_ui::{TerminalCanvas, TermothTheme};
+use termoth_ui::TerminalCanvas;
 
 use super::WorkspaceView;
-use crate::chrome::scroll_hint::FADE_DEPTH_PX;
-use crate::chrome::terminal_font_rows::{FontCommand, TerminalControl, TerminalFontModel};
-use crate::control_plane_state::SettingsSection;
 use crate::state_persist::Choice;
 use crate::terminal_font::{
-    DEFAULT_TERMINAL_TEXT_SIZE, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE, SavedTerminalFont,
-    TerminalFontChoice, is_font_installed, monospaced_families,
+    DEFAULT_TERMINAL_TEXT_SIZE, FontCommand, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE,
+    SavedTerminalFont, TerminalFontChoice, is_font_installed, monospaced_families,
 };
 
 /// How long the search rests between two families, for drawing to go on.
@@ -32,7 +28,7 @@ struct FontSearch {
 
 impl Global for FontSearch {}
 
-fn found_fonts(cx: &App) -> Option<Rc<[SharedString]>> {
+pub(super) fn found_fonts(cx: &App) -> Option<Rc<[SharedString]>> {
     cx.try_global::<FontSearch>()?.found.clone()
 }
 
@@ -58,14 +54,13 @@ fn start_font_search(cx: &mut App) {
 pub(super) struct TerminalFont {
     pub(super) saved: SavedTerminalFont,
     /// The family the terminals draw with.
-    family: SharedString,
-    missing: Option<SharedString>,
+    pub(super) family: SharedString,
+    pub(super) missing: Option<SharedString>,
     /// The family the arrows are on, not applied yet.
-    highlight: Option<SharedString>,
+    pub(super) highlight: Option<SharedString>,
     _apply: Option<Task<()>>,
     _found: Option<Subscription>,
-    pub(super) focus: Option<TerminalControl>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
 }
 
 impl TerminalFont {
@@ -79,7 +74,6 @@ impl TerminalFont {
             highlight: None,
             _apply: None,
             _found: None,
-            focus: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -87,18 +81,6 @@ impl TerminalFont {
     pub(super) fn apply_to(&self, canvas: &mut TerminalCanvas, cx: &mut Context<TerminalCanvas>) {
         canvas.set_font_size(f32::from(self.saved.choice.size()), cx);
         canvas.set_font_family(self.family.clone(), cx);
-    }
-
-    pub(super) fn model(&self, cx: &App) -> TerminalFontModel {
-        TerminalFontModel {
-            size: self.saved.choice.size(),
-            family: self.family.clone(),
-            missing: self.missing.clone(),
-            highlight: self.highlight.clone(),
-            installed: found_fonts(cx),
-            focus: self.focus,
-            scroll: self.scroll.clone(),
-        }
     }
 
     fn selected_index(&self, families: &[SharedString]) -> Option<usize> {
@@ -114,13 +96,10 @@ impl TerminalFont {
 }
 
 impl WorkspaceView {
-    /// Settings was opened or changed tab: nothing is focused, and `General` looks for the fonts.
-    pub(super) fn open_terminal_font_rows(&mut self, cx: &mut Context<Self>) {
-        self.terminal_font.focus = None;
-        self.terminal_font.scroll = ScrollHandle::new();
-        self.open_attention_rows(cx);
-        if self.control_plane.settings_section != SettingsSection::General {
-            return;
+    /// Settings shows the font: looks for those installed.
+    pub(super) fn open_terminal_font_rows(&mut self, rewind: bool, cx: &mut Context<Self>) {
+        if rewind {
+            self.terminal_font.scroll = ScrollHandle::new();
         }
         if self.terminal_font._found.is_none() {
             self.terminal_font._found = Some(cx.observe_global::<FontSearch>(|view, cx| {
@@ -129,11 +108,12 @@ impl WorkspaceView {
             }));
         }
         start_font_search(cx);
-        self.terminal_font.reveal_selected(cx);
-        self.open_new_terminal_rows(cx);
+        if rewind {
+            self.terminal_font.reveal_selected(cx);
+        }
     }
 
-    fn apply_highlighted_font(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn apply_highlighted_font(&mut self, cx: &mut Context<Self>) {
         if let Some(family) = self.terminal_font.highlight.take() {
             self.run_font_command(FontCommand::Pick(family), cx);
             cx.notify();
@@ -141,7 +121,7 @@ impl WorkspaceView {
     }
 
     /// Moves the highlight at once; the font is loaded and saved when the keys rest.
-    fn highlight_font(&mut self, family: SharedString, cx: &mut Context<Self>) {
+    pub(super) fn highlight_font(&mut self, family: SharedString, cx: &mut Context<Self>) {
         self.terminal_font.highlight = Some(family);
         self.terminal_font._apply = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor().timer(APPLY_AFTER).await;
@@ -214,123 +194,5 @@ impl WorkspaceView {
             .saved
             .choose(|choice| choice.font_size = Some(next_size), unsaved);
         self.apply_terminal_font(cx);
-    }
-
-    /// Brings the rows of `control` into view: the font ones are the first of the tab, the shell
-    /// and folder ones end the same section, and the history is in the next. The `Shell` row may
-    /// be taller than what is left, so its
-    /// title stays clear of the top fade.
-    fn reveal_terminal_control(&self, control: TerminalControl, cx: &App) {
-        let hidden = match control {
-            TerminalControl::Size | TerminalControl::Family => px(0.0),
-            // The second section: enough to show all of it.
-            TerminalControl::History | TerminalControl::ApprovalWait => {
-                let padding = cx.global::<TermothTheme>().geometry.spacing_md;
-                let heights = [0, 1]
-                    .map(|index| self.settings_scroll.bounds_for_item(index))
-                    .into_iter()
-                    .flatten()
-                    .fold(padding * 3.0, |sum, section| sum + section.size.height);
-                (heights - self.settings_scroll.bounds().size.height).max(px(0.0))
-            }
-            TerminalControl::Shell | TerminalControl::Folder => {
-                let padding = cx.global::<TermothTheme>().geometry.spacing_md;
-                self.settings_scroll
-                    .bounds_for_item(0)
-                    .map_or(px(0.0), |section| {
-                        let below = section.size.height + padding * 2.0
-                            - self.settings_scroll.bounds().size.height;
-                        let mut hidden = below.max(px(0.0));
-                        let row = self.new_terminals.row.bounds();
-                        if control == TerminalControl::Shell && row.size.height > px(0.0) {
-                            let top = row.top()
-                                - self.settings_scroll.bounds().top()
-                                - self.settings_scroll.offset().y;
-                            hidden = hidden.min((top - px(FADE_DEPTH_PX)).max(px(0.0)));
-                        }
-                        hidden
-                    })
-            }
-        };
-        self.settings_scroll.set_offset(point(px(0.0), -hidden));
-    }
-
-    /// `Tab`, arrows, `Home` and `End` on the `TERMINAL` rows of Settings. `false` leaves the key
-    /// to the sheet.
-    pub(super) fn handle_terminal_font_key(
-        &mut self,
-        key: &str,
-        mods: &Modifiers,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.control_plane.settings_section != SettingsSection::General
-            || mods.platform
-            || mods.control
-            || mods.alt
-        {
-            return false;
-        }
-        if key == "tab" {
-            use TerminalControl::{ApprovalWait, Family, Folder, History, Shell, Size};
-            let next = match (self.terminal_font.focus, mods.shift) {
-                (None | Some(ApprovalWait), false) | (Some(Family), true) => Size,
-                (Some(Size), false) | (Some(Shell), true) => Family,
-                (Some(Family), false) | (Some(Folder), true) => Shell,
-                (Some(Shell), false) | (Some(History), true) => Folder,
-                (Some(Folder), false) | (Some(ApprovalWait), true) => History,
-                (Some(History), false) | (None | Some(Size), true) => ApprovalWait,
-            };
-            self.terminal_font.focus = Some(next);
-            self.reveal_terminal_control(next, cx);
-            return true;
-        }
-        match (self.terminal_font.focus, key) {
-            (Some(TerminalControl::Size), "left" | "down" | "-") => {
-                self.run_font_command(FontCommand::Smaller, cx);
-            }
-            (Some(TerminalControl::Size), "right" | "up" | "+" | "=") => {
-                self.run_font_command(FontCommand::Bigger, cx);
-            }
-            (Some(TerminalControl::Size), "0") => {
-                self.run_font_command(FontCommand::DefaultSize, cx);
-            }
-            (Some(TerminalControl::Family), "up" | "down" | "home" | "end") => {
-                let Some(families) = found_fonts(cx) else {
-                    return true;
-                };
-                let last = families.len().saturating_sub(1);
-                let at = self.terminal_font.selected_index(&families).unwrap_or(0);
-                let next = match key {
-                    "up" => at.saturating_sub(1),
-                    "down" => at.saturating_add(1).min(last),
-                    "home" => 0,
-                    _ => last,
-                };
-                if let Some(family) = families.get(next) {
-                    self.highlight_font(family.clone(), cx);
-                    self.terminal_font.scroll.scroll_to_item(next);
-                }
-            }
-            (Some(TerminalControl::Shell), "up" | "down" | "home" | "end") => {
-                self.step_shell(key, cx);
-            }
-            (Some(TerminalControl::Folder), "left" | "right" | "up" | "down" | "home" | "end") => {
-                self.step_start_folder(key, cx);
-            }
-            (Some(TerminalControl::History), "left" | "right" | "up" | "down" | "home" | "end") => {
-                self.step_history(key, cx);
-            }
-            (
-                Some(TerminalControl::ApprovalWait),
-                "left" | "right" | "up" | "down" | "home" | "end",
-            ) => {
-                self.step_approval_wait(key, cx);
-            }
-            (Some(TerminalControl::Family), "enter") if self.terminal_font.highlight.is_some() => {
-                self.apply_highlighted_font(cx);
-            }
-            _ => return false,
-        }
-        true
     }
 }

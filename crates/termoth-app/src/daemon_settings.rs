@@ -8,20 +8,75 @@ use std::path::{Path, PathBuf};
 
 use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
+use crate::before_save::Before;
 use crate::state_persist::{StatePersistError, read_state_file_if_present, write_private_file};
 
 /// History of each terminal, in MiB.
 pub const HISTORY_SIZES: [u16; 5] = [8, 16, 32, 64, 128];
-const DEFAULT_HISTORY: u16 = 32;
+pub(crate) const DEFAULT_HISTORY: u16 = 32;
 /// How long an approval waits, in seconds. The last is the most the daemon keeps one.
 pub const APPROVAL_WAITS: [u16; 4] = [30, 60, 120, 300];
 /// What `termoth-hook` waits when told nothing.
-const DEFAULT_APPROVAL_WAIT: u16 = 120;
+pub(crate) const DEFAULT_APPROVAL_WAIT: u16 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonSettingsCommand {
     History(u16),
     ApprovalWait(u16),
+}
+
+/// The choices that could not be saved.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonUnsaved {
+    history: Option<(u16, Before)>,
+    approval_wait: Option<(u16, Before)>,
+}
+
+impl DaemonUnsaved {
+    /// Notes how saving `command` went: `failed` is what was saved when it could not be.
+    pub fn note(&mut self, command: DaemonSettingsCommand, failed: Option<Before>) {
+        match command {
+            DaemonSettingsCommand::History(mib) => {
+                self.history = failed.map(|before| (mib, before));
+            }
+            DaemonSettingsCommand::ApprovalWait(secs) => {
+                self.approval_wait = failed.map(|before| (secs, before));
+            }
+        }
+    }
+
+    /// The history size still to be saved.
+    #[must_use]
+    pub fn history(&self) -> Option<u16> {
+        self.history.as_ref().map(|(mib, _)| *mib)
+    }
+
+    /// The approval wait still to be saved.
+    #[must_use]
+    pub fn approval_wait(&self) -> Option<u16> {
+        self.approval_wait.as_ref().map(|(secs, _)| *secs)
+    }
+
+    /// What to save again. One saved over since, by another window, is a later choice and is
+    /// dropped instead; one whose file cannot be read waits.
+    pub fn due(&mut self) -> Vec<DaemonSettingsCommand> {
+        let mut due = Vec::new();
+        if let Some((mib, before)) = &self.history {
+            match before.replaced() {
+                Some(true) => self.history = None,
+                Some(false) => due.push(DaemonSettingsCommand::History(*mib)),
+                None => {}
+            }
+        }
+        if let Some((secs, before)) = &self.approval_wait {
+            match before.replaced() {
+                Some(true) => self.approval_wait = None,
+                Some(false) => due.push(DaemonSettingsCommand::ApprovalWait(*secs)),
+                None => {}
+            }
+        }
+        due
+    }
 }
 
 /// What is chosen; each part is `None` until the person chooses it.
@@ -92,8 +147,9 @@ const fn level_name(level: ApprovalLevel) -> &'static str {
     }
 }
 
-/// The saved value, `None` when there is none or it is not one offered.
-fn read_value(path: &Path, options: &[u16]) -> Option<u16> {
+/// The saved value, `None` when there is none or it is not one offered. A file that cannot be
+/// read leaves the `known` one: it may hold a choice, which a default must not replace.
+fn read_value(path: &Path, options: &[u16], known: Option<u16>) -> Option<u16> {
     match read_state_file_if_present(path) {
         Ok(raw) => {
             let saved: u16 = std::str::from_utf8(raw?.trim_ascii()).ok()?.parse().ok()?;
@@ -101,7 +157,7 @@ fn read_value(path: &Path, options: &[u16]) -> Option<u16> {
         }
         Err(err) => {
             tracing::warn!(kind = err.kind(), "could not read a daemon setting");
-            None
+            known
         }
     }
 }
@@ -118,16 +174,19 @@ impl DaemonSettingsFiles {
         Self { ui_state_path }
     }
 
+    /// What is saved, over what the reader last `known`.
     #[must_use]
-    pub fn read(&self) -> DaemonSettingsChoice {
+    pub fn read(&self, known: DaemonSettingsChoice) -> DaemonSettingsChoice {
         DaemonSettingsChoice {
             history_mib: read_value(
                 &self.ui_state_path.with_file_name(HISTORY_FILE),
                 &HISTORY_SIZES,
+                known.history_mib,
             ),
             approval_wait_secs: read_value(
                 &self.ui_state_path.with_file_name(APPROVAL_WAIT_FILE),
                 &APPROVAL_WAITS,
+                known.approval_wait_secs,
             ),
         }
     }
@@ -167,20 +226,28 @@ impl DaemonSettingsFiles {
         )
     }
 
+    fn path(&self, command: DaemonSettingsCommand) -> PathBuf {
+        self.ui_state_path.with_file_name(match command {
+            DaemonSettingsCommand::History(_) => HISTORY_FILE,
+            DaemonSettingsCommand::ApprovalWait(_) => APPROVAL_WAIT_FILE,
+        })
+    }
+
+    /// What the file of `command` is now, for a save of it that failed.
+    #[must_use]
+    pub fn before(&self, command: DaemonSettingsCommand) -> Before {
+        Before::of(self.path(command))
+    }
+
     /// Writes the one value that changed, at once.
     ///
     /// # Errors
     ///
     /// The file could not be replaced safely.
     pub fn save(&self, command: DaemonSettingsCommand) -> Result<(), StatePersistError> {
-        let (name, value) = match command {
-            DaemonSettingsCommand::History(mib) => (HISTORY_FILE, mib),
-            DaemonSettingsCommand::ApprovalWait(secs) => (APPROVAL_WAIT_FILE, secs),
-        };
-        write_private_file(
-            &self.ui_state_path.with_file_name(name),
-            format!("{value}\n").as_bytes(),
-        )
+        let (DaemonSettingsCommand::History(value) | DaemonSettingsCommand::ApprovalWait(value)) =
+            command;
+        write_private_file(&self.path(command), format!("{value}\n").as_bytes())
     }
 }
 

@@ -8,6 +8,15 @@ pub const MIN_TERMINAL_TEXT_SIZE: u8 = 10;
 pub const MAX_TERMINAL_TEXT_SIZE: u8 = 28;
 /// The `terminal_default` size of `termoth-theme`.
 pub const DEFAULT_TERMINAL_TEXT_SIZE: u8 = 14;
+
+/// What a control or a shortcut asks of the terminal's font.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontCommand {
+    Bigger,
+    Smaller,
+    DefaultSize,
+    Pick(gpui::SharedString),
+}
 const MAX_FAMILY_CHARS: usize = 128;
 
 /// The person's choice as saved; each part is absent until they make it.

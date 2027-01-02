@@ -6,6 +6,7 @@ use std::time::Duration;
 use termoth_daemon::DaemonClient;
 use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
+use crate::before_save::Before;
 use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::state_persist::lock;
 
@@ -33,26 +34,31 @@ impl SettingsLink {
         }
     }
 
-    /// The choice in force, `None` when there is nowhere to save one.
-    pub(crate) fn saved(&self) -> Option<DaemonSettingsChoice> {
-        self.files.as_ref().map(DaemonSettingsFiles::read)
+    pub(crate) fn saves(&self) -> bool {
+        self.files.is_some()
     }
 
-    /// Saves one change and holds it for [`Self::send_changed`]. `false` when it could not be
-    /// saved, and then nothing changes.
-    pub(crate) fn choose(&self, command: DaemonSettingsCommand) -> bool {
+    /// The choice in force, over what the reader last `known`; `None` when there is nowhere to
+    /// save one.
+    pub(crate) fn saved(&self, known: DaemonSettingsChoice) -> Option<DaemonSettingsChoice> {
+        self.files.as_ref().map(|files| files.read(known))
+    }
+
+    /// Saves one change and holds it for [`Self::send_changed`]. When it could not be saved
+    /// nothing changes, and the error is what was saved then.
+    pub(crate) fn choose(&self, command: DaemonSettingsCommand) -> Result<(), Before> {
         // shortcut: a few bytes written on the UI thread, move off it if a slow disk shows.
         if let Some(files) = &self.files
             && let Err(err) = files.save(command)
         {
             tracing::warn!(kind = err.kind(), "failed to save a daemon setting");
-            return false;
+            return Err(files.before(command));
         }
         let wire = command.wire();
         let mut changed = lock(&self.changed);
         changed.history_bytes = wire.history_bytes.or(changed.history_bytes);
         changed.approval_wait_ms = wire.approval_wait_ms.or(changed.approval_wait_ms);
-        true
+        Ok(())
     }
 
     /// The level chosen here. With nowhere to save one, the strictest.
@@ -143,8 +149,16 @@ impl SettingsLink {
         let _order = self.order.lock().await;
         // Dropped before the files are read, which hold it already.
         let changed = std::mem::take(&mut *lock(&self.changed));
-        let saved = self.saved().map_or(changed, |choice| choice.wire());
-        self.send(client, saved).await;
+        let saved = self
+            .saved(DaemonSettingsChoice::default())
+            .unwrap_or_default()
+            .wire();
+        // A file that cannot be read leaves what this window chose.
+        let settings = DaemonSettings {
+            history_bytes: saved.history_bytes.or(changed.history_bytes),
+            approval_wait_ms: saved.approval_wait_ms.or(changed.approval_wait_ms),
+        };
+        self.send(client, settings).await;
     }
 
     /// Sends only what changed since the last send.
