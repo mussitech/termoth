@@ -997,10 +997,13 @@ impl WorkspaceView {
     }
 
     fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
-        self.shared.resume.pane_closed(pane_id);
-        let before_blocking = self
-            .is_approval_surface_visible()
-            .then(|| self.shared.blocking_ask_order());
+        let before = self.shared.forget_pane(pane_id);
+        self.after_pane_forgotten(pane_id, &before);
+    }
+
+    /// The window's part of a terminal that is gone; `before` is the order of the blocking asks
+    /// while it was there.
+    fn after_pane_forgotten(&mut self, pane_id: PaneId, before: &[String]) {
         // A restarted terminal is still in the tree here, so the reconcile cannot tell.
         if self.win.agent_composer_target == Some(pane_id) {
             self.release_agent_composer_target();
@@ -1008,22 +1011,16 @@ impl WorkspaceView {
         if self
             .win
             .control_plane
-            .pane_closed(&mut self.shared.control_plane, pane_id)
+            .pane_gone(&self.shared.control_plane, pane_id)
         {
             self.win.expanded_timeline_events.clear();
-            self.shared
-                .daemon
-                .list_timeline(None, DEFAULT_TIMELINE_LIMIT);
         } else {
             self.prune_expanded_timeline_events();
         }
         self.reconcile_agent_composer_target();
-        self.shared.prune_truncated_ask_ids();
         self.prune_agent_view_expanded_ask();
-        self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
+        self.arm_asks_hub_action_guard_if_shifted(Some(before));
         let _ = self.sync_asks_hub_deny_reason_editing();
-        self.shared.waiting_seen_ms.remove(&pane_id);
-        self.shared.agent_bar.forget(pane_id);
     }
 
     fn sanitize_path(&self, raw: &str) -> String {

@@ -7,11 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Window};
+use gpui::{Context, Entity, Window};
 use termoth_daemon::AttachedPane;
-use termoth_protocol::{
-    MthopResumeOutcome, PaneId, PaneSummary, TerminalSize, TimelineEventSummary,
-};
+use termoth_protocol::{MthopResumeOutcome, PaneId, PaneSummary, TerminalSize};
+use termoth_ui::TerminalCanvas;
 use termoth_ui::layout::ClosePaneOutcome;
 
 use super::deny_field::DenyField;
@@ -30,6 +29,14 @@ pub(super) struct Connection {
     pub(super) pane_tags: Vec<(PaneId, u64)>,
     pub(super) daemon: DaemonStamp,
     pub(super) restarted: bool,
+}
+
+pub(super) struct DroppedPane {
+    pub(super) pane_id: PaneId,
+    /// Its runtime, already out of the shared state; the window that shows it drops its images.
+    pub(super) canvas: Option<Entity<TerminalCanvas>>,
+    /// The order of the blocking asks while it was there.
+    pub(super) before: Vec<String>,
 }
 
 pub(super) struct Spawned {
@@ -66,7 +73,7 @@ pub(super) enum WindowEffect {
     ReplaceGone(PaneId),
     ShowAttached(Box<AttachedPane>),
     /// The daemon closed this terminal.
-    DropPane(PaneId),
+    DropPane(Box<DroppedPane>),
     ShowOutput(PaneId),
     /// Output of a terminal with no runtime: one that has no place either is let go.
     DetachUnplaced(PaneId),
@@ -110,10 +117,7 @@ pub(super) enum WindowEffect {
         target: ExactTarget,
         reply: ExactReply,
     },
-    Timeline {
-        pane_filter: Option<PaneId>,
-        events: Vec<TimelineEventSummary>,
-    },
+    TimelineChanged,
     HookRows,
     /// A setting of the daemon was sent.
     ReadDaemonSettings,
@@ -139,7 +143,7 @@ impl WindowEffect {
             | Self::QuotaRead
             // Taken only by the card that asked for that ask.
             | Self::ShowExactCommand { .. }
-            | Self::Timeline { .. }
+            | Self::TimelineChanged
             | Self::HookRows
             | Self::Redraw => Audience::Every,
             // shortcut: one window builds the tree and takes new terminals; step 4b splits
@@ -195,6 +199,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         for effect in effects.drain(..) {
+            // Output changes nothing in a window that searches nothing, and costs it no walk
+            // of its tree.
+            if matches!(effect, WindowEffect::ShowOutput(_)) && !self.win.find_bar.open {
+                continue;
+            }
             // Asked for each effect: an earlier one may have moved the pane.
             if self.receives(effect.audience(), cx) {
                 self.apply_window_effect(effect, window, cx);
@@ -258,7 +267,7 @@ impl WorkspaceView {
             }
             WindowEffect::ReplaceGone(pane_id) => self.replace_gone(pane_id, cx),
             WindowEffect::ShowAttached(attached) => self.show_attached(&attached, window, cx),
-            WindowEffect::DropPane(pane_id) => self.drop_closed_pane(pane_id, window, cx),
+            WindowEffect::DropPane(dropped) => self.drop_closed_pane(&dropped, window, cx),
             WindowEffect::ShowOutput(pane_id) => {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
@@ -315,17 +324,7 @@ impl WorkspaceView {
             WindowEffect::ShowExactCommand { target, reply } => {
                 self.win.exact_view.apply(target, reply);
             }
-            WindowEffect::Timeline {
-                pane_filter,
-                events,
-            } => {
-                self.win.control_plane.apply_timeline(
-                    &mut self.shared.control_plane,
-                    pane_filter,
-                    events,
-                );
-                self.prune_expanded_timeline_events();
-            }
+            WindowEffect::TimelineChanged => self.prune_expanded_timeline_events(),
             WindowEffect::HookRows => self.refresh_hook_inspector_rows(),
             WindowEffect::ReadDaemonSettings => self.read_daemon_settings(cx),
             WindowEffect::Notice(notice) => self.win.notices.daemon_failed(notice),
@@ -556,17 +555,22 @@ impl WorkspaceView {
         self.find_pane_attached(pane_id, cx);
     }
 
-    fn drop_closed_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_closed_pane(
+        &mut self,
+        dropped: &DroppedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = dropped.pane_id;
         let prev_pane = self.win.workspace.active_pane();
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
-        if let Some(removed) = self.shared.panes.remove(&pane_id) {
-            removed
-                .canvas
-                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+        if let Some(canvas) = &dropped.canvas
+            && self.win.workspace.contains_pane(pane_id)
+        {
+            canvas.update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
-        self.shared.last_reported_sizes.remove(&pane_id);
         let close_outcome = self.win.workspace.close_pane(pane_id);
-        self.cleanup_closed_pane_control_plane(pane_id);
+        self.after_pane_forgotten(pane_id, &dropped.before);
         if let Ok(ClosePaneOutcome::Promoted {
             new_active_pane, ..
         }) = close_outcome
@@ -578,8 +582,6 @@ impl WorkspaceView {
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
-        self.shared.daemon.list_pane_pids();
-        self.autosave_layout();
     }
 
     fn show_resume_answer(

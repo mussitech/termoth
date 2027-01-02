@@ -9,9 +9,10 @@ use termoth_protocol::{PaneId, PaneStatus, PaneStatusUpdate};
 use termoth_ui::TerminalCanvas;
 
 use super::shared_state::SharedState;
-use super::window_effects::{Connection, ResumeAnswer, Spawned, WindowEffect};
+use super::window_effects::{Connection, DroppedPane, ResumeAnswer, Spawned, WindowEffect};
 use super::{DaemonNotice, daemon_error_notice, path_drop, quota, watch_path};
 use crate::chrome::footer::DaemonConnectionState;
+use crate::control_plane_state::DEFAULT_TIMELINE_LIMIT;
 use crate::control_plane_state::PaneAttentionState;
 use crate::runtime::{DaemonBuild, DaemonUiEvent};
 
@@ -285,7 +286,16 @@ impl SharedState {
                 if !self.daemon.is_accepted_generation(connection_generation) {
                     return;
                 }
-                effects.push(WindowEffect::DropPane(pane_id));
+                let before = self.forget_pane(pane_id);
+                let canvas = self.panes.remove(&pane_id).map(|entry| entry.canvas);
+                self.last_reported_sizes.remove(&pane_id);
+                self.daemon.list_pane_pids();
+                effects.push(WindowEffect::DropPane(Box::new(DroppedPane {
+                    pane_id,
+                    canvas,
+                    before,
+                })));
+                effects.push(WindowEffect::Autosave);
             }
             // The control plane refresh this notice triggers happens in the runtime.
             DaemonUiEvent::ClipboardWrite {
@@ -477,5 +487,19 @@ impl SharedState {
             monitor.clear_targets();
         }
         self.pane_pids = (None, Vec::new());
+    }
+
+    /// Takes out what is shared and hangs on a terminal that is gone or being replaced. Returns
+    /// the order of the blocking asks from before.
+    pub(super) fn forget_pane(&mut self, pane_id: PaneId) -> Vec<String> {
+        let before = self.blocking_ask_order();
+        self.resume.pane_closed(pane_id);
+        if self.control_plane.on_pane_closed(pane_id) {
+            self.daemon.list_timeline(None, DEFAULT_TIMELINE_LIMIT);
+        }
+        self.prune_truncated_ask_ids();
+        self.waiting_seen_ms.remove(&pane_id);
+        self.agent_bar.forget(pane_id);
+        before
     }
 }

@@ -198,10 +198,9 @@ impl SharedState {
                     ev.kind = self.sanitize_control_plane_text(&ev.kind, MAX_PROTOCOL_TAG_BYTES);
                     ev.summary = self.sanitize_control_plane_multiline(&ev.summary);
                 }
-                effects.push(WindowEffect::Timeline {
-                    pane_filter: pane_id,
-                    events,
-                });
+                if self.control_plane.apply_timeline_for(pane_id, events) {
+                    effects.push(WindowEffect::TimelineChanged);
+                }
             }
             DaemonUiEvent::HookHistorySnapshot {
                 update,
