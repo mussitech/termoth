@@ -44,11 +44,11 @@ pub use messages::{
     MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest, MthopForgetResult,
     MthopPeerLocated, MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, MthopQuota,
     MthopQuotaEntry, MthopQuotaWindow, MthopResumable, MthopResumeOutcome, MthopResumeRefusal,
-    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackStatus, PackSummary, PaneId,
-    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
-    TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackStatus,
+    PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait,
+    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR,
+    SHA256_HEX_LEN, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
+    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper, shows_another_place};
 pub use settings::{DAEMON_SETTINGS_MIN_MINOR, DaemonSettings};
@@ -1044,6 +1044,17 @@ mod tests {
         let reply = DaemonMessage::DaemonSettings(settings);
         assert_eq!(postcard::to_allocvec(&reply)?, [37, 1, 1, 0]);
         assert_eq!(DAEMON_SETTINGS_MIN_MINOR, 20);
+        let request = ClientMessage::ReadAgentStates;
+        assert_eq!(postcard::to_allocvec(&request)?, [44]);
+        let reply = DaemonMessage::AgentStates {
+            reports: Vec::new(),
+            waits: vec![PaneWait {
+                pane_id: PaneId(3),
+                since_ms: 7,
+            }],
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?, [38, 0, 1, 3, 7]);
+        assert_eq!(PANE_WAITS_MIN_MINOR, 21);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };

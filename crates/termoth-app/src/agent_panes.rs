@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use termoth_protocol::{AgentActivity, AgentReport, PaneId};
+use termoth_protocol::{AgentActivity, AgentReport, PaneId, PaneWait};
 use termoth_ui::{SessionBadgeKind, detect_session_badge};
 
 use crate::attention::{WaitReason, Waiting};
@@ -108,6 +108,8 @@ pub struct AgentPanes {
     panes: HashMap<PaneId, AgentPane>,
     /// Kept apart, so a report that arrives before the first process sample is not lost.
     reports: HashMap<PaneId, Report>,
+    /// When each terminal's wait began.
+    waits: HashMap<PaneId, u64>,
 }
 
 impl AgentPanes {
@@ -172,9 +174,27 @@ impl AgentPanes {
             .collect();
     }
 
+    /// Replaces the starts of the waits with the daemon's latest answer.
+    pub fn set_waits(&mut self, waits: &[PaneWait]) {
+        self.waits = waits
+            .iter()
+            .map(|wait| (wait.pane_id, wait.since_ms))
+            .collect();
+    }
+
+    /// The pane status no longer needs the person: unless the agent itself still does, the start
+    /// kept is of a wait that is over, and must not name the next one.
+    pub fn end_wait(&mut self, pane: PaneId) {
+        let own = self.reports.get(&pane).map(|report| report.reported);
+        if own != Some(Reported::Waiting) {
+            self.waits.remove(&pane);
+        }
+    }
+
     /// A new connection may be to a daemon that cannot say.
     pub fn forget_reports(&mut self) {
         self.reports.clear();
+        self.waits.clear();
     }
 
     /// Whether any terminal runs an agent, so whether reports are worth asking for.
@@ -186,6 +206,7 @@ impl AgentPanes {
     pub fn forget(&mut self, pane: PaneId) {
         self.panes.remove(&pane);
         self.reports.remove(&pane);
+        self.waits.remove(&pane);
     }
 
     #[must_use]
@@ -203,10 +224,7 @@ impl AgentPanes {
     /// tells one wait from another, so it counts also while the agent's start is not known.
     #[must_use]
     pub fn waiting_at(&self, pane: PaneId) -> Option<u64> {
-        self.reports
-            .get(&pane)
-            .filter(|report| report.reported == Reported::Waiting)
-            .map(|report| report.at_ms)
+        self.waits.get(&pane).copied()
     }
 
     fn report(&self, pane: PaneId) -> Option<&Report> {

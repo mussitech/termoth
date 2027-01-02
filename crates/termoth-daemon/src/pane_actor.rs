@@ -598,12 +598,11 @@ impl PaneHandle {
         }
     }
 
-    /// `None` from a pane that is gone, or whose program has not said.
-    pub(crate) fn activity(&self) -> Option<AgentActivity> {
-        self.turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .activity(std::time::Instant::now())
+    /// What the program says of its turn, `None` from a pane that is gone or whose program has
+    /// not said, and when the pane's wait for the person began, if it waits.
+    pub(crate) fn turn_state(&self) -> (Option<AgentActivity>, Option<u64>) {
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        (turn.activity(std::time::Instant::now()), turn.wait_since())
     }
 
     pub(crate) async fn close(&self, force: bool) -> Result<Option<i32>, DaemonError> {
@@ -1191,7 +1190,9 @@ impl PaneActor {
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pane_status(self.status == PaneStatus::NeedsYou, now_ms);
+            .pane_status(self.status == PaneStatus::NeedsYou, now_ms, || {
+                self.pty.foreground_group()
+            });
 
         for reply_bytes in outcome.write_pty_replies {
             if let Some(input) = &self.input

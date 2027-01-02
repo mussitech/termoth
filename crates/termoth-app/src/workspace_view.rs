@@ -4272,10 +4272,11 @@ impl WorkspaceView {
             }
             DaemonUiEvent::AgentReports {
                 reports,
+                waits,
                 connection_generation,
             } => {
                 if self.daemon.is_accepted_generation(connection_generation) {
-                    self.apply_agent_reports(&reports, cx);
+                    self.apply_agent_reports(&reports, &waits, cx);
                 }
             }
             DaemonUiEvent::PaneList {
@@ -5367,6 +5368,9 @@ impl WorkspaceView {
             status == PaneStatus::NeedsYou && self.pane_waiting(pane_id).is_none();
         let target_canvas = if let Some(entry) = self.panes.get_mut(&pane_id) {
             entry.status = status;
+            if status != PaneStatus::NeedsYou {
+                self.agent_bar.panes.end_wait(pane_id);
+            }
             if update.title.is_some() {
                 entry.title = update.title;
             }
