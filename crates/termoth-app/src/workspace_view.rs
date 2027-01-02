@@ -846,6 +846,7 @@ impl WorkspaceView {
             },
             win: WindowState {
                 focus_handle,
+                handle: None,
                 control_plane: ControlPlaneView::default(),
                 workspace: WorkspaceTree::new(),
                 daemon_restart_dialog: None,

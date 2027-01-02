@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{FocusHandle, ScrollHandle, SharedString, Subscription, Task};
+use gpui::{AnyWindowHandle, FocusHandle, ScrollHandle, SharedString, Subscription, Task};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
@@ -40,6 +40,8 @@ use crate::state_persist::SavedSwitch;
 /// One per window.
 pub(super) struct WindowState {
     pub(super) focus_handle: FocusHandle,
+    /// Where a click on a notification comes, once the window is drawn.
+    pub(super) handle: Option<AnyWindowHandle>,
     pub(super) workspace: WorkspaceTree,
     pub(super) control_plane: ControlPlaneView,
     pub(super) daemon_restart_dialog: Option<DaemonRestartDialog>,
