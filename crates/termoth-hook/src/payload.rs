@@ -1372,9 +1372,18 @@ fn prepare_reading(
             > 0
     });
     // The shell still runs what sanitizing removes from the text.
-    let whole_input = (extracted.command.is_none() && extracted.target_path.is_none())
-        .then(|| extracted.fallback_input.as_ref().map(Value::to_string))
-        .flatten();
+    // Each field shown as text is checked as received: JSON would have escaped what it hides.
+    let mut url_escaped = false;
+    let whole_input: Vec<String> = if extracted.command.is_some() || extracted.target_path.is_some()
+    {
+        Vec::new()
+    } else if let Some(fields) = prose_fields(&extracted, redactor) {
+        url_escaped = fields.iter().any(|field| field.escaped);
+        fields.iter().map(|field| field.raw.to_owned()).collect()
+    } else {
+        let json = extracted.fallback_input.as_ref().map(Value::to_string);
+        json.into_iter().collect()
+    };
     let removes_text = extracted
         .command
         .iter()
@@ -1385,10 +1394,10 @@ fn prepare_reading(
                 &extracted.tool_name,
                 &extracted.target_path,
                 &extracted.explicit_summary,
-                &whole_input,
             ]
             .into_iter()
-            .flatten(),
+            .flatten()
+            .chain(&whole_input),
         )
         .chain(&omissions.shown)
         .chain(&omissions.hidden)
@@ -1418,7 +1427,12 @@ fn prepare_reading(
         .iter()
         .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
         .any(|cmd| trim_drops_more_than_blanks(&cmd.unchanged_display().replace("\r\n", "\n")));
-    if shown_text || trimmed_away {
+    // A path is shown on one line, where a tab or a line break reads as a space.
+    let broken_path = extracted
+        .target_path
+        .as_deref()
+        .is_some_and(|path| path.contains(['\t', '\n']));
+    if shown_text || trimmed_away || url_escaped || broken_path {
         omissions.hidden_characters = true;
     }
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
@@ -3166,6 +3180,12 @@ fn build_summary(
     } else {
         HookDetailKind::Command
     };
+    let prose = prose_fields(extracted, redactor);
+    let url = prose
+        .as_ref()
+        .filter(|_| extracted.tool_name.as_deref() == Some("WebFetch"))
+        .and_then(|fields| fields.first())
+        .map(|field| field.shown.as_ref());
     let (head, subject, kind) = match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
@@ -3186,8 +3206,8 @@ fn build_summary(
             path,
             HookDetailKind::Unknown,
         ),
-        (Some(tool), None, None, None) => match web_fetch(extracted) {
-            Some((url, _)) => (Some(tool.to_owned()), url, HookDetailKind::Unknown),
+        (Some(tool), None, None, None) => match url {
+            Some(url) => (Some(tool.to_owned()), url, HookDetailKind::Unknown),
             None => (
                 Some(event.as_str().to_owned()),
                 tool,
@@ -3235,20 +3255,76 @@ fn quote_before_options(path: String, extracted: &ExtractedPayload) -> String {
     quoted
 }
 
-/// The URL and prompt of a `WebFetch` whose input holds nothing else, so that it reads as text
-/// rather than as JSON.
-fn web_fetch<'a>(extracted: &'a ExtractedPayload) -> Option<(&'a str, Option<&'a str>)> {
-    if extracted.tool_name.as_deref() != Some("WebFetch") {
+/// A field of a tool input that is shown as text rather than as JSON.
+struct Prose<'a> {
+    label: &'static str,
+    /// As received, which is what is checked for hidden and stripped characters.
+    raw: &'a str,
+    shown: Cow<'a, str>,
+    /// `shown` writes out a space or control character of `raw`.
+    escaped: bool,
+}
+
+/// The fields of a `WebFetch` or a plan whose input holds nothing else.
+fn prose_fields<'a>(
+    extracted: &'a ExtractedPayload,
+    redactor: &Redactor,
+) -> Option<Vec<Prose<'a>>> {
+    let (first, second, label) = match extracted.tool_name.as_deref()? {
+        "WebFetch" => ("url", "prompt", "prompt: "),
+        "ExitPlanMode" => ("plan", "planFilePath", "plan file: "),
+        _ => return None,
+    };
+    let input = extracted.fallback_input.as_ref()?.as_object()?;
+    let field = |label, raw: &'a str, shown: Cow<'a, str>| Prose {
+        label,
+        raw,
+        escaped: matches!(shown, Cow::Owned(_)),
+        shown,
+    };
+    let raw = input.get(first)?.as_str()?;
+    let shown = if first == "url" {
+        visible_url(raw, redactor)?
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let mut fields = vec![field("", raw, shown)];
+    if let Some(value) = input.get(second) {
+        let raw = value.as_str()?;
+        fields.push(field(label, raw, Cow::Borrowed(raw)));
+    }
+    if input.len() != fields.len() {
         return None;
     }
-    let input = extracted.fallback_input.as_ref()?.as_object()?;
-    let url = input.get("url")?.as_str()?;
-    let prompt = match input.get("prompt") {
-        Some(prompt) => Some(prompt.as_str()?),
-        None => None,
-    };
-    let all = 1 + usize::from(prompt.is_some());
-    (input.len() == all).then_some((url, prompt))
+    let lines: Vec<String> = fields
+        .iter()
+        .map(|field| format!("{}{}", field.label, field.shown))
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    joins_cleanly(redactor, &lines, "\n").then_some(fields)
+}
+
+/// `url` with every space and character that cannot be seen written as its escape. `None` when
+/// that could split a secret the redactor would otherwise find.
+fn visible_url<'a>(url: &'a str, redactor: &Redactor) -> Option<Cow<'a, str>> {
+    let breaks = |ch: char| ch.is_whitespace() || is_unsafe_invisible_or_control(ch);
+    let url = url.trim();
+    if !url.contains(breaks) {
+        return Some(Cow::Borrowed(url));
+    }
+    let joined: String = url.chars().filter(|&ch| !breaks(ch)).collect();
+    if redact_text(redactor, &joined) != joined {
+        return None;
+    }
+    let mut out = String::new();
+    for ch in url.chars() {
+        if breaks(ch) {
+            out.extend(ch.escape_unicode());
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(Cow::Owned(out))
 }
 
 /// The command text in two parts: what leads it, with its name if it can be left out, and the rest.
@@ -3270,10 +3346,13 @@ fn command_parts(
             (tool.map(|tool| (line(tool), "tool name")), line(path))
         }
         (None, None) => {
-            let input = web_fetch(extracted)
-                .map(|(url, prompt)| match prompt {
-                    Some(prompt) => format!("{url}\nprompt: {prompt}"),
-                    None => url.to_owned(),
+            let input = prose_fields(extracted, redactor)
+                .map(|fields| {
+                    let lines: Vec<String> = fields
+                        .iter()
+                        .map(|field| format!("{}{}", field.label, field.shown))
+                        .collect();
+                    lines.join("\n")
                 })
                 .or_else(|| extracted.fallback_input.as_ref().map(Value::to_string));
             let fallback = input
