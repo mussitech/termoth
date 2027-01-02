@@ -206,6 +206,10 @@ fn spot_of(window: &Window, cx: &App) -> Spot {
 }
 
 fn state_of(window: &Window) -> FrameState {
+    // X11 reports full screen here only, not in the bounds.
+    if window.is_fullscreen() {
+        return FrameState::Fullscreen;
+    }
     match window.window_bounds() {
         WindowBounds::Fullscreen(_) => FrameState::Fullscreen,
         WindowBounds::Maximized(_) => FrameState::Maximized,
