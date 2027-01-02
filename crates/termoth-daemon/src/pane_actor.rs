@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use termoth_protocol::{
-    AgentActivity, DaemonMessage, HookEventNotice, MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus,
-    PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
+    AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice,
+    MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -163,6 +164,15 @@ pub(crate) enum PaneCmd {
         input: MouseInput,
         reply: oneshot::Sender<()>,
     },
+    /// A search of the history. Dropping `reply` answers [`FindOutcome::Stopped`]; an engine error
+    /// is sent on it.
+    Find {
+        client_id: ClientId,
+        query: String,
+        case_sensitive: bool,
+        step: FindStep,
+        reply: FindReply,
+    },
     SetTitle {
         title: String,
         reply: oneshot::Sender<Result<(), DaemonError>>,
@@ -175,6 +185,8 @@ pub(crate) enum PaneCmd {
         reply: oneshot::Sender<Result<Option<i32>, DaemonError>>,
     },
 }
+
+type FindReply = oneshot::Sender<Result<FindOutcome, DaemonError>>;
 
 /// Handle stored in the daemon registry for interacting with a live [`PaneActor`].
 #[derive(Clone)]
@@ -358,6 +370,7 @@ impl PaneHandle {
             pending_mouse: Arc::clone(&pending_mouse),
             mouse,
             bottom_after_alt: false,
+            find: None,
         };
 
         tokio::spawn(actor.run());
@@ -482,6 +495,28 @@ impl PaneHandle {
         }
         self.scrolls.push(client_id, to);
         Ok(())
+    }
+
+    /// Asks for a search of the history. The receiver fails once it will not be answered.
+    pub(crate) async fn find(
+        &self,
+        client_id: ClientId,
+        query: String,
+        case_sensitive: bool,
+        step: FindStep,
+    ) -> Result<oneshot::Receiver<Result<FindOutcome, DaemonError>>, DaemonError> {
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::Find {
+                client_id,
+                query,
+                case_sensitive,
+                step,
+                reply,
+            })
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?;
+        Ok(answer)
     }
 
     /// Takes what `client_id` did with the mouse. Motion and the wheel only join those still on the
@@ -793,6 +828,8 @@ struct SubscriberState {
     /// The last frame was refused: the next one goes without images.
     text_only: bool,
     last_acked_seq: u64,
+    /// The selected match this client was last told of: only who searches has one.
+    sent_find: Option<FindMatch>,
 }
 
 impl SubscriberState {
@@ -806,6 +843,7 @@ impl SubscriberState {
             pending_kitty: None,
             text_only: false,
             last_acked_seq: initial_seq,
+            sent_find: None,
         }
     }
 
@@ -815,11 +853,13 @@ impl SubscriberState {
         self.pending_rows.clear();
     }
 
-    /// Clears what a frame that went took with it, and keeps what is still owed of the images.
+    /// Records the `mark` a frame that went carried, clears what it took with it, and keeps what
+    /// is still owed of the images.
     ///
     /// shortcut: after a frame without images that replaced a refused one, they wait for the next
     /// change of the screen; sending them at once could be refused again, without end.
-    fn frame_sent(&mut self, kitty: &KittyDelta) {
+    fn frame_sent(&mut self, kitty: &KittyDelta, mark: Option<FindMatch>) {
+        self.sent_find = mark;
         self.clear_rows();
         let text_only = std::mem::take(&mut self.text_only);
         let Some(pending) = &mut self.pending_kitty else {
@@ -835,8 +875,12 @@ impl SubscriberState {
     }
 
     /// Drops the rows of a frame that could not be sent; its images stay owed. `true` where a
-    /// whole frame without images is to take its place, which `retry` allows.
-    fn frame_refused(&mut self, retry: bool) -> bool {
+    /// whole frame without images is to take its place, which `retry` allows. With no retry the
+    /// `mark` is given up too, so that it alone asks for no further frame.
+    fn frame_refused(&mut self, retry: bool, mark: Option<FindMatch>) -> bool {
+        if !retry {
+            self.sent_find = mark;
+        }
         self.clear_rows();
         self.text_only = retry;
         retry
@@ -905,6 +949,14 @@ struct PaneActor {
     mouse: MouseReporter,
     /// The primary screen must return to the bottom once the alternate one closes.
     bottom_after_alt: bool,
+    /// The one search of the pane: its client, and the request still to answer. The engine holds
+    /// that client's search and its mark, and no copy is kept: [`Self::end_find`] drops both.
+    find: Option<FindJob>,
+}
+
+struct FindJob {
+    client_id: ClientId,
+    waiting: Option<(FindStep, FindReply)>,
 }
 
 /// An actor can be dropped without being closed: its runtime is shut down, or it panicked. The
@@ -956,6 +1008,7 @@ impl PaneActor {
             };
 
             let pointer_first = !std::mem::take(&mut pointer_last);
+            let finding = self.find.as_ref().is_some_and(|job| job.waiting.is_some());
 
             tokio::select! {
                 biased;
@@ -990,6 +1043,8 @@ impl PaneActor {
                                 self.handle_natural_eof().await;
                                 break;
                             }
+                            // Output that does not stop must not hold the search.
+                            self.find_slice();
                         }
                         Some(PtyBridgeEvent::Eof) | None => {
                             self.handle_natural_eof().await;
@@ -1023,6 +1078,9 @@ impl PaneActor {
                     self.handle_pointer(work);
                     pointer_last = true;
                 }
+
+                // Last, and one slice at a time: everything else goes first.
+                () = tokio::task::yield_now(), if finding => self.find_slice(),
             }
         }
 
@@ -1150,6 +1208,16 @@ impl PaneActor {
 
     fn handle_command(&mut self, cmd: PaneCmd) -> Option<PaneCmd> {
         match cmd {
+            PaneCmd::Find {
+                client_id,
+                query,
+                case_sensitive,
+                step,
+                reply,
+            } => {
+                self.handle_find(client_id, &query, case_sensitive, step, reply);
+                None
+            }
             PaneCmd::Attach {
                 req_id,
                 client_id,
@@ -1181,6 +1249,7 @@ impl PaneActor {
                 batch.deferred_cmd
             }
             PaneCmd::FrameAck { client_id, seq } => {
+                let mark = self.find_mark_of(client_id);
                 let should_flush = if let Some(sub) = self.subscribers.get_mut(&client_id) {
                     if let Some(in_flight) = sub.in_flight_seq {
                         if seq == in_flight {
@@ -1188,7 +1257,10 @@ impl PaneActor {
                             sub.in_flight_seq = None;
                             self.sync_hold_deadline.is_none()
                                 && self.post_resize_hold_deadline.is_none()
-                                && (sub.dirty || self.has_vt_dirty || self.force_full_next_render)
+                                && (sub.dirty
+                                    || sub.sent_find != mark
+                                    || self.has_vt_dirty
+                                    || self.force_full_next_render)
                         } else {
                             // Ignore stale, duplicate, or out-of-order FrameAck.
                             false
@@ -1270,8 +1342,14 @@ impl PaneActor {
             extracted_existing = true;
         }
 
+        let searches = self
+            .find
+            .as_ref()
+            .is_some_and(|job| job.client_id == client_id);
         let attach_res = (|| {
             let mut full_frame = self.vt.render_full_delta()?;
+            // Before the images are given their room, which the mark takes part of.
+            full_frame.find = full_frame.find.filter(|_| searches);
             let mut pending = PendingKittyState::default();
             pending.merge(&std::mem::take(&mut full_frame.kitty));
             full_frame.kitty = pending
@@ -1298,15 +1376,13 @@ impl PaneActor {
                 seq,
             };
             match outbound.try_send_message(req_id, attached_msg)? {
-                OutboundStatus::Sent => {
-                    Ok((seq, next_meta, key_mode, pending, payload.frame.kitty))
-                }
+                OutboundStatus::Sent => Ok((seq, next_meta, key_mode, pending, payload.frame)),
                 OutboundStatus::Full => Err(DaemonError::ClientBackpressure),
                 OutboundStatus::Closed => Err(DaemonError::Disconnected),
             }
         })();
 
-        let (seq, next_meta, key_mode, pending, sent_kitty) = match attach_res {
+        let (seq, next_meta, key_mode, pending, sent_frame) = match attach_res {
             Ok(ok) => ok,
             Err(err) => {
                 // If this failed attach already resized or extracted dirty rows for existing
@@ -1331,7 +1407,7 @@ impl PaneActor {
         let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
         let mut subscriber = SubscriberState::new(outbound, seq);
         subscriber.pending_kitty = Some(pending);
-        subscriber.frame_sent(&sent_kitty);
+        subscriber.frame_sent(&sent_frame.kitty, sent_frame.find);
         let owes_images = subscriber.dirty;
         self.subscribers.insert(client_id, subscriber);
 
@@ -1403,6 +1479,13 @@ impl PaneActor {
 
     /// A client that leaves lets go of the buttons it held.
     fn remove_subscriber(&mut self, client_id: ClientId) {
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|job| job.client_id == client_id)
+        {
+            self.end_find();
+        }
         self.subscribers.remove(&client_id);
         self.pending_mouse.take_from(client_id);
         if let Some(input) = &self.input {
@@ -1438,17 +1521,26 @@ impl PaneActor {
                 self.scroll_vt(ScrollTo::Rows(request.rows()));
             }
         }
+        self.viewport_may_have_moved(before.ok());
+    }
+
+    fn viewport_may_have_moved(&mut self, before: Option<ScrollPosition>) {
         let now = self.vt.scroll_position();
         self.scrolls.set_scrolled(
             now.as_ref()
                 .map_or(true, |position| position.offset_from_bottom > 0),
         );
-        if before.is_ok_and(|before| now.is_ok_and(|now| now == before)) {
+        if before.is_some_and(|before| now.is_ok_and(|now| now == before)) {
             return;
         }
         self.has_vt_dirty = true;
         self.last_activity = Instant::now();
         self.compressed_since_activity = false;
+        self.flush_if_ready();
+    }
+
+    /// Renders now unless output is held back or no client can take a frame.
+    fn flush_if_ready(&mut self) {
         if self.sync_hold_deadline.is_none()
             && self.post_resize_hold_deadline.is_none()
             && self
@@ -1457,6 +1549,96 @@ impl PaneActor {
                 .any(|sub| sub.in_flight_seq.is_none())
         {
             self.flush_render_deltas();
+        }
+    }
+
+    /// Takes the place of the search before, whose request is answered as stopped.
+    fn handle_find(
+        &mut self,
+        client_id: ClientId,
+        query: &str,
+        case_sensitive: bool,
+        step: FindStep,
+        reply: FindReply,
+    ) {
+        // Only who opened the search closes it.
+        let others = |job: &FindJob| job.client_id != client_id;
+        if query.is_empty() && self.find.as_ref().is_some_and(others) {
+            return;
+        }
+        // Nothing of another window's search, its query or selection, goes on in the new one.
+        if self.find.as_ref().is_some_and(others) {
+            self.end_find();
+        }
+        self.find = self.vt.find_start(query, case_sensitive).then(|| FindJob {
+            client_id,
+            waiting: Some((step, reply)),
+        });
+        // A window that searched until now loses the mark without waiting for the answer.
+        self.flush_if_ready();
+    }
+
+    fn end_find(&mut self) {
+        self.find = None;
+        self.vt.find_close();
+    }
+
+    /// The selected match and the one client that is to see it, read from the engine each time.
+    fn find_mark(&self) -> Option<(ClientId, FindMatch)> {
+        let job = self.find.as_ref()?;
+        match self.vt.find_mark() {
+            Ok(mark) => Some((job.client_id, mark?)),
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search mark error");
+                None
+            }
+        }
+    }
+
+    fn find_mark_of(&self, client_id: ClientId) -> Option<FindMatch> {
+        self.find_mark()
+            .filter(|(searcher, _)| *searcher == client_id)
+            .map(|(_, mark)| mark)
+    }
+
+    fn find_slice(&mut self) {
+        let Some(job) = &mut self.find else {
+            return;
+        };
+        if job.waiting.is_none() {
+            return;
+        }
+        let ready = self.vt.find_step();
+        // The history read may have been unpacked, and is packed again once the pane is idle.
+        self.last_activity = Instant::now();
+        self.compressed_since_activity = false;
+        if matches!(ready, Ok(false)) {
+            return;
+        }
+        let Some((step, reply)) = job.waiting.take() else {
+            return;
+        };
+        let searcher = job.client_id;
+        let before = self.vt.scroll_position().ok();
+        match ready.and_then(|_| self.vt.find_select(step)) {
+            Ok(outcome) => {
+                let _ = reply.send(Ok(outcome));
+                // The other screen has no history, and the primary one's place is kept.
+                if !self.vt.alt_screen_active().unwrap_or(true) {
+                    self.viewport_may_have_moved(before);
+                }
+                // The selected match may be another one on the same view, and an answered search
+                // always reaches its client, whatever it was told before.
+                if let Some(sub) = self.subscribers.get_mut(&searcher) {
+                    sub.dirty = true;
+                }
+                self.has_vt_dirty = true;
+                self.flush_if_ready();
+            }
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search error");
+                let _ = reply.send(Err(err.into()));
+            }
         }
     }
 
@@ -1554,7 +1736,8 @@ impl PaneActor {
                 self.has_vt_dirty = false;
                 self.force_full_next_render = false;
                 // Output under a scrolled viewport changes no visible row, only the position, and
-                // the end of a command only its code.
+                // the end of a command only its code. The selected match is compared for each
+                // client when it is sent.
                 let annotated = delta.scroll != self.last_frame_meta.scroll
                     || delta.exit_codes != self.last_frame_meta.exit_codes;
                 self.last_frame_meta.update_from(&delta);
@@ -1581,10 +1764,16 @@ impl PaneActor {
 
         self.extract_dirty_into_subscribers();
 
+        let chosen = self.find_mark();
         let mut closed_clients = Vec::new();
         let mut resync = false;
         for (&client_id, sub) in &mut self.subscribers {
-            if (!force_flush && sub.in_flight_seq.is_some()) || !sub.dirty {
+            let mark = chosen
+                .filter(|(searcher, _)| *searcher == client_id)
+                .map(|(_, mark)| mark);
+            if (!force_flush && sub.in_flight_seq.is_some())
+                || (!sub.dirty && sub.sent_find == mark)
+            {
                 continue;
             }
 
@@ -1609,6 +1798,7 @@ impl PaneActor {
                 kitty: KittyDelta::default(),
                 scroll: self.last_frame_meta.scroll,
                 exit_codes: self.last_frame_meta.exit_codes.clone(),
+                find: mark,
             };
             if !sub.text_only && sub.pending_kitty.is_some() {
                 let room = kitty_room(&frame_delta);
@@ -1619,7 +1809,7 @@ impl PaneActor {
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {
                 tracing::warn!(pane_id = %self.pane_id, client_id, "failed to encode RenderFrameDelta; clearing pending delta");
-                resync |= sub.frame_refused(retry_refused);
+                resync |= sub.frame_refused(retry_refused, mark);
                 if matches!(
                     sub.outbound.try_send_message(
                         0,
@@ -1659,7 +1849,7 @@ impl PaneActor {
             {
                 Ok(OutboundStatus::Sent) => {
                     sub.in_flight_seq = Some(seq);
-                    sub.frame_sent(&frame_delta.kitty);
+                    sub.frame_sent(&frame_delta.kitty, mark);
                 }
                 Ok(OutboundStatus::Full) => {
                     // Stalled client: leave pending rows intact and never block the pane actor.
@@ -1681,7 +1871,7 @@ impl PaneActor {
                         error = %err,
                         "failed to frame RenderDelta for client; clearing pending delta"
                     );
-                    resync |= sub.frame_refused(retry_refused);
+                    resync |= sub.frame_refused(retry_refused, mark);
                     if matches!(
                         sub.outbound.try_send_message(
                             0,
@@ -2442,5 +2632,65 @@ mod tests {
         assert!(bounded_rx.try_recv().is_ok());
         reply_coalesced_resizes(bounded.superseded_replies, bounded.latest_reply, Ok(()));
         assert!(matches!(first_rx.try_recv(), Ok(Ok(()))));
+    }
+
+    /// Both requests are queued before the actor runs, on the one thread of the test, so the first
+    /// is replaced before it reads a slice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_search_still_reading_is_stopped_by_the_next_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = StoreHandle::open(&crate::StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(
+            store.clone(),
+            Arc::clone(&redactor),
+            None,
+            Vec::new(),
+        )?);
+        let (exited_tx, _exited_rx) = mpsc::unbounded_channel();
+        let params = PaneSpawnParams {
+            pane_id: PaneId(1),
+            request: SpawnPaneRequest {
+                shell: Some("/bin/sh".to_owned()),
+                args: vec!["-c".to_owned(), "exec sleep 600".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+                size: TerminalSize {
+                    cols: 80,
+                    rows: 24,
+                    pixel_width: 800,
+                    pixel_height: 480,
+                },
+            },
+            cwd: None,
+            initial_title: None,
+            pane_config: PaneConfig::default(),
+            pty_grace_period_ms: FORCE_CLOSE_GRACE_MS,
+            idle_compress_after: Duration::from_secs(600),
+            dec2026_max_hold: Duration::from_secs(1),
+            max_subscribers: 1,
+            pane_slot_permit: Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?,
+            store,
+            control_plane,
+            redactor,
+            exited_tx,
+        };
+        let handle = PaneHandle::spawn(params, &PaneStarts::default()).await?;
+        let client: ClientId = 1;
+        let find = |query: &str| handle.find(client, query.to_owned(), true, FindStep::Nearest);
+
+        let first = find("first").await?;
+        let second = find("second").await?;
+        assert!(first.await.is_err());
+        assert!(matches!(second.await?, Ok(FindOutcome::Found { .. })));
+
+        let open = find("open").await?;
+        let closed = find("").await?;
+        assert!(open.await.is_err());
+        assert!(closed.await.is_err());
+
+        handle.close(true).await?;
+        Ok(())
     }
 }
