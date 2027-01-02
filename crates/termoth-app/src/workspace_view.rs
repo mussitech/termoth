@@ -84,7 +84,7 @@ use self::update_flow::UpdateFlow;
 use self::window_effects::{Connection, ResumeAnswer, Spawned, WindowEffect};
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
-use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _};
+use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _, WindowKey};
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -227,6 +227,8 @@ enum JumpTrigger {
 /// again when it is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PersonAt {
+    /// Another window is never where it was asked from.
+    window: WindowKey,
     surface: SurfaceMode,
     project: Option<ProjectId>,
     pane: Option<PaneId>,
@@ -612,6 +614,9 @@ impl WorkspaceView {
         });
         // With its window closed the view is gone before the app quits.
         cx.on_release(|this, cx| {
+            this.app
+                .model
+                .update(cx, |model, _| model.close_window(this.win.key));
             this.save_before_quit();
             for dismissed in this.take_back_notifications(cx) {
                 dismissed.detach();
@@ -627,6 +632,7 @@ impl WorkspaceView {
         let model = AppModel::shared(cx);
         cx.subscribe(&model, Self::on_model_event).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let key = model.update(cx, |model, _| model.open_window());
         let app = model.read(cx);
         let (git, git_snapshots) = (app.git(), app.git_snapshots());
         let (monitor, monitor_state) = (app.monitor(), app.monitor_state());
@@ -758,6 +764,7 @@ impl WorkspaceView {
                 _pid_poll_task: pid_poll_task,
             },
             win: WindowState {
+                key,
                 focus_handle,
                 handle: None,
                 control_plane: ControlPlaneView::default(),
@@ -827,7 +834,7 @@ impl WorkspaceView {
                 was_fullscreen: window.is_fullscreen() || window.is_simple_fullscreen(),
                 palette: PaletteState::default(),
                 find_bar: FindState::default(),
-                find_search: find::FindSearch::default(),
+                find_search: find::FindSearch::for_window(key),
                 inline_rename: None,
                 context_menu: None,
                 live_drag: None,
@@ -3208,6 +3215,7 @@ impl WorkspaceView {
 
     fn person_at(&self) -> PersonAt {
         PersonAt {
+            window: self.win.key,
             surface: self.win.control_plane.surface_mode,
             project: self.win.workspace.active_project_id(),
             pane: self.win.workspace.active_pane(),
@@ -3647,7 +3655,7 @@ impl WorkspaceView {
         self.win.peer_forget.fading = false;
         if self.shared.daemon.forget_mthop_sessions(plan.requests()) {
             self.win.peer_forget.report = None;
-            self.shared.forgetting = Some(plan);
+            self.shared.forgetting = Some((self.win.key, plan));
         } else {
             self.win.peer_forget.report = Some(ForgetReport::nothing_forgotten(
                 "Nothing was forgotten: the daemon is not connected.",
@@ -4264,7 +4272,7 @@ impl WorkspaceView {
                 });
                 // The footer shows the grid, also of a terminal that something covers.
                 if resized {
-                    effects.push(WindowEffect::Redraw);
+                    effects.push(WindowEffect::RedrawPane(pane_id));
                 }
                 self.shared.daemon.frame_ack(pane_id, seq);
                 effects.push(WindowEffect::ShowOutput(pane_id));
@@ -4405,12 +4413,12 @@ impl WorkspaceView {
                 }));
             }
             DaemonUiEvent::PaneText {
+                pane_id,
                 outcome,
                 connection_generation,
-                ..
             } => {
                 if self.shared.daemon.accept_connection(connection_generation) {
-                    effects.push(WindowEffect::CopyText(outcome));
+                    effects.push(WindowEffect::CopyText { pane_id, outcome });
                 }
             }
             DaemonUiEvent::HookEventNotice { .. } => {}
@@ -4518,6 +4526,7 @@ impl WorkspaceView {
                 self.shared.control_plane.mthop_can_forget = can_forget;
                 if self.observe_sessions() {
                     effects.push(WindowEffect::SessionsChanged);
+                    effects.push(WindowEffect::Autosave);
                 }
                 // The card follows the sessions as soon as they are known.
                 effects.push(WindowEffect::SeeQuestions);
@@ -4531,7 +4540,10 @@ impl WorkspaceView {
                     .daemon
                     .is_accepted_generation(connection_generation)
                 {
-                    effects.push(WindowEffect::ResumeSlow);
+                    let asker = self.shared.peer_resume.as_ref();
+                    effects.push(WindowEffect::ResumeSlow(
+                        asker.map(|pending| pending.asked.window),
+                    ));
                 }
             }
             DaemonUiEvent::MthopResumeFinished {
@@ -4567,8 +4579,10 @@ impl WorkspaceView {
                 }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
-                if let Some(plan) = self.shared.forgetting.take() {
-                    effects.push(WindowEffect::ForgetFinished(Box::new((plan, reply))));
+                if let Some((asker, plan)) = self.shared.forgetting.take() {
+                    effects.push(WindowEffect::ForgetFinished(Box::new((asker, plan, reply))));
+                    // Forgetting also deletes messages, which may have been open questions.
+                    self.shared.daemon.list_mthop_peers_and_asks();
                 }
             }
             DaemonUiEvent::TimelineSnapshot {
@@ -4695,7 +4709,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         // Terminal output is drawn by its own canvas. What else shows it asks for the window:
-        // [`WindowEffect::ShowOutput`], and a `Redraw` when the grid changes size.
+        // [`WindowEffect::ShowOutput`], and a `RedrawPane` when the grid changes size.
         let output = matches!(
             event,
             DaemonUiEvent::RenderDelta { .. } | DaemonUiEvent::KeyModeChanged { .. }
@@ -7519,7 +7533,11 @@ impl WorkspaceView {
             resuming: self.shared.peer_resume.map(|pending| pending.key),
             can_forget: self.shared.control_plane.mthop_can_forget,
             forget_age: self.win.forget_age.age,
-            forgetting: self.shared.forgetting.clone(),
+            forgetting: self
+                .shared
+                .forgetting
+                .as_ref()
+                .map(|(_, plan)| plan.clone()),
             peer_report: self.win.peer_forget.report.clone(),
             peer_report_fading: self.win.peer_forget.fading,
             peer_list_area: self.win.peer_list_area.clone(),
@@ -10376,6 +10394,7 @@ mod tests {
     #[test]
     fn a_resumed_tab_takes_the_focus_only_from_where_it_was_asked() {
         let asked = super::PersonAt {
+            window: super::WindowKey::default(),
             surface: super::SurfaceMode::AgentView,
             project: Some(super::ProjectId(1)),
             pane: Some(super::PaneId(1)),

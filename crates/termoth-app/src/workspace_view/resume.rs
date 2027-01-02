@@ -1204,13 +1204,12 @@ impl WorkspaceView {
         )
     }
 
-    /// Names the tabs after the sessions as now known, and saves them.
+    /// Names the tabs after the sessions as now known.
     pub(super) fn show_sessions(&mut self) {
         let panes: Vec<PaneId> = self.shared.panes.keys().copied().collect();
         for pane in panes {
             self.refresh_tab_metadata_for_pane(pane);
         }
-        self.autosave_layout();
     }
 
     /// The session a terminal was resumed with, which names it while it runs.

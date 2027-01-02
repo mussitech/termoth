@@ -13,6 +13,7 @@ use super::dismiss::DismissRequests;
 use super::notifications::Notifications;
 use super::resume::ResumeState;
 use super::{PaneEntry, PendingResume, QuestionText, quota};
+use crate::app_model::WindowKey;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::ControlPlaneState;
@@ -49,7 +50,7 @@ pub(super) struct SharedState {
     pub(super) resume_unheard: bool,
     pub(super) dismiss: DismissRequests,
     /// What the running request to forget sessions sent.
-    pub(super) forgetting: Option<ForgetPlan>,
+    pub(super) forgetting: Option<(WindowKey, ForgetPlan)>,
     /// When each waiting pane was seen to start waiting.
     pub(super) waiting_seen_ms: HashMap<PaneId, u64>,
     pub(super) agent_bar: AgentBar,

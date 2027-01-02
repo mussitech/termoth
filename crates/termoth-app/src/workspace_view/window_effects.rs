@@ -1,6 +1,7 @@
 //! What a daemon event asks of a window. The handler changes the shared state and lists these in
 //! order; [`WorkspaceView::apply_window_effects`] does them in the same turn, with the window.
-//! None is deferred: a later one is judged against what the earlier ones did.
+//! None is deferred: a later one is judged against what the earlier ones did. Each says which
+//! windows it is for: [`WindowEffect::audience`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -15,6 +16,7 @@ use termoth_ui::layout::ClosePaneOutcome;
 
 use super::deny_field::DenyField;
 use super::{DaemonNotice, PendingResume, STILL_RESUMING, Selection, WorkspaceView};
+use crate::app_model::{Audience, WindowKey};
 use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::{ControlPlaneView, Resolution, SurfaceMode};
 use crate::exact_view::{ExactReply, ExactTarget};
@@ -72,6 +74,8 @@ pub(super) enum WindowEffect {
     PaneMetadata(PaneId),
     /// Which terminal runs which session.
     SessionsChanged,
+    /// The layout changed by no action of a person.
+    Autosave,
     SpawnNextRecall,
     FindAnswered {
         ticket: u64,
@@ -89,15 +93,19 @@ pub(super) enum WindowEffect {
     /// The connection the quota sheet was opened on is gone.
     QuotaReset,
     QuotaRead,
-    ResumeSlow,
+    /// With the window that asked, if the resume is still pending.
+    ResumeSlow(Option<WindowKey>),
     ResumeAnswered(Box<ResumeAnswer>),
-    /// With what the request sent.
-    ForgetFinished(Box<(ForgetPlan, MthopForgetReply)>),
+    /// With the window that asked and what the request sent.
+    ForgetFinished(Box<(WindowKey, ForgetPlan, MthopForgetReply)>),
     WriteClipboard {
         pane_id: PaneId,
         text: String,
     },
-    CopyText(Result<Option<(String, bool)>, ()>),
+    CopyText {
+        pane_id: PaneId,
+        outcome: Result<Option<(String, bool)>, ()>,
+    },
     ShowExactCommand {
         target: ExactTarget,
         reply: ExactReply,
@@ -108,7 +116,54 @@ pub(super) enum WindowEffect {
     },
     HookRows,
     Notice(DaemonNotice),
+    /// The grid of one terminal changed size.
+    RedrawPane(PaneId),
     Redraw,
+}
+
+impl WindowEffect {
+    pub(super) fn audience(&self) -> Audience {
+        match self {
+            Self::ConnectionChanged { .. }
+            | Self::DropPane(_)
+            | Self::SessionsChanged
+            // Only the window whose search has the ticket takes it.
+            | Self::FindAnswered { .. }
+            | Self::AsksChanged { .. }
+            | Self::PaneAttention(None)
+            | Self::SeeQuestions
+            | Self::PeersRead
+            | Self::QuotaReset
+            | Self::QuotaRead
+            // Taken only by the card that asked for that ask.
+            | Self::ShowExactCommand { .. }
+            | Self::Timeline { .. }
+            | Self::HookRows
+            | Self::Redraw => Audience::Every,
+            // shortcut: one window builds the tree and takes new terminals; step 4b splits
+            // the saved tabs among the windows and tags each spawn with its window.
+            Self::Connected(_)
+            | Self::ListedPanes { .. }
+            | Self::OpenSpawned(_)
+            | Self::Autosave
+            | Self::SpawnNextRecall
+            | Self::Notice(_)
+            | Self::ResumeSlow(None) => Audience::First,
+            Self::ReplaceGone(pane_id)
+            | Self::ShowOutput(pane_id)
+            | Self::DetachUnplaced(pane_id)
+            | Self::PaneMetadata(pane_id)
+            | Self::PaneAttention(Some(pane_id))
+            | Self::WriteClipboard { pane_id, .. }
+            | Self::CopyText { pane_id, .. }
+            | Self::RedrawPane(pane_id) => Audience::Holder(*pane_id),
+            Self::ShowAttached(attached) => Audience::Holder(attached.pane_id),
+            Self::ResumeSlow(Some(asker)) => Audience::Asker(*asker),
+            // The answer also moves the queue of saved sessions on.
+            Self::ResumeAnswered(answer) => Audience::AskerOrFirst(answer.pending.asked.window),
+            Self::ForgetFinished(answer) => Audience::Asker(answer.0),
+        }
+    }
 }
 
 impl fmt::Debug for WindowEffect {
@@ -137,8 +192,22 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         for effect in effects.drain(..) {
-            self.apply_window_effect(effect, window, cx);
+            // Asked for each effect: an earlier one may have moved the pane.
+            if self.receives(effect.audience(), cx) {
+                self.apply_window_effect(effect, window, cx);
+            }
         }
+    }
+
+    fn receives(&self, audience: Audience, cx: &Context<Self>) -> bool {
+        let key = self.win.key;
+        // shortcut: a window knows only its own tree; step 4b asks the model for the holder.
+        let holder = |pane_id| self.win.workspace.contains_pane(pane_id).then_some(key);
+        self.app
+            .model
+            .read(cx)
+            .windows()
+            .receives(key, audience, holder)
     }
 
     fn apply_window_effect(
@@ -197,6 +266,7 @@ impl WorkspaceView {
             }
             WindowEffect::PaneMetadata(pane_id) => self.refresh_tab_metadata_for_pane(pane_id),
             WindowEffect::SessionsChanged => self.show_sessions(),
+            WindowEffect::Autosave => self.autosave_layout(),
             WindowEffect::SpawnNextRecall => self.spawn_next_recall(cx),
             WindowEffect::FindAnswered { ticket, reply } => self.find_answered(ticket, reply, cx),
             WindowEffect::AsksChanged { before, resolved } => {
@@ -220,7 +290,7 @@ impl WorkspaceView {
             WindowEffect::PeersRead => self.expire_peer_notice(cx),
             WindowEffect::QuotaReset => self.reset_quota_sheet(),
             WindowEffect::QuotaRead => self.follow_quota(),
-            WindowEffect::ResumeSlow => {
+            WindowEffect::ResumeSlow(_) => {
                 // Said where the account was chosen, with that sheet open.
                 if !self.win.quota.say_slow(STILL_RESUMING) {
                     if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
@@ -232,13 +302,13 @@ impl WorkspaceView {
             }
             WindowEffect::ResumeAnswered(answer) => self.show_resume_answer(*answer, window, cx),
             WindowEffect::ForgetFinished(answer) => {
-                let (plan, reply) = *answer;
+                let (_, plan, reply) = *answer;
                 self.show_forget_report(plan, &reply, window, cx);
             }
             WindowEffect::WriteClipboard { pane_id, text } => {
                 self.apply_clipboard_write(pane_id, text, window, cx);
             }
-            WindowEffect::CopyText(outcome) => self.apply_pane_text(outcome, cx),
+            WindowEffect::CopyText { outcome, .. } => self.apply_pane_text(outcome, cx),
             WindowEffect::ShowExactCommand { target, reply } => {
                 self.win.exact_view.apply(target, reply);
             }
@@ -255,7 +325,7 @@ impl WorkspaceView {
             }
             WindowEffect::HookRows => self.refresh_hook_inspector_rows(),
             WindowEffect::Notice(notice) => self.win.notices.daemon_failed(notice),
-            WindowEffect::Redraw => cx.notify(),
+            WindowEffect::RedrawPane(_) | WindowEffect::Redraw => cx.notify(),
         }
     }
 
@@ -551,8 +621,6 @@ impl WorkspaceView {
             .leaves_by_itself()
             .then(|| self.dismiss_peer_report_later(window, cx));
         self.win.peer_forget.report = Some(report);
-        // Forgetting also deletes messages, which may have been open questions.
-        self.shared.daemon.list_mthop_peers_and_asks();
     }
 }
 
