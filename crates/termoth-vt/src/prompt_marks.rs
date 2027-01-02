@@ -6,10 +6,11 @@
 use crate::types::{PromptExitCode, SemanticEventKind, SemanticPromptKind};
 use core::ptr;
 use termoth_vt_sys::{
-    GHOSTTY_POINT_TAG_ACTIVE, GHOSTTY_POINT_TAG_VIEWPORT, GHOSTTY_SUCCESS, GhosttyGridRef,
-    GhosttyPoint, GhosttyPointCoordinate, GhosttyPointTag, GhosttyPointValue, GhosttyTerminal,
-    GhosttyTrackedGridRef, ghostty_terminal_grid_ref, ghostty_terminal_grid_ref_track,
-    ghostty_tracked_grid_ref_free, ghostty_tracked_grid_ref_snapshot,
+    GHOSTTY_POINT_TAG_ACTIVE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT,
+    GHOSTTY_SUCCESS, GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointTag,
+    GhosttyPointValue, GhosttyTerminal, GhosttyTrackedGridRef, ghostty_terminal_grid_ref,
+    ghostty_terminal_grid_ref_track, ghostty_tracked_grid_ref_free, ghostty_tracked_grid_ref_point,
+    ghostty_tracked_grid_ref_snapshot,
 };
 
 /// Most recent prompts followed. The terminal visits every reference for each row it reflows.
@@ -19,28 +20,69 @@ const MAX_PROMPT_MARKS: usize = 256;
 type RowAddress = (*mut core::ffi::c_void, u16);
 
 fn first_cell(tag: GhosttyPointTag, y: u32) -> GhosttyPoint {
+    cell(tag, 0, y)
+}
+
+fn cell(tag: GhosttyPointTag, x: u16, y: u32) -> GhosttyPoint {
     GhosttyPoint {
         tag,
         value: GhosttyPointValue {
-            coordinate: GhosttyPointCoordinate { x: 0, y },
+            coordinate: GhosttyPointCoordinate { x, y },
         },
     }
 }
 
 /// An owned tracked reference; null when the terminal could not create one.
-struct TrackedRow(GhosttyTrackedGridRef);
+pub(crate) struct TrackedRow(GhosttyTrackedGridRef);
 
 impl TrackedRow {
     /// # Safety
     /// `terminal` must be live. Allowed inside a terminal callback, which may not write to the
     /// terminal but may read and track it.
     unsafe fn at_active_row(terminal: GhosttyTerminal, y: u16) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::at(terminal, GHOSTTY_POINT_TAG_ACTIVE, u32::from(y)) }
+    }
+
+    /// # Safety
+    /// As [`TrackedRow::at_active_row`].
+    pub(crate) unsafe fn at(terminal: GhosttyTerminal, tag: GhosttyPointTag, y: u32) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::at_cell(terminal, tag, 0, y) }
+    }
+
+    /// As [`TrackedRow::at`], on the cell in column `x`: the terminal moves it with its text,
+    /// also when a new width breaks the lines elsewhere.
+    ///
+    /// # Safety
+    /// As [`TrackedRow::at_active_row`].
+    pub(crate) unsafe fn at_cell(
+        terminal: GhosttyTerminal,
+        tag: GhosttyPointTag,
+        x: u16,
+        y: u32,
+    ) -> Self {
         let mut raw: GhosttyTrackedGridRef = ptr::null_mut();
-        let point = first_cell(GHOSTTY_POINT_TAG_ACTIVE, u32::from(y));
+        let point = cell(tag, x, y);
         // SAFETY: `terminal` is live; on failure `raw` stays or is set to null, which every
         // tracked reference function accepts.
         let _ = unsafe { ghostty_terminal_grid_ref_track(terminal, point, &raw mut raw) };
         Self(raw)
+    }
+
+    /// Where the row is now, counted from the oldest retained one; `None` once it is gone.
+    pub(crate) fn screen_row(&self) -> Option<u32> {
+        self.screen_cell().map(|(_, row)| row)
+    }
+
+    /// The column and row where the cell is now, as [`TrackedRow::screen_row`] counts rows.
+    pub(crate) fn screen_cell(&self) -> Option<(u16, u32)> {
+        let mut at = GhosttyPointCoordinate::default();
+        // SAFETY: the handle is owned and not freed.
+        let res = unsafe {
+            ghostty_tracked_grid_ref_point(self.0, GHOSTTY_POINT_TAG_SCREEN, &raw mut at)
+        };
+        (res == GHOSTTY_SUCCESS).then_some((at.x, at.y))
     }
 
     /// `None` once the row was erased or discarded.

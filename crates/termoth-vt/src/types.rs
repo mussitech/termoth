@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use termoth_protocol::FindMatch;
 use termoth_vt_sys::{GHOSTTY_FORMATTER_EXTRAS_DEFAULT, GhosttyColorRgb};
 
 /// Terminal grid size in cells along with per-cell pixel geometry.
@@ -250,6 +251,10 @@ pub struct RenderFrameDelta {
     /// has no known result. Travels like `scroll`.
     #[serde(skip)]
     pub exit_codes: Vec<PromptExitCode>,
+    /// Where the match selected by the pane's search is in this frame, on rows counted as
+    /// `scroll` counts them. Only for who searches. Travels like `scroll`.
+    #[serde(skip)]
+    pub find: Option<FindMatch>,
 }
 
 /// Owned snapshot of one logical screen row (scrollback or active area).

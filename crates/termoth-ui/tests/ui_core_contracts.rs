@@ -494,6 +494,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
         },
         scroll: None,
         exit_codes: Vec::new(),
+        find: None,
     };
     viewport.apply_delta(&seed)?;
 
@@ -540,6 +541,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
         },
         scroll: None,
         exit_codes: Vec::new(),
+        find: None,
     };
     viewport.apply_delta(&hostile_kitty)?;
     assert_eq!(viewport.cached_kitty_bytes(), 16);
@@ -563,6 +565,7 @@ fn viewport_and_shaper_security_bounds_contract() -> Result<(), Box<dyn Error>> 
         kitty: KittyDelta::default(),
         scroll: None,
         exit_codes: Vec::new(),
+        find: None,
     })?;
     assert!(viewport.retained_text_bytes() <= MAX_VIEWPORT_TEXT_BYTES);
 
@@ -820,6 +823,7 @@ fn osc8_hyperlink_sanitizer_security_contract() -> Result<(), Box<dyn Error>> {
         kitty: KittyDelta::default(),
         scroll: None,
         exit_codes: Vec::new(),
+        find: None,
     })?;
     assert_eq!(
         link_at(&viewport, 0, 2).map(|link| link.target),
@@ -1015,6 +1019,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         kitty: KittyDelta::default(),
         scroll: None,
         exit_codes: Vec::new(),
+        find: None,
     })?;
 
     // Reverse drag (head < anchor) normalizes cleanly and trims per-line trailing spaces.
@@ -1133,6 +1138,7 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         kitty: KittyDelta::default(),
         scroll: None,
         exit_codes: Vec::new(),
+        find: None,
     })?;
     search.set_query("a", true);
     search.recompute(&dense);

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{AnyElement, Context, Task, WeakEntity, Window};
+use gpui::{AnyElement, Bounds, Context, Pixels, Task, WeakEntity, Window};
 use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSummary};
 use termoth_ui::TermothTheme;
 
@@ -20,23 +20,43 @@ use crate::mthop_notice::{Asked, Place, QuestionNotices, Why};
 /// Keeps the card under the Agent View's own header buttons.
 const AGENT_VIEW_HEADER_PX: f32 = 48.0;
 
+/// What a corner hides, from the least to the most worth keeping in sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hides {
+    Nothing,
+    TypedLine,
+    FindBar,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct MthopNotice {
     pub(super) questions: QuestionNotices,
     /// `None` until a card is first drawn.
     corner: Option<Corner>,
+    /// Where the last frame with a card painted the terminal.
+    painted: Option<Painted>,
     /// Draws the frame the time in view is due at; dropping it cancels.
     wake: Option<(Instant, Task<()>)>,
 }
 
-/// Which corner the card is in. It moves at most once, whatever the program does with the
-/// cursor.
+/// Which corner the card is in. Once chosen it moves at most once, whatever the program does
+/// with the cursor.
 #[derive(Debug, Clone, Copy)]
 struct Corner {
-    /// Which card it was chosen for.
+    /// Which card it is for.
     card: u64,
     bottom: bool,
+    /// Chosen on a settled layout. Until then it is only where the card is drawn meanwhile.
+    chosen: bool,
     moved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Painted {
+    /// The workspace, beside the sidebar.
+    area: Bounds<Pixels>,
+    pane: Option<PaneId>,
+    canvas: Option<Bounds<Pixels>>,
 }
 
 impl WorkspaceView {
@@ -81,7 +101,7 @@ impl WorkspaceView {
     }
 
     /// For each frame, and only there, before the card is built: counts the time in view, and
-    /// keeps the card's corner off the line the cursor is on and off the find bar.
+    /// gives a new card a corner to be drawn in until [`Self::settle_mthop_notice`] chooses.
     pub(super) fn place_mthop_notice(
         &mut self,
         theme: &TermothTheme,
@@ -91,29 +111,75 @@ impl WorkspaceView {
         self.count_mthop_view(window);
         if self.mthop_notice.questions.is_empty() {
             self.mthop_notice.corner = None;
+            self.mthop_notice.painted = None;
             return;
         }
         let card = self.mthop_notice.questions.card();
-        let corner = self
+        if self
             .mthop_notice
             .corner
-            .filter(|corner| corner.card == card);
-        let bottom = corner.is_some_and(|corner| corner.bottom);
-        if corner.is_some_and(|corner| corner.moved)
-            || !self.mthop_notice_covers(bottom, theme, window, cx)
+            .is_none_or(|corner| corner.card != card)
         {
-            self.mthop_notice.corner = Some(corner.unwrap_or(Corner {
+            let hides = |bottom| self.mthop_notice_hides(bottom, theme, window, cx);
+            self.mthop_notice.corner = Some(Corner {
                 card,
-                bottom,
+                bottom: hides(true) < hides(false),
+                chosen: false,
                 moved: false,
-            }));
+            });
+        }
+    }
+
+    /// After each paint of the workspace: chooses the card's corner, or moves it, only when
+    /// the terminal is where it was the frame before. The find bar and the typed line are
+    /// placed from the paint before, so right after a change of layout they can be where
+    /// neither ever was.
+    pub(super) fn settle_mthop_notice(
+        &mut self,
+        area: Bounds<Pixels>,
+        theme: &TermothTheme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let Some(mut corner) = self.mthop_notice.corner else {
+            return;
+        };
+        let pane = self.workspace.active_pane();
+        let canvas = pane
+            .and_then(|pane_id| self.panes.get(&pane_id))
+            .and_then(|pane| pane.canvas.read(cx).painted_bounds());
+        let painted = Painted { area, pane, canvas };
+        if self.mthop_notice.painted.replace(painted) != Some(painted) {
+            // One more frame, to see whether this one stays.
+            window.request_animation_frame();
             return;
         }
-        self.mthop_notice.corner = Some(Corner {
-            card,
-            bottom: !bottom,
-            moved: corner.is_some(),
-        });
+        // A sliding sidebar has not arrived, even where two frames agree. It draws its own.
+        let sidebar = if self.sidebar_open {
+            f32::from(theme.geometry.sidebar_width)
+        } else {
+            0.0
+        };
+        let settled_width = f32::from(window.viewport_size().width) - sidebar;
+        if (f32::from(area.size.width) - settled_width).abs() >= 1.0 || corner.moved {
+            return;
+        }
+        let hides = |bottom| self.mthop_notice_hides(bottom, theme, window, cx);
+        let bottom = if !corner.chosen {
+            hides(true) < hides(false)
+        } else if hides(!corner.bottom) < hides(corner.bottom) {
+            // A move to a corner that is no better would only use up the one move.
+            !corner.bottom
+        } else {
+            return;
+        };
+        if bottom != corner.bottom {
+            window.request_animation_frame();
+        }
+        corner.moved = corner.chosen;
+        corner.chosen = true;
+        corner.bottom = bottom;
+        self.mthop_notice.corner = Some(corner);
     }
 
     /// For the frame that builds the rows of Pending Asks.
@@ -146,33 +212,55 @@ impl WorkspaceView {
         });
     }
 
-    /// Whether the card in that corner would cover what is being typed or searched. Only the
-    /// terminal has either.
-    fn mthop_notice_covers(
+    /// What the card in that corner would cover. Only the terminal has anything to keep clear.
+    fn mthop_notice_hides(
         &self,
         bottom: bool,
         theme: &TermothTheme,
         window: &Window,
         cx: &Context<Self>,
-    ) -> bool {
+    ) -> Hides {
         if !matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {
-            return false;
-        }
-        if !bottom && self.find_bar.open {
-            return true;
+            return Hides::Nothing;
         }
         let (left, width) = mthop_notice_span(window);
         let top = mthop_notice_top(bottom, true, theme, window);
-        self.workspace
+        let under_card = |area: Bounds<Pixels>| {
+            f32::from(area.top()) < top + MTHOP_NOTICE_HEIGHT_PX
+                && f32::from(area.bottom()) > top
+                && f32::from(area.left()) < left + width
+                && f32::from(area.right()) > left
+        };
+        if self.find_bar_area(cx).is_some_and(under_card) {
+            return Hides::FindBar;
+        }
+        let line = self
+            .workspace
             .active_pane()
             .and_then(|pane_id| self.panes.get(&pane_id))
-            .and_then(|pane| pane.canvas.read(cx).cursor_line())
-            .is_some_and(|line| {
-                f32::from(line.top()) < top + MTHOP_NOTICE_HEIGHT_PX
-                    && f32::from(line.bottom()) > top
-                    && f32::from(line.left()) < left + width
-                    && f32::from(line.right()) > left
-            })
+            .and_then(|pane| pane.canvas.read(cx).cursor_line());
+        if line.is_some_and(under_card) {
+            Hides::TypedLine
+        } else {
+            Hides::Nothing
+        }
+    }
+
+    /// Where the find bar is drawn, in the window.
+    fn find_bar_area(&self, cx: &Context<Self>) -> Option<Bounds<Pixels>> {
+        if !self.find_bar.open {
+            return None;
+        }
+        let area = self.find_bar.position.drawn_area()?;
+        let corner = match self.workspace.active_pane() {
+            Some(pane_id) => {
+                let canvas = self.panes.get(&pane_id)?.canvas.read(cx);
+                canvas.painted_bounds()?.origin
+            }
+            // With no terminal, the bar is at the corner of the workspace.
+            None => self.mthop_notice.painted?.area.origin,
+        };
+        Some(Bounds::new(corner + area.origin, area.size))
     }
 
     /// Where the session asked is in the peer list.
