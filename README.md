@@ -10,7 +10,7 @@ No step here puts `termoth` or `termoth-hook` on your `PATH`: where this README 
 
 On Windows, Termoth cannot resume or forget [mthop](https://www.npmjs.com/package/mthop) sessions yet.
 
-- **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down. Drag the sidebar edge, or the edge of the Agent View roster, to set its width.
+- **Terminal, splits, tabs and workspaces.** Workspaces and tabs live in the sidebar, and a tab can be split right or down. Drag the edge of the sidebar, of the Agent View roster or of the Settings menu to set its width.
 - **Scroll history.** The wheel, the trackpad and `Shift+PageUp`, `PageDown`, `Home` or `End` move through a terminal's past output. The daemon holds the history in memory, up to 32 MiB per terminal. In a full-screen program the wheel sends arrow keys instead.
 - **Links.** Hold `⌘` (macOS) or `Ctrl` (Linux, Windows) and click an `http`, `https` or `mailto` link to open it. Hovering shows where it leads.
 - **Mouse in programs.** A program that asks for the mouse gets clicks, drags, motion and the wheel. Hold `Shift` to select text instead; outside a full-screen program, `Shift` and the wheel scroll the history.
