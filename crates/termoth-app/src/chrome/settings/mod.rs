@@ -6,8 +6,12 @@
 pub mod about;
 mod agents;
 mod controls;
+mod dropdown;
 pub mod entry;
 pub mod keyboard;
+mod levels;
+pub(crate) mod nav;
+pub(crate) mod preview;
 pub mod registry;
 pub(crate) mod row;
 mod screen;
@@ -93,6 +97,8 @@ pub struct RowState {
     pub highlighted: Option<usize>,
     /// Present while the value differs from the default.
     pub reset: Option<SettingsCommand>,
+    /// Said instead of the setting's sentence, where the value changes what to say.
+    pub note: Option<SharedString>,
     /// A second line under the sentence.
     pub info: Option<SharedString>,
     /// A warning drawn over the sentence.
@@ -101,8 +107,12 @@ pub struct RowState {
     pub problem: Option<SharedString>,
     /// A list that is still being filled.
     pub loading: Option<SharedString>,
-    /// Rows a list is tall.
-    pub list_rows: usize,
+    /// A read-only value that has a state: a dot beside it says whether it is the good one.
+    pub healthy: Option<bool>,
+    /// Its list is open.
+    pub open: bool,
+    /// Its control just changed, for the how-manyth time: it moves once.
+    pub moved: Option<u32>,
     /// Scroll position of a list.
     pub list_scroll: Option<ScrollHandle>,
 }
@@ -125,7 +135,7 @@ pub struct AboutModel {
 pub struct SettingsScreenModel {
     pub open_generation: u64,
     pub animate_enter: bool,
-    /// The sections take a row on top instead of a column.
+    /// The menu shows icons only, and the search sits on top of the page.
     pub compact: bool,
     pub section: SettingsSection,
     pub query: SharedString,
@@ -140,17 +150,24 @@ pub struct SettingsScreenModel {
     pub about: AboutModel,
     /// Scroll position of the section.
     pub scroll: ScrollHandle,
-    /// The row of sections of a narrow window.
-    pub sections_scroll: ScrollHandle,
+    /// The section the menu's highlight slides from.
+    pub slid_from: Option<SettingsSection>,
+    /// Scroll position of the menu.
+    pub nav_scroll: ScrollHandle,
+    /// The page is too narrow for the approval cards side by side.
+    pub stack_levels: bool,
+    /// A row is narrower than its widest segmented control, which then takes a second line.
+    pub wrap_segments: bool,
+    pub preview: preview::TerminalSample,
 }
 
 /// Callbacks from the screen into the view.
 pub struct SettingsActions {
-    /// Closes the Settings tab.
-    pub on_close: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
     pub on_jump: UiCallback<SettingsHit>,
     pub on_command: UiCallback<SettingsCommand>,
+    /// Opens the list of a setting, or closes the open one.
+    pub on_list: UiCallback<Option<SettingId>>,
     pub on_search: UiAction,
     pub on_copy_hook_command: UiAction,
     pub on_refresh_hooks: UiAction,

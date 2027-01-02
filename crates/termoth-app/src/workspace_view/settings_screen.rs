@@ -12,6 +12,8 @@ use crate::chrome::is_disallowed_ui_char;
 use crate::chrome::palette::PaletteCommand;
 use crate::chrome::settings::entry::SettingsTab;
 use crate::chrome::settings::keyboard::shortcut_groups;
+use crate::chrome::settings::nav;
+use crate::chrome::settings::preview::TerminalSample;
 use crate::chrome::settings::registry::{SETTINGS, Setting, matches_query};
 use crate::chrome::settings::{
     AboutModel, AttentionCommand, SettingId, SettingKind, SettingsActions, SettingsCommand,
@@ -21,24 +23,34 @@ use crate::chrome::settings::{
 use crate::control_plane_state::DEFAULT_HOOK_EVENTS_LIMIT;
 
 const MAX_QUERY_CHARS: usize = 60;
-/// Under this width the sections go above the page instead of beside it.
-const COMPACT_BELOW: f32 = 600.0;
+/// Under this width the menu shows icons only.
+const COMPACT_BELOW: f32 = 760.0;
+/// Below this, the menu and the page's padding leave no room for three approval cards.
+const STACK_LEVELS_BELOW: f32 = 860.0;
+/// Below this, the longest segmented control does not fit on one line.
+const WRAP_SEGMENTS_BELOW: f32 = 560.0;
 
 /// What the screen holds while its tab is open; the section is kept in the control plane.
 #[derive(Default)]
 pub(super) struct SettingsScreen {
     /// The row the keyboard is on; `None` while it is on the sections and the search.
     pub(super) focus: Option<SettingId>,
-    /// The choice the arrows are on in the focused row of choices.
+    /// The choice the arrows are on in the focused row of choices or list.
     pub(super) option_cursor: Option<usize>,
+    /// The setting whose list is open.
+    pub(super) open_list: Option<SettingId>,
+    /// The control that last changed, and how many changes there were.
+    moved: Option<(SettingId, u32)>,
     pub(super) query: String,
     /// The search result the keyboard is on.
     pub(super) cursor: usize,
     pub(super) scroll: ScrollHandle,
-    /// The row of sections of a narrow window.
-    sections: ScrollHandle,
-    /// The section and width it was last brought to, so that the wheel is not undone.
-    sections_shown: Cell<Option<(SettingsSection, u32)>>,
+    /// The menu, in a window too short for all of it.
+    nav_scroll: ScrollHandle,
+    /// The section the menu's highlight slides from.
+    slid_from: Option<SettingsSection>,
+    /// The section the menu was last brought to, so that the wheel is not undone.
+    sections_shown: Cell<Option<(SettingsSection, bool)>>,
     generation: u64,
     pub(super) animate: bool,
     /// The sidebar has yet to bring its Settings row into view.
@@ -56,6 +68,10 @@ impl SettingsScreen {
         }
         self.generation = self.generation.wrapping_add(1);
         self.animate = animate;
+        // Nothing is still moving or open in a screen that was away.
+        self.open_list = None;
+        self.moved = None;
+        self.slid_from = None;
     }
 
     pub(super) fn clear_search(&mut self) {
@@ -76,6 +92,8 @@ impl SettingsScreen {
         }
         self.query.push_str(&added);
         self.focus = None;
+        self.open_list = None;
+        self.slid_from = None;
         self.cursor = 0;
         self.scroll = ScrollHandle::new();
     }
@@ -222,7 +240,11 @@ impl WorkspaceView {
         self.win.settings.clear_search();
         self.win.settings.focus = None;
         self.win.settings.option_cursor = None;
+        self.win.settings.open_list = None;
+        self.win.settings.moved = None;
         self.win.settings.scroll = ScrollHandle::new();
+        let shown = self.win.control_plane.settings_section;
+        self.win.settings.slid_from = (shown != section).then_some(shown);
         let active_before = self.win.control_plane.is_control_plane_active();
         self.win.control_plane.settings_section = section;
         self.enter_settings_section(active_before, true, cx);
@@ -272,6 +294,20 @@ impl WorkspaceView {
         }
     }
 
+    /// Opens the list of `open`, at its chosen line, or closes the open one.
+    pub(super) fn show_list(&mut self, open: Option<SettingId>, cx: &Context<Self>) {
+        self.win.settings.open_list = open;
+        self.win.settings.option_cursor = None;
+        let Some(setting) = open.and_then(|id| SETTINGS.iter().find(|s| s.id == id)) else {
+            return;
+        };
+        self.win.settings.focus = open;
+        let state = self.setting_state(setting, cx);
+        if let (Some(list), Some(at)) = (&state.list_scroll, state.selected) {
+            list.scroll_to_item(at);
+        }
+    }
+
     /// A click on a switch or a radio gives its row the keyboard.
     fn focus_clicked_row(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
         let clicked = rows_of(self.win.control_plane.settings_section)
@@ -292,6 +328,7 @@ impl WorkspaceView {
         command: SettingsCommand,
         cx: &mut Context<Self>,
     ) {
+        self.note_flip(&command, cx);
         match command {
             SettingsCommand::Font(command) => self.run_font_command(command, cx),
             SettingsCommand::NewTerminal(command) => self.run_new_terminal_command(command, cx),
@@ -317,6 +354,22 @@ impl WorkspaceView {
             }
         }
         cx.notify();
+    }
+
+    /// A switch about to change moves its thumb; one that was only drawn does not.
+    fn note_flip(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
+        let flipped = rows_of(self.win.control_plane.settings_section)
+            .filter(|setting| setting.kind == SettingKind::Switch)
+            .find(|setting| {
+                let state = self.setting_state(setting, cx);
+                state.options.iter().enumerate().any(|(at, option)| {
+                    state.selected != Some(at) && option.command.as_ref() == Some(command)
+                })
+            });
+        if let Some(setting) = flipped {
+            let times = self.win.settings.moved.map_or(0, |(_, times)| times);
+            self.win.settings.moved = Some((setting.id, times.wrapping_add(1)));
+        }
     }
 
     /// Tries again what could not be saved.
@@ -421,13 +474,29 @@ impl WorkspaceView {
             open_generation: self.win.settings.generation,
             animate_enter: self.win.settings.animate,
             compact: content_width < COMPACT_BELOW,
+            stack_levels: content_width < STACK_LEVELS_BELOW,
+            wrap_segments: content_width < WRAP_SEGMENTS_BELOW,
+            preview: TerminalSample {
+                family: self.win.terminal_font.family.clone(),
+                size: f32::from(self.win.terminal_font.saved.choice.size()),
+            },
             section,
             query: self.win.settings.query.clone().into(),
             hits: search(&self.win.settings.query),
             cursor: self.win.settings.cursor,
             focus: self.win.settings.focus,
             rows: rows_of(section)
-                .map(|setting| (setting, self.setting_state(setting, cx)))
+                .map(|setting| {
+                    let mut state = self.setting_state(setting, cx);
+                    state.open = self.win.settings.open_list == Some(setting.id);
+                    state.moved = self
+                        .win
+                        .settings
+                        .moved
+                        .filter(|&(id, _)| id == setting.id)
+                        .map(|(_, times)| times);
+                    (setting, state)
+                })
                 .collect(),
             hook_events: if section == SettingsSection::Agents {
                 self.settings_hook_events(cx)
@@ -445,7 +514,8 @@ impl WorkspaceView {
                 update_checking: updates.is_checking(),
             },
             scroll: self.win.settings.scroll.clone(),
-            sections_scroll: self.win.settings.sections.clone(),
+            slid_from: self.win.settings.slid_from,
+            nav_scroll: self.win.settings.nav_scroll.clone(),
         }
     }
 
@@ -479,21 +549,11 @@ impl WorkspaceView {
         &self,
         theme: &TermothTheme,
         content_width: f32,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let view: WeakEntity<Self> = cx.weak_entity();
         let actions = SettingsActions {
-            on_close: {
-                let view = view.clone();
-                Rc::new(move |window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        // The terminal shows under the pointer: a second click is not for it.
-                        this.win.swallow_repeat_clicks = true;
-                        this.close_settings_tab(window, cx);
-                        cx.notify();
-                    });
-                })
-            },
             on_select_section: {
                 let view = view.clone();
                 Rc::new(move |section, _, cx| {
@@ -512,11 +572,21 @@ impl WorkspaceView {
                     });
                 })
             },
+            on_list: {
+                let view = view.clone();
+                Rc::new(move |open, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.show_list(open, cx);
+                        cx.notify();
+                    });
+                })
+            },
             on_command: {
                 let view = view.clone();
                 Rc::new(move |command, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.win.settings.option_cursor = None;
+                        this.win.settings.open_list = None;
                         this.focus_clicked_row(&command, cx);
                         this.run_settings_command(command, cx);
                     });
@@ -586,19 +656,23 @@ impl WorkspaceView {
                 })
             },
         };
-        self.show_chosen_section(content_width);
+        self.show_chosen_section(content_width, window);
         render_settings_screen(theme, &self.settings_model(content_width, cx), &actions)
     }
 
-    /// Keeps the chosen section of a narrow window in view.
-    fn show_chosen_section(&self, content_width: f32) {
+    /// Keeps the chosen section in view in a menu too short for all of them.
+    fn show_chosen_section(&self, content_width: f32, window: &Window) {
         let section = self.win.control_plane.settings_section;
-        let shown = (content_width < COMPACT_BELOW).then(|| (section, content_width.to_bits()));
-        if self.win.settings.sections_shown.replace(shown) != shown
-            && shown.is_some()
-            && let Some(at) = SettingsSection::listed().position(|other| other == section)
-        {
-            self.win.settings.sections.scroll_to_item(at);
+        let compact = content_width < COMPACT_BELOW;
+        let shown = &self.win.settings.sections_shown;
+        if shown.get() == Some((section, compact)) {
+            return;
+        }
+        if nav::bring_into_view(&self.win.settings.nav_scroll, section, compact) {
+            shown.set(Some((section, compact)));
+        } else {
+            // The menu is measured by this frame; the next one can scroll it.
+            window.request_animation_frame();
         }
     }
 }

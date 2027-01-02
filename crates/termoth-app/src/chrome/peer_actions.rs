@@ -72,7 +72,7 @@ impl ForgetAge {
             Self::Day => "1 day",
             Self::Week => "7 days",
             Self::Month => "30 days",
-            Self::Any => "Any time",
+            Self::Any => "Any age",
         }
     }
 

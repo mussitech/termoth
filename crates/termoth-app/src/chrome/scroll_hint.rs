@@ -100,43 +100,6 @@ pub fn scroll_fade(scroll: &ScrollHandle, surface: Hsla, bottom_radius: Pixels) 
     .into_any_element()
 }
 
-/// [`scroll_fade`] for an area that scrolls sideways.
-pub fn scroll_fade_x(scroll: &ScrollHandle, surface: Hsla) -> AnyElement {
-    let scroll = scroll.clone();
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let slack = px(0.5);
-            let max = scroll.max_offset().x;
-            let scrolled = -scroll.offset().x;
-            let depth = px(FADE_DEPTH_PX);
-            let strip = size(depth, bounds.size.height);
-            let clear = surface.alpha(0.0);
-            // 90 degrees runs from the left.
-            let mut paint = |left: Pixels, from: Hsla, to: Hsla| {
-                let area = Bounds::new(point(left, bounds.origin.y), strip);
-                let shade = linear_gradient(
-                    90.0,
-                    linear_color_stop(from, 0.0),
-                    linear_color_stop(to, 1.0),
-                );
-                window.paint_quad(fill(area, shade));
-            };
-            if scrolled > slack {
-                paint(bounds.origin.x, surface, clear);
-            }
-            if max - scrolled > slack {
-                paint(bounds.origin.x + bounds.size.width - depth, clear, surface);
-            }
-        },
-    )
-    .absolute()
-    .top(px(0.0))
-    .left(px(0.0))
-    .size_full()
-    .into_any_element()
-}
-
 /// Scrolls the area as `key` asks. Other keys do nothing.
 pub fn scroll_by_key(scroll: &ScrollHandle, key: &str) {
     let max = scroll.max_offset().y;

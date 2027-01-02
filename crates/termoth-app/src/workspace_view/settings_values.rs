@@ -17,16 +17,15 @@ use crate::chrome::settings::registry::Setting;
 use crate::chrome::settings::{
     AttentionCommand, RowState, SettingId, SettingOption, SettingsCommand,
 };
-use crate::chrome::{collapse_home_prefix, current_home_dir, is_disallowed_ui_char};
+use crate::chrome::{
+    collapse_home_prefix, current_home_dir, format_text_size_shortcut, is_disallowed_ui_char,
+};
 use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
 use crate::new_terminals::{NewTerminalCommand, ShellChoice, StartFolder};
 use crate::reduced_motion::MotionChoice;
 use crate::state_persist::{Choice, default_ui_state_path};
 use crate::system::Permission;
 use crate::terminal_font::{FontCommand, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE};
-
-/// How many lines a list shows at most.
-const LIST_ROWS: usize = 5;
 
 const UNSAVED: &str = "Could not save. Holds in this window; trying again.";
 const NOWHERE: &str = "No folder to save to. Lasts until you quit.";
@@ -109,6 +108,14 @@ fn state_folder() -> SharedString {
         )
 }
 
+/// A state that depends on the daemon being there.
+fn status(daemon: &DaemonConnectionState, value: &'static str) -> RowState {
+    RowState {
+        healthy: Some(matches!(daemon, DaemonConnectionState::Connected)),
+        ..only(value)
+    }
+}
+
 impl WorkspaceView {
     fn unsaved(&self, choice: Choice) -> Option<SharedString> {
         match &self.ui_state_saver {
@@ -133,14 +140,18 @@ impl WorkspaceView {
                     .map(SharedString::from),
                 ..on_off(self.update_checks_enabled(cx), SettingsCommand::Updates)
             },
-            SettingId::DaemonConnection => only(match shared.daemon_state {
-                DaemonConnectionState::Connected if shared.daemon_embedded => "Embedded",
-                DaemonConnectionState::Connected => "Connected",
-                DaemonConnectionState::Connecting => "Connecting",
-                DaemonConnectionState::Reconnecting => "Reconnecting",
-                DaemonConnectionState::Disconnected => "Disconnected",
-            }),
-            SettingId::ShellIntegration | SettingId::AgentEnv => only(
+            SettingId::DaemonConnection => status(
+                &shared.daemon_state,
+                match shared.daemon_state {
+                    DaemonConnectionState::Connected if shared.daemon_embedded => "Embedded",
+                    DaemonConnectionState::Connected => "Connected",
+                    DaemonConnectionState::Connecting => "Connecting",
+                    DaemonConnectionState::Reconnecting => "Reconnecting",
+                    DaemonConnectionState::Disconnected => "Disconnected",
+                },
+            ),
+            SettingId::ShellIntegration | SettingId::AgentEnv => status(
+                &shared.daemon_state,
                 if matches!(shared.daemon_state, DaemonConnectionState::Connected) {
                     "Active"
                 } else {
@@ -154,9 +165,9 @@ impl WorkspaceView {
                 let model = self.app.model.read(cx);
                 let mib = model.daemon_settings().history();
                 RowState {
-                    info: Some(
+                    note: Some(
                         format!(
-                            "About {} lines at 80 columns, up to {mib} MB of memory.",
+                            "About {} lines per new terminal, up to {mib} MB.",
                             history_lines(mib)
                         )
                         .into(),
@@ -199,11 +210,6 @@ impl WorkspaceView {
                 let model = self.app.model.read(cx);
                 let now = model.daemon_settings().approval_wait();
                 RowState {
-                    info: Some(
-                        "For hooks with no --timeout-ms. An agent's own time limit can end it \
-                         sooner; Antigravity waits 25 s at most."
-                            .into(),
-                    ),
                     ..self.daemon_state_of(
                         one_of(&APPROVAL_WAITS, now, wait_label, |secs| {
                             SettingsCommand::Daemon(DaemonSettingsCommand::ApprovalWait(secs))
@@ -306,7 +312,6 @@ impl WorkspaceView {
                 .map(|at| at + 1),
         };
         RowState {
-            list_rows: options.len().min(LIST_ROWS),
             list_scroll: Some(rows.scroll.clone()),
             warning: missing.map(|path| {
                 format!(
@@ -348,8 +353,6 @@ impl WorkspaceView {
                 format!("{missing} is not installed. Using {MONO_FONT_FAMILY}.").into()
             }),
             problem: self.unsaved(Choice::FontFamily),
-            // The list keeps this height while it loads, so that nothing moves.
-            list_rows: LIST_ROWS,
             list_scroll: Some(font.scroll.clone()),
             ..RowState::default()
         }
@@ -367,6 +370,14 @@ impl WorkspaceView {
             ..SettingOption::shown(label)
         };
         RowState {
+            note: Some(
+                format!(
+                    "In pixels. {} and {} change it anywhere.",
+                    format_text_size_shortcut("+"),
+                    format_text_size_shortcut("−")
+                )
+                .into(),
+            ),
             options: vec![
                 step("−", FontCommand::Smaller, size > MIN_TERMINAL_TEXT_SIZE),
                 SettingOption::shown(format!("{size}px")),
@@ -381,21 +392,22 @@ impl WorkspaceView {
     fn motion_state(&self) -> RowState {
         let system = self.win.reduced_motion.system;
         let shown = MotionChoice::shown(self.win.reduced_motion.saved.choice, system);
-        let info = match (shown, system) {
-            (MotionChoice::System, Some(true)) => Some("Follows the system, where it is on."),
-            (MotionChoice::System, _) => Some("Follows the system, where it is off."),
-            (_, Some(_)) => Some("Chosen here, whatever the system says."),
-            (_, None) => None,
+        let note = match (shown, system) {
+            (MotionChoice::System, Some(true)) => {
+                Some("Turns off animations. The system setting is on.")
+            }
+            (MotionChoice::System, _) => Some("Turns off animations. The system setting is off."),
+            _ => None,
         };
         RowState {
-            info: info.map(SharedString::from),
+            note: note.map(SharedString::from),
             problem: self.unsaved(Choice::ReducedMotion),
             ..one_of(
                 MotionChoice::options(system),
                 shown,
                 |choice| {
                     match choice {
-                        MotionChoice::System => "System",
+                        MotionChoice::System => "Follow the system",
                         MotionChoice::On => "On",
                         MotionChoice::Off => "Off",
                     }

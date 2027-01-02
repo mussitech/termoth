@@ -1,14 +1,11 @@
 //! The segmented control: a recessed track of options, one of them on.
 
-use std::rc::Rc;
-
 use gpui::{
-    Div, ElementId, InteractiveElement, MouseButton, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, px,
+    Div, ElementId, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div, px,
 };
 use termoth_ui::TermothTheme;
 
-use crate::chrome::{UiCallback, caption_font, chrome_hairline, srgb};
+use crate::chrome::{caption_font, chrome_hairline, srgb};
 
 /// The track the segments sit in; its border shows keyboard focus.
 pub(crate) fn segmented_track(theme: &TermothTheme, focused: bool) -> Div {
@@ -59,28 +56,4 @@ pub(crate) fn segment(
         el.text_color(theme.colors.apagado)
             .hover(move |s| s.text_color(hover_fg))
     }
-}
-
-/// A track of one segment per `(title, on, command)`; a press asks for its command.
-pub(crate) fn segmented_choices<C: Clone + 'static>(
-    theme: &TermothTheme,
-    focused: bool,
-    id: &'static str,
-    choices: impl IntoIterator<Item = (SharedString, bool, C)>,
-    on_command: &UiCallback<C>,
-) -> Div {
-    choices.into_iter().enumerate().fold(
-        segmented_track(theme, focused),
-        |track, (index, (title, active, command))| {
-            let on_command = Rc::clone(on_command);
-            track.child(
-                segment(theme, (id, index), title, active)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_command(command.clone(), window, cx);
-                    }),
-            )
-        },
-    )
 }

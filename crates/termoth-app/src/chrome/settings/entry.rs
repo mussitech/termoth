@@ -8,7 +8,7 @@ use gpui::{
     point, px,
 };
 use termoth_theme::WorkspaceColor;
-use termoth_ui::TermothTheme;
+use termoth_ui::{TermothTheme, icon};
 
 use super::SettingsSection;
 use crate::chrome::accordion::Accordion;
@@ -21,7 +21,7 @@ use crate::chrome::tab_row::{
     tab_middle_column, tab_right_slot, tab_row_frame, tab_row_surface, tab_title,
 };
 use crate::chrome::{
-    UiAction, format_primary_shortcut, quiet_glyph_badge, workspace_active_muted,
+    UiAction, format_primary_shortcut, quiet_icon_badge, workspace_active_muted,
     workspace_active_surface, workspace_hover_surface, workspace_muted,
 };
 
@@ -166,7 +166,7 @@ fn row(theme: &TermothTheme, actions: &SidebarActions) -> impl IntoElement {
     let row = tab_row_frame("sidebar-settings-tab", TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT)
         .group(HOVER_GROUP)
         .child(tab_content(
-            quiet_glyph_badge(theme, "\u{f013}", ring, 22.0, ink),
+            quiet_icon_badge(theme, icon::GENERAL, ring, 22.0, ink),
             middle,
             Some(right_slot),
         ));
