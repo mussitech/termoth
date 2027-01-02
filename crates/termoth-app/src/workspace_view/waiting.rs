@@ -19,15 +19,7 @@ use crate::control_plane_state::SurfaceMode;
 impl WorkspaceView {
     /// [`Self::pane_waiting`], or a wait known only from what the agent reports.
     pub(super) fn pane_needs_you(&self, pane_id: PaneId, cx: &App) -> Option<Waiting> {
-        let shared = self.shared.read(cx);
-        shared.pane_waiting(pane_id).or_else(|| {
-            let reported = self.agent_kind(pane_id, cx).is_some()
-                && shared.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
-            reported.then_some(Waiting {
-                reason: WaitReason::Attention,
-                since_ms: None,
-            })
-        })
+        self.shared.read(cx).pane_needs_you(pane_id)
     }
 
     /// The wait a pending ask makes, leaving out the pane status, which a task inside an agent
@@ -164,6 +156,18 @@ impl WorkspaceView {
 }
 
 impl SharedState {
+    /// [`Self::pane_waiting`], or a wait known only from what the agent reports.
+    pub(super) fn pane_needs_you(&self, pane_id: PaneId) -> Option<Waiting> {
+        self.pane_waiting(pane_id).or_else(|| {
+            let reported = self.agent_kind(pane_id).is_some()
+                && self.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
+            reported.then_some(Waiting {
+                reason: WaitReason::Attention,
+                since_ms: None,
+            })
+        })
+    }
+
     /// Whether and why `pane_id` waits for the person, for any surface that shows it.
     #[must_use]
     pub(super) fn pane_waiting(&self, pane_id: PaneId) -> Option<Waiting> {

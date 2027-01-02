@@ -20,15 +20,31 @@ pub(crate) struct SettingsLink {
     changed: StdMutex<DaemonSettings>,
     /// Whether the daemon last told takes them; `None` before any was.
     takes: StdMutex<Option<bool>>,
-    /// What the newest connection's daemon says it is on.
-    level_in_force: StdMutex<ApprovalLevelInForce>,
-    /// Whether that daemon is too old to have levels.
-    no_levels: StdMutex<bool>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
-    /// The newest connection of each bridge: its generation, and the address of its client.
-    newest: StdMutex<HashMap<u64, (u64, usize)>>,
+    /// Who is connected and what was heard from them, checked and written under one lock.
+    seats: StdMutex<Seats>,
     bridges: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct Seats {
+    /// The newest connection of each open bridge: its generation, and the address of its client.
+    newest: HashMap<u64, (u64, usize)>,
+    /// Some bridge has connected.
+    connected: bool,
+    /// What the newest connection's daemon says it is on.
+    level_in_force: ApprovalLevelInForce,
+    /// Whether that daemon is too old to have levels.
+    no_levels: bool,
+}
+
+impl Seats {
+    /// Whether `client` is still the connection of some bridge, or none was made yet.
+    fn is_current(&self, client: &DaemonClient) -> bool {
+        let address = std::ptr::from_ref(client).addr();
+        !self.connected || self.newest.values().any(|(_, current)| *current == address)
+    }
 }
 
 impl SettingsLink {
@@ -74,34 +90,37 @@ impl SettingsLink {
     }
 
     pub(crate) fn level_in_force(&self) -> Option<ApprovalLevel> {
-        lock(&self.level_in_force).get()
+        lock(&self.seats).level_in_force.get()
     }
 
     pub(crate) fn daemon_has_no_levels(&self) -> bool {
-        *lock(&self.no_levels)
+        lock(&self.seats).no_levels
     }
 
     /// A name for one bridge, whose connections are counted apart from every other's.
     pub(crate) fn add_bridge(&self) -> u64 {
-        self.bridges.fetch_add(1, Ordering::Relaxed)
+        let seat = self.bridges.fetch_add(1, Ordering::Relaxed);
+        lock(&self.seats).newest.insert(seat, (0, 0));
+        seat
     }
 
-    /// Whether `client` is still the connection of some bridge, or none was made yet.
-    fn is_current(&self, client: &DaemonClient) -> bool {
-        let newest = lock(&self.newest);
-        let address = std::ptr::from_ref(client).addr();
-        newest.is_empty() || newest.values().any(|(_, current)| *current == address)
+    /// The bridge is closed: no connection of it says anything more.
+    pub(crate) fn remove_bridge(&self, bridge: u64) {
+        lock(&self.seats).newest.remove(&bridge);
     }
 
     /// Says which client a bridge is connected with now, so that an older one of it no longer
     /// says what is in force.
     pub(crate) fn connected(&self, bridge: u64, generation: u64, client: &DaemonClient) {
-        let mut newest = lock(&self.newest);
-        let current = newest.entry(bridge).or_default();
+        let mut seats = lock(&self.seats);
+        let Some(current) = seats.newest.get_mut(&bridge) else {
+            return;
+        };
         if generation >= current.0 {
             *current = (generation, std::ptr::from_ref(client).addr());
-            *lock(&self.level_in_force) = client.approval_level_in_force();
-            *lock(&self.no_levels) = false;
+            seats.connected = true;
+            seats.level_in_force = client.approval_level_in_force();
+            seats.no_levels = false;
         }
     }
 
@@ -146,15 +165,16 @@ impl SettingsLink {
                 (false, true)
             }
         };
+        let mut seats = lock(&self.seats);
         // A retry of a replaced connection says nothing about the new one.
-        if !self.is_current(client) {
+        if !seats.is_current(client) {
             return false;
         }
         // Another bridge may have connected since: what this one was told is the later word.
         if !no_levels && !failed {
-            *lock(&self.level_in_force) = client.approval_level_in_force();
+            seats.level_in_force = client.approval_level_in_force();
         }
-        *lock(&self.no_levels) = no_levels;
+        seats.no_levels = no_levels;
         failed
     }
 
