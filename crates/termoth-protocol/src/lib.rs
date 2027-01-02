@@ -18,7 +18,7 @@ mod settings;
 
 pub use approval_policy::{
     APPROVAL_POLICY_MIN_MINOR, ApprovalDecider, ApprovalDecisionRecord, ApprovalLevel,
-    ApprovalPolicyRequest,
+    ApprovalPolicyRequest, AskContext, FileEdit,
 };
 pub use exact::{
     EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
@@ -691,6 +691,7 @@ mod tests {
         let request = ClientRequest {
             exact: None,
             message: submit.clone(),
+            context: None,
             hook_detail: Some(HookDetail {
                 kind: HookDetailKind::Command,
                 tool: Some("Bash".to_owned()),

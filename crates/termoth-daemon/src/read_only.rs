@@ -23,18 +23,32 @@ const SHELLS: [&str; 6] = ["bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zs
 /// substitution, redirection, chaining, glob or line break.
 const PUNCTUATION: &str = "_./=:,@+-~";
 
-/// Whether the call of `tool` runs exactly one command that is known to change nothing.
-pub(crate) fn is_read_only(tool: &str, exact: &ExactCommand, classifier: &RiskClassifier) -> bool {
+/// What a harmless command names, to be looked up on disk from the folder it runs in.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShellReads {
+    /// Words that may be paths. One that exists must lead to an open place of the project.
+    pub(crate) paths: Vec<String>,
+    /// Each must be an existing open file of the project, as the command prints what is in it.
+    pub(crate) files: Vec<String>,
+}
+
+/// What the call of `tool` reads, `None` unless it runs exactly one command that is known to
+/// change nothing.
+pub(crate) fn read_only(
+    tool: &str,
+    exact: &ExactCommand,
+    classifier: &RiskClassifier,
+) -> Option<ShellReads> {
     if !SHELL_TOOLS.contains(&tool) || !exact.is_complete() {
-        return false;
+        return None;
     }
     let [part] = exact.parts.as_slice() else {
-        return false;
+        return None;
     };
     if !COMMAND_FIELDS.contains(&part.field.as_str()) {
-        return false;
+        return None;
     }
-    words_of(part).is_some_and(|words| harmless(&words, classifier))
+    harmless(&words_of(part)?, classifier)
 }
 
 /// The words the command runs with, `None` unless they are plain.
@@ -87,7 +101,36 @@ enum Operands {
     Paths,
 }
 
-fn harmless(words: &[&str], classifier: &RiskClassifier) -> bool {
+/// Whether git would print what is in files: a patch, or a file of a revision.
+fn prints_content(words: &[&str]) -> bool {
+    const SUMMARIES: [&str; 5] = [
+        "--stat",
+        "--name-only",
+        "--name-status",
+        "--shortstat",
+        "--numstat",
+    ];
+    let summarised = || words.iter().any(|word| SUMMARIES.contains(word));
+    match words {
+        ["git", "log", rest @ ..] => rest.iter().take_while(|word| **word != "--").any(|word| {
+            *word == "--patch"
+                || word
+                    .strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('p'))
+        }),
+        ["git", "diff", ..] => !summarised(),
+        // `rev:path` names the one thing it prints, and is held to `is_open_path`.
+        ["git", "show", rest @ ..] => {
+            let mut named = rest.iter().filter(|word| !word.starts_with('-')).peekable();
+            !summarised()
+                && (named.peek().is_none()
+                    || named.any(|word| word.starts_with(':') || !word.contains(':')))
+        }
+        _ => false,
+    }
+}
+
+fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
     let (rest, options, operands) = match words {
         ["pwd", rest @ ..] => (rest, options("LP", &[]), Operands::No),
         ["whoami", rest @ ..] => (rest, NONE, Operands::No),
@@ -162,10 +205,17 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> bool {
             options("arv", &["--show-current", "--list"]),
             Operands::No,
         ),
-        _ => return false,
+        _ => return None,
     };
+    let content = prints_content(words);
+    let mut reads = ShellReads::default();
+    let mut after_dashes = false;
     let mut rest = rest.iter();
     while let Some(&word) = rest.next() {
+        if word == "--" && matches!(operands, Operands::Paths) && !after_dashes {
+            after_dashes = true;
+            continue;
+        }
         let allowed = if options.counts.contains(&word) {
             rest.next().is_some_and(|count| is_number(count))
         } else if let Some(flags) = word.strip_prefix('-') {
@@ -177,14 +227,27 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> bool {
             match operands {
                 Operands::No => false,
                 Operands::Words => true,
-                Operands::Paths => is_open_path(word, classifier),
+                Operands::Paths => {
+                    let list = if content && after_dashes {
+                        &mut reads.files
+                    } else {
+                        &mut reads.paths
+                    };
+                    list.push(word.to_owned());
+                    is_open_path(word, classifier)
+                }
             }
         };
         if !allowed {
-            return false;
+            return None;
         }
     }
-    true
+    // Content is printed only of files named one by one; `show` names them as `rev:path`.
+    let named = match words {
+        ["git", "show", ..] => !content,
+        _ => !content || !reads.files.is_empty(),
+    };
+    named.then_some(reads)
 }
 
 fn is_number(word: &str) -> bool {
@@ -194,13 +257,31 @@ fn is_number(word: &str) -> bool {
 /// A path inside the folder the command runs in that names nothing hidden or secret. `:` splits
 /// too, as in git's `HEAD:path`.
 pub(crate) fn is_open_path(path: &str, classifier: &RiskClassifier) -> bool {
-    !path.starts_with('/')
-        && path
-            .split(['/', ':'])
-            .all(|name| name == "." || !name.starts_with(['.', '~']))
+    !is_rooted(path)
+        && path.split(['/', '\\', ':']).all(is_open_name)
         && path
             .split(':')
             .all(|name| classifier.classify_path_write(name).is_safe())
+}
+
+/// Whether a path, or what follows a `:` in it, starts at a root, a drive, a share or a device.
+/// Judged from the text, so that a Windows path is one on every system.
+pub(crate) fn is_rooted(path: &str) -> bool {
+    let mut parts = path.split(':').peekable();
+    while let Some(part) = parts.next() {
+        let drive = part.len() == 1
+            && part.bytes().all(|b| b.is_ascii_alphabetic())
+            && parts.peek().is_some();
+        if drive || part.starts_with(['/', '\\']) {
+            return true;
+        }
+    }
+    false
+}
+
+/// One name of a path that is neither hidden nor of a file that usually holds secrets.
+pub(crate) fn is_open_name(name: &str) -> bool {
+    name == "." || !name.starts_with(['.', '~']) && !crate::secret_names::is_secret_name(name)
 }
 
 #[cfg(test)]
@@ -221,7 +302,7 @@ mod tests {
             missing_bytes: 0,
             missing_words: 0,
         };
-        is_read_only("Bash", &exact, classifier)
+        read_only("Bash", &exact, classifier).is_some()
     }
 
     #[test]
@@ -232,7 +313,11 @@ mod tests {
             "ls -la src",
             "git status --short",
             "git log --oneline -5 main..HEAD",
-            "git diff HEAD~1 src/lib.rs",
+            "git diff --stat HEAD~1 src/lib.rs",
+            "git diff HEAD~1 -- src/lib.rs",
+            "git log -p -- src/lib.rs",
+            "git show --stat HEAD",
+            "git show HEAD:src/lib.rs",
             "cat src/main.rs",
             "head -n 20 README.md",
         ] {
@@ -263,9 +348,30 @@ mod tests {
             "cat .env",
             "cat id_rsa",
             "git show HEAD:.env",
+            "git log -p",
+            "git diff",
+            "git diff HEAD~1 src/lib.rs",
+            "git show",
+            "git show --oneline HEAD",
+            "git show :/fix",
+            "cat credentials.json",
+            "cat config/secrets.yaml",
+            "cat terraform.tfstate",
+            "cat kubeconfig",
+            "cat deploy/service-account.json",
+            "cat C:/data/notes",
             "cat ~/notes",
         ] {
             assert!(!passes(&classifier, false, &[line]), "{line}");
+        }
+        for path in [
+            r"src\.env",
+            r"\\host\share\a",
+            r"\\?\C:\a",
+            "c:a",
+            r"HEAD:C:\a",
+        ] {
+            assert!(!is_open_path(path, &classifier), "{path}");
         }
         assert!(!passes(&classifier, true, &["rm", "-rf", "x"]));
         assert!(!passes(&classifier, true, &["bash", "-lc", "ls; rm a"]));

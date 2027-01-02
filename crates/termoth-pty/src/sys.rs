@@ -13,8 +13,8 @@ pub struct ProcessLineage {
 }
 
 /// A reader of the parent and start time of one process at a time, for one walk of the process
-/// tree. It gives `None` when the OS will not tell (no such process, another user's on macOS, or
-/// an OS without support). Never reads arguments or environment.
+/// tree. It gives `None` when the OS will not tell (no such process, or an OS without support).
+/// Never reads arguments or environment.
 #[cfg(not(target_os = "linux"))]
 pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
     process_lineage
@@ -22,10 +22,58 @@ pub fn process_lineage_reader() -> impl Fn(u32) -> Option<ProcessLineage> {
 
 #[cfg(target_os = "macos")]
 fn process_lineage(pid: u32) -> Option<ProcessLineage> {
-    let info = bsd_info(pid)?;
+    // `proc_pidinfo` refuses another user's process, such as the `login` above a terminal's
+    // shell; the kernel's process table does not.
+    let Some(info) = bsd_info(pid) else {
+        return table_lineage(pid);
+    };
     Some(ProcessLineage {
         parent_pid: info.pbi_ppid,
         started_at_ms: started_at_us(&info) / 1_000,
+    })
+}
+
+/// The parent and start time from the `kinfo_proc` of `KERN_PROC_PID`, which `libc` does not
+/// declare for macOS. Only those two integers are read, at their 64-bit offsets.
+#[cfg(target_os = "macos")]
+fn table_lineage(pid: u32) -> Option<ProcessLineage> {
+    /// `sizeof(struct kinfo_proc)`.
+    const SIZE: usize = 648;
+    /// `kp_proc.p_starttime`: `tv_sec`, then `tv_usec`.
+    const STARTED_SEC: usize = 0;
+    const STARTED_USEC: usize = 8;
+    /// `kp_eproc.e_ppid`.
+    const PARENT: usize = 560;
+
+    let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut record = [0_u8; SIZE];
+    let mut size = SIZE;
+    // SAFETY: `name` holds the four integers counted, `record` is a writable buffer of `size`
+    // bytes, and nothing is set.
+    let failed = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            4,
+            record.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    // No such process gives an empty record.
+    if failed || size != SIZE {
+        return None;
+    }
+    let seconds = i64::from_ne_bytes(*record.get(STARTED_SEC..)?.first_chunk()?);
+    let micros = i32::from_ne_bytes(*record.get(STARTED_USEC..)?.first_chunk()?);
+    let parent = i32::from_ne_bytes(*record.get(PARENT..)?.first_chunk()?);
+    Some(ProcessLineage {
+        parent_pid: u32::try_from(parent).ok()?,
+        started_at_ms: u64::try_from(seconds)
+            .ok()?
+            .saturating_mul(1_000)
+            .saturating_add(u64::try_from(micros).ok()? / 1_000),
     })
 }
 
@@ -1065,5 +1113,19 @@ pub(crate) mod win {
                 self.handle = ptr::null_mut();
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod lineage_tests {
+    use super::*;
+
+    /// The offsets read by hand agree with the kernel, and `launchd`, root's, is told about.
+    #[test]
+    fn the_process_table_agrees_with_proc_pidinfo() {
+        let own = std::process::id();
+        assert_eq!(table_lineage(own), process_lineage(own));
+        assert!(bsd_info(own).is_some());
+        assert_eq!(process_lineage(1).map(|init| init.parent_pid), Some(0));
     }
 }

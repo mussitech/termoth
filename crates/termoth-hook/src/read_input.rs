@@ -101,7 +101,8 @@ pub(crate) fn read_input(raw_stdin: &[u8]) -> Option<ExactCommand> {
     }
     let (reader, input, folder) = if let Some(call) = root.get("toolCall") {
         let call = call.as_object()?;
-        if call.len() != 2 || root.contains_key("tool_input") {
+        let known = |key: &String| matches!(key.as_str(), "name" | "args" | "id");
+        if !call.keys().all(known) || root.contains_key("tool_input") {
             return None;
         }
         let name = call.get("name")?.as_str()?;

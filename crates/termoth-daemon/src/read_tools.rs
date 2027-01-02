@@ -9,7 +9,7 @@ use termoth_protocol::{ExactCommand, ExactPart};
 use termoth_redact::RiskClassifier;
 
 use crate::offload::Offload;
-use crate::read_only::is_open_path;
+use crate::read_only::{is_open_name, is_open_path, is_rooted};
 
 /// A lookup on a stalled network mount may never return.
 pub(crate) fn probes() -> Offload {
@@ -116,11 +116,9 @@ fn only(part: &ExactPart) -> Option<&str> {
 
 /// A glob that names nothing hidden or secret and cannot leave the folder.
 fn is_open_pattern(pattern: &str, classifier: &RiskClassifier) -> bool {
-    !pattern.starts_with('/')
+    !is_rooted(pattern)
         && !pattern.contains(['\\', '[', '('])
-        && pattern
-            .split(['/', '{', '}', ','])
-            .all(|name| !name.starts_with(['.', '~']))
+        && pattern.split(['/', '{', '}', ',', ':']).all(is_open_name)
         && classifier.classify_path_write(pattern).is_safe()
 }
 
@@ -166,7 +164,8 @@ fn without_dots(path: &Path) -> PathBuf {
     kept
 }
 
-#[cfg(test)]
+// Unix only: the cases are built with symlinks.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use termoth_protocol::ExactText;
@@ -188,7 +187,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_reading_tool_passes_only_on_open_paths_of_its_folder()
     -> Result<(), Box<dyn std::error::Error>> {

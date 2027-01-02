@@ -678,13 +678,22 @@ enum DispatchOutcome {
 /// What one connection holds of the panes.
 struct ConnectionPanes {
     peer_pid: Option<u32>,
+    /// When the connection was accepted, which its process had started before.
+    connected_at_ms: u64,
+    /// The pane id the client says its environment holds.
+    declared_pane: Option<PaneId>,
     attached: HashSet<PaneId>,
     find_slots: Arc<Semaphore>,
 }
 
 /// Where a connection's process stands now, among the panes as they are now.
-fn caller(state: &DaemonState, peer_pid: Option<u32>) -> Caller {
-    caller_of(peer_pid, &state.list_pane_pids(), std::process::id())
+fn caller(state: &DaemonState, connection: &ConnectionPanes) -> Caller {
+    caller_of(
+        connection.peer_pid,
+        connection.connected_at_ms,
+        &state.list_pane_pids(),
+        std::process::id(),
+    )
 }
 
 async fn handle_connection(
@@ -709,6 +718,8 @@ async fn handle_connection(
     let conn_support_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN));
     let mut panes = ConnectionPanes {
         peer_pid,
+        connected_at_ms: crate::store_worker::now_unix_u64(),
+        declared_pane: None,
         attached: HashSet::new(),
         find_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_FINDS_PER_CONN)),
     };
@@ -746,6 +757,7 @@ async fn handle_connection(
                     message,
                     hook_detail,
                     exact,
+                    context,
                 } = env.payload;
                 match message {
                     ClientMessage::Shutdown => {
@@ -801,12 +813,9 @@ async fn handle_connection(
                         // Spawn blocking approval waits onto the connection's `JoinSet` so
                         // this connection (and every other connection) stays responsive for
                         // `ResolveApproval`, `ListPendingAsks`, and disconnect detection.
-                        let asker = match caller(&state, peer_pid) {
-                            Caller::InPane(pane) => Some(pane),
-                            Caller::Outside | Caller::Unknown => None,
-                        };
+                        let asker = caller(&state, &panes);
                         let cp = Arc::clone(&state.control_plane);
-                        let panes = Arc::clone(&state);
+                        let listed = Arc::clone(&state);
                         let refusal = refused_at_shutdown(&request.agent_kind, &request.hook_event);
                         let out = outbound.clone();
                         let disc = disconnect_rx.clone();
@@ -820,8 +829,8 @@ async fn handle_connection(
                                     disc,
                                     pending_permit,
                                     hook_detail,
-                                    exact,
-                                    (asker, move |pane_id| !panes.has_pane(pane_id)),
+                                    (exact, context),
+                                    (asker, move |pane_id| !listed.has_pane(pane_id)),
                                 ) => reply,
                                 () = cp.shutdown_grace_elapsed() => {
                                     tracing::warn!(
@@ -1317,7 +1326,7 @@ async fn dispatch_client_message(
             expected_payload_sha256,
             decision,
         } => {
-            let resolver = Resolver::Other(caller(state, panes.peer_pid));
+            let resolver = Resolver::Other(caller(state, panes), panes.declared_pane);
             let answer = (approval_id, expected_payload_sha256, decision, None);
             resolve_reply(state, resolver, answer).await
         }
@@ -1327,7 +1336,7 @@ async fn dispatch_client_message(
             decision,
             reason,
         } => {
-            let resolver = Resolver::Other(caller(state, panes.peer_pid));
+            let resolver = Resolver::Other(caller(state, panes), panes.declared_pane);
             let answer = (approval_id, expected_payload_sha256, decision, reason);
             resolve_reply(state, resolver, answer).await
         }
@@ -1337,12 +1346,12 @@ async fn dispatch_client_message(
             decision,
             reason,
         } => {
-            let resolver = Resolver::App(caller(state, panes.peer_pid));
+            let resolver = Resolver::App(caller(state, panes));
             let answer = (approval_id, expected_payload_sha256, decision, reason);
             resolve_reply(state, resolver, answer).await
         }
         ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::SetLevel(level)) => {
-            DispatchOutcome::Reply(if caller(state, panes.peer_pid) == Caller::Outside {
+            DispatchOutcome::Reply(if caller(state, panes) == Caller::Outside {
                 state.control_plane.set_approval_level(level);
                 DaemonMessage::ApprovalLevelSet(level)
             } else {
@@ -1351,6 +1360,10 @@ async fn dispatch_client_message(
                     message: "the approval level is changed only by the app".to_owned(),
                 }
             })
+        }
+        ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::FromPane(pane)) => {
+            panes.declared_pane = Some(pane);
+            DispatchOutcome::Reply(DaemonMessage::Ack)
         }
         ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::ListDecisions { limit }) => {
             match state.control_plane.list_decisions(limit).await {

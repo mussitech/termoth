@@ -12,7 +12,7 @@ use crate::payload::{
 
 /// Root fields of the agents' hook calls beyond [`ENVELOPE_KEYS`]. No tool receives them, so they
 /// are not looked into.
-pub(crate) const EVENT_KEYS: [&str; 9] = [
+pub(crate) const EVENT_KEYS: [&str; 11] = [
     "agent_id",
     "agent_type",
     "prompt_id",
@@ -22,6 +22,8 @@ pub(crate) const EVENT_KEYS: [&str; 9] = [
     "conversationId",
     "workspacePaths",
     "artifactDirectoryPath",
+    "modelName",
+    "stepIdx",
 ];
 
 /// `None` when the command is not available as a whole: none is recognised, a command or argument
@@ -132,7 +134,7 @@ impl Found {
                 self.map(call, Holder::ToolCall)
             }
             (Holder::ToolCall, "args", Value::Object(args)) => self.map(args, Holder::Args),
-            (Holder::ToolCall, "name", Value::String(_)) => Some(()),
+            (Holder::ToolCall, "name" | "id", Value::String(_)) => Some(()),
             (Holder::Root, "toolCall" | "tool_call", _) => None,
             (Holder::Root, key, _) if ENVELOPE_KEYS.contains(&key) || EVENT_KEYS.contains(&key) => {
                 Some(())

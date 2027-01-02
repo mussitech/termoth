@@ -30,7 +30,7 @@ const AGY_HOOK_TIMEOUT_MS: u64 = 25_000;
 
 pub(crate) const COMMAND_KEYS: [&str; 5] =
     ["command", "cmd", "script", "bash_command", "shell_command"];
-const PATH_KEYS: [&str; 7] = [
+const PATH_KEYS: [&str; 8] = [
     "file_path",
     "filePath",
     "path",
@@ -38,6 +38,8 @@ const PATH_KEYS: [&str; 7] = [
     "targetPath",
     "filename",
     "destination",
+    // Antigravity's.
+    "Path",
 ];
 /// Root-level path keys; the other [`PATH_KEYS`] are only read inside the tool input.
 const ROOT_PATH_KEY_COUNT: usize = 5;
@@ -110,14 +112,14 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
         read_only: true,
     },
     KnownTool {
-        names: &["Write", "Edit", "MultiEdit"],
+        names: &["Write", "Edit", "MultiEdit", "write_file", "edit_file"],
         options: &[],
         switches: &[],
         read_only: false,
     },
 ];
 /// What a file tool writes: announced, without raising risk if there is a path and no command.
-const BULK_KEYS: [&str; 8] = [
+const BULK_KEYS: [&str; 11] = [
     "content",
     "contents",
     "old_string",
@@ -126,6 +128,10 @@ const BULK_KEYS: [&str; 8] = [
     "newString",
     "replace_all",
     "edits",
+    // Antigravity's.
+    "Content",
+    "Target",
+    "Replacement",
 ];
 /// Parts of a key, folded, whose value is never shown as an option.
 const SECRET_KEY_PARTS: [&str; 17] = [
@@ -1192,6 +1198,8 @@ fn prepare_reading(
     let root = root_value
         .as_object()
         .ok_or(HookPayloadError::NotJsonObject)?;
+    let called = name_tool_call(root);
+    let root = called.as_ref().unwrap_or(root);
 
     let mut extracted = extract_fields(root, read_command_line);
     let has_command_line = extracted.has_command_line;
@@ -1686,6 +1694,34 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
     }
 }
 
+/// Antigravity names the tool and its arguments inside `toolCall`: they are read as `tool_name`
+/// and `tool_input`. `None`, and the request as it is, for a payload that has either already, or a
+/// `toolCall` holding anything else, which is then announced as not shown.
+fn name_tool_call(root: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let named = ["tool_name", "toolName", "tool"];
+    if named
+        .iter()
+        .chain(&INPUT_KEYS)
+        .any(|key| root.contains_key(*key))
+    {
+        return None;
+    }
+    let call = root.get("toolCall")?.as_object()?;
+    if !call
+        .keys()
+        .all(|key| matches!(key.as_str(), "name" | "args" | "id"))
+    {
+        return None;
+    }
+    let name = call.get("name").filter(|name| name.is_string())?;
+    let args = call.get("args").filter(|args| args.is_object())?;
+    let mut renamed = root.clone();
+    renamed.remove("toolCall");
+    renamed.insert("tool_name".to_owned(), name.clone());
+    renamed.insert("tool_input".to_owned(), args.clone());
+    Some(renamed)
+}
+
 /// Antigravity's name for the command field, in any letter case.
 pub(crate) fn is_command_line_key(key: &str) -> bool {
     key.eq_ignore_ascii_case("CommandLine")
@@ -2028,9 +2064,10 @@ enum FieldEffect {
 
 fn field_effect(call: &Call<'_>, has_command: bool, key: &str, value: &Value) -> FieldEffect {
     let default_value = match key {
-        "dangerouslyDisableSandbox" | "with_escalated_permissions" => {
-            value.as_bool() == Some(false)
-        }
+        "dangerouslyDisableSandbox"
+        | "with_escalated_permissions"
+        | "BypassSandbox"
+        | "IsDaemon" => value.as_bool() == Some(false),
         "sandbox_permissions" => value.as_str() == Some("use_default"),
         "shell" => value
             .as_str()
@@ -2423,7 +2460,7 @@ fn fold_key(key: &str) -> String {
         .collect()
 }
 
-fn is_dir_key(key: &str) -> bool {
+pub(crate) fn is_dir_key(key: &str) -> bool {
     DIR_KEYS.contains(&fold_key(key).as_str())
 }
 

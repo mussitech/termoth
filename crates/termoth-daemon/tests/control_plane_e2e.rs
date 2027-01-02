@@ -2326,18 +2326,24 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
     let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
     let (client, mut events) = connect_observer(&endpoint).await?;
 
-    let ask = |command: &str| {
-        let stdin = json!({
-            "hook_event_name": "PermissionRequest",
-            "tool_name": "Bash",
-            "tool_input": { "command": command }
-        })
-        .to_string()
-        .into_bytes();
-        let mut opts = HookRunOptions::new(HookAgent::Claude);
+    let project = tmp.path().join("r").to_string_lossy().into_owned();
+    let run = |agent: HookAgent, payload: serde_json::Value| {
+        let stdin = payload.to_string().into_bytes();
+        let mut opts = HookRunOptions::new(agent);
         opts.endpoint = Some(endpoint.clone());
         opts.timeout_ms = 30_000;
         tokio::spawn(async move { execute_hook_bytes(&stdin, &opts).await })
+    };
+    let ask = |command: &str| {
+        run(
+            HookAgent::Claude,
+            json!({
+                "cwd": project,
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+                "tool_input": { "command": command }
+            }),
+        )
     };
 
     // Before the app has said a level, even a harmless command waits for it.
@@ -2376,8 +2382,21 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
             break req;
         }
     };
-    client
+    // Asked from this very process, outside every terminal: it may be the approver.
+    let own = client
         .resolve_approval(
+            req.approval_id,
+            req.payload_sha256,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(own, Err(DaemonError::Remote { ref code, .. }) if code == "approval_refused"),
+        "{own:?}"
+    );
+    client
+        .resolve_approval_as_person(
             req.approval_id,
             req.payload_sha256,
             ApprovalDecision::Approve,
@@ -2395,10 +2414,27 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
     assert_eq!(
         decided,
         [
-            ApprovalDecider::CommandLine,
+            ApprovalDecider::Person,
             ApprovalDecider::ReadOnlyCommand,
             ApprovalDecider::Person
         ]
     );
+
+    // Antigravity names its tool inside `toolCall`.
+    assert!(client.set_approval_level(ApprovalLevel::Full).await?);
+    let agy = run(
+        HookAgent::Agy,
+        json!({
+            "conversationId": "c", "stepIdx": 1, "modelName": "m",
+            "workspacePaths": [project], "transcriptPath": "/t",
+            "artifactDirectoryPath": "/a",
+            "toolCall": { "id": "1", "name": "run_command", "args": {
+                "CommandLine": "rm notes.txt", "Cwd": project,
+                "WaitMsBeforeAsync": 500, "toolAction": "Removing", "toolSummary": "rm"
+            } }
+        }),
+    );
+    let agy = tokio::time::timeout(Duration::from_secs(10), agy).await??;
+    assert!(agy.contains("allow"), "{agy}");
     Ok(())
 }

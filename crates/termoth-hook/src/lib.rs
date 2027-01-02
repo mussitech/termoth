@@ -15,6 +15,7 @@
 //!   redaction so compare-and-swap binds the exact underlying payload, then redacts all text
 //!   fields through `termoth-redact` BEFORE UTF-8 boundary truncation.
 
+mod context;
 pub mod decision;
 mod exact;
 pub mod ipc;
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 use termoth_daemon::{
     DaemonClient, IpcEndpoint, MAX_BROKER_APPROVAL_TIMEOUT_MS, default_ipc_endpoint,
 };
-use termoth_protocol::{ExactCommand, HookDetail, MAX_APPROVAL_TIMEOUT_MS, PaneId};
+use termoth_protocol::{AskContext, ExactCommand, HookDetail, MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
 pub use decision::{
@@ -149,6 +150,7 @@ pub async fn run_hook_bytes_from(
     let Prepared {
         action: (prepared, detail),
         exact,
+        context,
         redactor,
     } = match prepared {
         Ok(prepared) => prepared,
@@ -210,7 +212,8 @@ pub async fn run_hook_bytes_from(
                 return unsent_event_answer(options, &event, Cause::Failed).await;
             }
             let detail = Some(detail);
-            match ipc::submit_approval_on(open, &endpoint, request, detail, exact, deadline).await {
+            let seen = (exact, context);
+            match ipc::submit_approval_on(open, &endpoint, request, detail, seen, deadline).await {
                 Ok(result) => hook_answer_with_redactor(
                     agent,
                     &event,
@@ -239,6 +242,7 @@ const MIN_PREPARE_TIME: Duration = Duration::from_secs(2);
 struct Prepared {
     action: (PreparedHook, HookDetail),
     exact: Option<ExactCommand>,
+    context: Option<AskContext>,
     redactor: Redactor,
 }
 
@@ -255,12 +259,15 @@ fn prepare(raw_stdin: &[u8], options: &HookRunOptions) -> Result<Prepared, HookP
         &redactor,
         &classifier,
     )?;
-    let exact = matches!(action.0, PreparedHook::Approval { .. })
+    let asks = matches!(action.0, PreparedHook::Approval { .. });
+    let exact = asks
         .then(|| exact::exact_command(raw_stdin).or_else(|| read_input::read_input(raw_stdin)))
         .flatten();
+    let context = asks.then(|| context::ask_context(raw_stdin)).flatten();
     Ok(Prepared {
         action,
         exact,
+        context,
         redactor,
     })
 }

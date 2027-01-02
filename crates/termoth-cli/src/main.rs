@@ -423,6 +423,13 @@ async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
             approval_id,
             sha256,
         } => {
+            // Termoth sets it in every terminal of its own.
+            let pane = std::env::var("TERMOTH_PANE_ID")
+                .ok()
+                .and_then(|value| parse_pane_id(&value).ok());
+            if let Some(pane) = pane {
+                client.declare_pane(pane).await?;
+            }
             let ack = client
                 .resolve_approval(approval_id, sha256, ApprovalDecision::Approve, None)
                 .await?;

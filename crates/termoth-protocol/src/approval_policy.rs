@@ -1,5 +1,7 @@
 //! Who may answer an approval without a person, and who did answer it.
 
+use core::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::PaneId;
@@ -34,7 +36,7 @@ impl ApprovalLevel {
                 "Reading goes through, another agent may approve other normal requests, and anything risky or unclear waits for you."
             }
             Self::Full => {
-                "Every request is approved at once; a question an agent asks you still waits."
+                "Every request is approved at once, except a question an agent asks you and a request from a hook too old to name its tool."
             }
         }
     }
@@ -91,4 +93,46 @@ pub enum ApprovalPolicyRequest {
     SetLevel(ApprovalLevel),
     /// The newest decisions, answered with [`crate::DaemonMessage::ApprovalDecisions`].
     ListDecisions { limit: u32 },
+    /// The pane id in the environment of this connection's process, said before it answers an
+    /// approval. It only narrows what the connection may do: an ask of that pane is its own.
+    /// Answered with [`crate::DaemonMessage::Ack`].
+    FromPane(PaneId),
+}
+
+/// What a hook client says about where an ask would act, beside its
+/// [`crate::ClientMessage::SubmitApproval`]. Held in memory only, like the exact command.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskContext {
+    /// The project folder the ask runs in, `None` when the payload names none or several.
+    pub folder: Option<String>,
+    /// Every other folder the call says it runs in.
+    pub run_in: Vec<String>,
+    /// For a call that only writes one file with a file tool.
+    pub edit: Option<FileEdit>,
+}
+
+/// The one file an edit writes, and how much. Its content is not sent.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEdit {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// The path stays out of logs.
+impl fmt::Debug for FileEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileEdit")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for AskContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AskContext")
+            .field("folder", &self.folder.is_some())
+            .field("run_in", &self.run_in.len())
+            .field("edit_bytes", &self.edit.as_ref().map(|edit| edit.bytes))
+            .finish()
+    }
 }

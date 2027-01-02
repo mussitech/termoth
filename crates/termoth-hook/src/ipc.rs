@@ -6,9 +6,9 @@ use termoth_daemon::{
     DaemonError, IpcEndpoint, IpcStream, connect_endpoint, read_framed, write_framed,
 };
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DAEMON_SETTINGS_MIN_MINOR,
-    DaemonMessage, Envelope, ExactCommand, HookDetail, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS,
-    SubmitApprovalRequest,
+    ApprovalId, ApprovalOutcome, AskContext, ClientMessage, ClientRequest,
+    DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, Envelope, ExactCommand, HookDetail, HookEventNotice,
+    MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
 };
 
 /// Upper bound on unsolicited broadcast frames (`req_id == 0`) skipped while awaiting a correlated
@@ -181,6 +181,7 @@ fn bare(message: ClientMessage) -> ClientRequest {
         message,
         hook_detail: None,
         exact: None,
+        context: None,
     }
 }
 
@@ -216,7 +217,15 @@ pub async fn submit_approval(
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
     let wait = Duration::from_millis(request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS));
     let deadline = Instant::now() + wait;
-    submit_approval_on(None, endpoint, request, hook_detail, exact, deadline).await
+    submit_approval_on(
+        None,
+        endpoint,
+        request,
+        hook_detail,
+        (exact, None),
+        deadline,
+    )
+    .await
 }
 
 /// [`submit_approval`], on `open` when there is a connection already, until `deadline`. The daemon
@@ -226,7 +235,7 @@ pub(crate) async fn submit_approval_on(
     endpoint: &IpcEndpoint,
     mut request: SubmitApprovalRequest,
     hook_detail: Option<HookDetail>,
-    exact: Option<ExactCommand>,
+    (exact, context): (Option<ExactCommand>, Option<AskContext>),
     deadline: Instant,
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
     let deadline = tokio::time::Instant::now() + deadline.saturating_duration_since(Instant::now());
@@ -248,6 +257,7 @@ pub(crate) async fn submit_approval_on(
         message: ClientMessage::SubmitApproval(request),
         hook_detail,
         exact,
+        context,
     });
     let reply = match tokio::time::timeout_at(deadline, ask).await {
         Ok(reply) => reply?,
@@ -298,6 +308,7 @@ pub async fn emit_hook_event(
             message: msg,
             hook_detail,
             exact: None,
+            context: None,
         },
     );
 
@@ -390,7 +401,8 @@ mod tests {
         };
         let deadline = Instant::now() + Duration::from_millis(1_900);
 
-        let result = submit_approval_on(None, &endpoint, request, None, None, deadline).await;
+        let result =
+            submit_approval_on(None, &endpoint, request, None, (None, None), deadline).await;
 
         daemon.abort();
         std::fs::remove_dir_all(&dir)?;

@@ -548,6 +548,19 @@ impl DaemonClient {
         }
     }
 
+    /// Says which pane this process's environment names, before it answers an approval, so the
+    /// daemon does not let a pane answer its own. Nothing is sent to a daemon without levels.
+    pub async fn declare_pane(&self, pane: PaneId) -> Result<(), DaemonError> {
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return Ok(());
+        }
+        let request = ApprovalPolicyRequest::FromPane(pane);
+        match self.request(ClientMessage::ApprovalPolicy(request)).await? {
+            DaemonMessage::Ack => Ok(()),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
     /// Who decided the newest approvals, by hook event. Empty from a daemon too old to say.
     pub async fn approval_decisions(
         &self,

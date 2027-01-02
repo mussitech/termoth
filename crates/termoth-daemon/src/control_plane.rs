@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
-use crate::approval_policy::{AskOrigin, LevelCell, Resolver, authorize, fully_known, rule_for};
+use crate::approval_policy::{
+    AskOrigin, Caller, LevelCell, Resolver, authorize, fully_known, is_question, rule_for,
+};
 use crate::offload::Offload;
+use crate::project;
 use crate::read_tools;
 use termoth_adapters::{
     AdapterError, MthopBridge, MthopSession, MthopSnapshot, MthopWalWatcher, PackScan, counted,
@@ -15,12 +18,12 @@ use termoth_adapters::{
 };
 use termoth_protocol::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalLevel,
-    ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, ExactCommand, HookDetail, HookEventNotice,
-    HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS,
-    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
-    MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PackStatus, PackSummary, PaneId,
-    PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
-    TimelineEventSummary, ToolLabel,
+    ApprovalOutcome, ApprovalRiskLevel, AskContext, DaemonMessage, ExactCommand, HookDetail,
+    HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
+    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PackStatus,
+    PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
+    TimelineDiffOrigin, TimelineEventSummary, ToolLabel,
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
@@ -1242,9 +1245,10 @@ impl ControlPlane {
         mut disconnect_rx: watch::Receiver<bool>,
         _pending_permit: OwnedSemaphorePermit,
         hook_detail: Option<HookDetail>,
-        exact: Option<ExactCommand>,
-        // The pane the asking hook runs in, and whether a pane is gone.
-        (asker, pane_gone): (Option<PaneId>, impl Fn(PaneId) -> bool + Send),
+        // The command and the folder as the hook read them, held in memory only.
+        (exact, context): (Option<ExactCommand>, Option<AskContext>),
+        // Where the asking hook runs, and whether a pane is gone.
+        (asker, pane_gone): (Caller, impl Fn(PaneId) -> bool + Send),
     ) -> DaemonMessage {
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1291,6 +1295,13 @@ impl ControlPlane {
         let timeout_ms = normalize_approval_timeout_ms(request.timeout_ms);
         request.timeout_ms = timeout_ms;
 
+        // The app and `termoth asks` show that an edit's content was never seen.
+        if let Some(edit) = context.as_ref().and_then(|context| context.edit.as_ref()) {
+            let note = format!("content not seen, {} bytes", edit.bytes);
+            request.summary = format!("{} ({note})", request.summary);
+            request.redacted_command = format!("{}\n{note}", request.redacted_command);
+        }
+
         // Run RiskClassifier + multi-pass redaction OUTSIDE both `submit_lock` and `lock_broker()`
         // so mutexes never block on regex/classification work and invalid sanitized inputs never
         // burn a monotonic approval ID.
@@ -1311,22 +1322,23 @@ impl ControlPlane {
 
         // The level of a new ask is the one in force now, whatever changes while it waits.
         let level = self.level.get();
-        let reads_open = level == ApprovalLevel::RiskyOnly
-            && read_tools::reads_open_paths(
-                &self.read_probes,
-                hook_detail.tool.as_deref(),
-                exact.as_ref(),
-                &self.risk_classifier,
-            )
-            .await;
-        let fully_known = fully_known(Some(&hook_detail), exact.as_ref());
+        let tool = hook_detail.tool.as_deref();
+        let checked = project::check(
+            &self.read_probes,
+            tool,
+            exact.as_ref(),
+            context.as_ref(),
+            &self.risk_classifier,
+        )
+        .await;
+        let question = is_question(Some(&hook_detail));
+        let judgeable = checked.runs_inside && fully_known(Some(&hook_detail), exact.as_ref())
+            || checked.edits_inside;
         let rule = rule_for(
             level,
             prepared.risk_level(),
             Some(&hook_detail),
-            exact.as_ref(),
-            &self.risk_classifier,
-            reads_open,
+            checked.reads_open,
         );
 
         if *disconnect_rx.borrow() {
@@ -1381,13 +1393,14 @@ impl ControlPlane {
 
             inner.persisting.insert(approval_id);
             inner.exact.insert(approval_id, exact);
-            let panes = [request.pane_id, asker];
             inner.origins.insert(
                 approval_id,
                 AskOrigin {
                     level,
-                    panes,
-                    fully_known,
+                    asker,
+                    pane: request.pane_id,
+                    question,
+                    judgeable,
                 },
             );
 
@@ -1795,6 +1808,8 @@ impl ControlPlane {
     }
 
     pub(crate) fn set_approval_level(&self, level: ApprovalLevel) {
+        // Under the broker's lock, so an approval is judged wholly before or after the change.
+        let _broker = self.lock_broker();
         self.level.set(level);
     }
 
@@ -3323,8 +3338,8 @@ mod tests {
                     disconnect_rx,
                     permit,
                     None,
-                    None,
-                    (None, |_| false),
+                    (None, None),
+                    (Caller::Unknown, |_| false),
                 )
                 .await
         });
@@ -3399,8 +3414,8 @@ mod tests {
                     disconnect_rx,
                     permit,
                     None,
-                    None,
-                    (None, |_| false),
+                    (None, None),
+                    (Caller::Unknown, |_| false),
                 )
                 .await
         });
@@ -3485,8 +3500,8 @@ mod tests {
                     disconnect_rx,
                     permit,
                     None,
-                    None,
-                    (None, |_| false),
+                    (None, None),
+                    (Caller::Unknown, |_| false),
                 )
                 .await
         });
@@ -3567,8 +3582,8 @@ mod tests {
                 disconnect_rx.clone(),
                 permit,
                 None,
-                None,
-                (None, |_| false),
+                (None, None),
+                (Caller::Unknown, |_| false),
             ));
             let _ = submit
                 .as_mut()
