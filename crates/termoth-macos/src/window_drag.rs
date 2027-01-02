@@ -8,6 +8,7 @@ use objc2_app_kit::{NSApplication, NSEvent, NSEventType, NSScreen, NSWindow};
 use objc2_foundation::NSPoint;
 
 use crate::gesture::{Gesture, Point, Sample, Step};
+use crate::sys::server_origin;
 
 /// The bit of the left button in `pressedMouseButtons`.
 const LEFT_BUTTON: usize = 1;
@@ -19,6 +20,8 @@ pub struct WindowDrag {
     window: Retained<NSWindow>,
     press: Retained<NSEvent>,
     gesture: Gesture,
+    /// Where the window server had the window when the system was asked to drag it.
+    asked_at: Option<Point>,
     since: Instant,
     was_key: bool,
 }
@@ -33,20 +36,28 @@ impl WindowDrag {
             return None;
         }
         let window = press.window(mtm)?;
-        let gesture = Gesture::new(point(NSEvent::mouseLocation()), origin(&window));
+        let start = origin(&window);
+        // Where the press was, not where the pointer has got to since.
+        let local = press.locationInWindow();
+        let pressed = Point {
+            x: start.x + local.x,
+            y: start.y + local.y,
+        };
+        let gesture = Gesture::new(pressed, start);
         Some(Self {
             was_key: window.isKeyWindow(),
             window,
             press,
             gesture,
+            asked_at: None,
             since: Instant::now(),
         })
     }
 
-    /// Whether this press is a drag, so that a control under it must not take it for a click.
+    /// Whether this press was a drag, so that a control under it must not take it for a click.
     #[must_use]
-    pub fn is_drag(&self) -> bool {
-        self.gesture.is_drag(point(NSEvent::mouseLocation()))
+    pub fn dragged(&self) -> bool {
+        self.gesture.dragged()
     }
 
     /// Follows the pointer, and is to be called many times a second. `false` once it is over.
@@ -60,6 +71,11 @@ impl WindowDrag {
         let sample = Sample {
             pointer: point(pointer),
             origin: origin(&self.window),
+            // Unreadable counts as moved: better no drag than two.
+            server_moved: self.gesture.is_judging()
+                && server_origin(self.window.windowNumber())
+                    .zip(self.asked_at)
+                    .is_none_or(|(now, before)| now != before),
             max_y: highest_origin(mtm, pointer, self.window.frame().size.height),
             held: NSEvent::pressedMouseButtons() & LEFT_BUTTON != 0,
             focused: self.window.isVisible() && (is_key || !self.was_key),
@@ -68,6 +84,7 @@ impl WindowDrag {
         match self.gesture.next(sample) {
             Step::Wait => true,
             Step::AskSystem => {
+                self.asked_at = server_origin(self.window.windowNumber());
                 self.window.performWindowDragWithEvent(&self.press);
                 true
             }

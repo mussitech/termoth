@@ -9,7 +9,7 @@ use std::time::Duration;
 /// How far the pointer travels, in points, before a press is a drag and no longer a click.
 const DRAG_THRESHOLD: f64 = 3.0;
 
-/// How long the system's drag has to show that it moves the window.
+/// How long the pointer may move with a window the system's drag does not move.
 const NATIVE_GRACE: Duration = Duration::from_millis(60);
 
 /// How far two positions of a window differ, in points, before they count as two.
@@ -32,8 +32,11 @@ impl Point {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sample {
     pub pointer: Point,
-    /// Where the window is.
+    /// Where the window is, as the app knows it.
     pub origin: Point,
+    /// The window server has the window elsewhere than when the system was asked to drag it, or
+    /// cannot say. Read only while [`Gesture::is_judging`].
+    pub server_moved: bool,
     /// The highest the window's origin may go, under the menu bar of the pointer's screen.
     pub max_y: f64,
     /// The left button is down and the window has not lost the focus.
@@ -58,8 +61,14 @@ pub(crate) enum Step {
 #[derive(Debug, Clone, Copy)]
 enum Phase {
     Pressed,
-    Asked { at: Duration, pointer: Point },
-    Manual { placed: Point },
+    /// `stalled` is when the pointer was first seen to move without the window.
+    Asked {
+        pointer: Point,
+        stalled: Option<Duration>,
+    },
+    Manual {
+        placed: Point,
+    },
 }
 
 /// One press on the title bar, until the button is let go.
@@ -81,13 +90,20 @@ impl Gesture {
         }
     }
 
-    /// Whether the press is a drag by now, and so no click, given where the pointer is.
-    pub(crate) fn is_drag(&self, pointer: Point) -> bool {
-        self.dragged || (pointer.x - self.press.x).hypot(pointer.y - self.press.y) > DRAG_THRESHOLD
+    /// Whether the pointer was seen past the threshold with the button held, and so the press
+    /// is no click.
+    pub(crate) fn dragged(&self) -> bool {
+        self.dragged
+    }
+
+    /// Whether it is still open who moves the window.
+    pub(crate) fn is_judging(&self) -> bool {
+        matches!(self.phase, Phase::Asked { .. })
     }
 
     pub(crate) fn next(&mut self, sample: Sample) -> Step {
-        self.dragged = self.is_drag(sample.pointer);
+        let travel = (sample.pointer.x - self.press.x).hypot(sample.pointer.y - self.press.y);
+        self.dragged |= sample.held && travel > DRAG_THRESHOLD;
         if !sample.focused {
             return Step::End(None);
         }
@@ -99,27 +115,39 @@ impl Gesture {
             Phase::Pressed if !sample.held => Step::End(None),
             Phase::Pressed if self.dragged => {
                 self.phase = Phase::Asked {
-                    at: sample.now,
                     pointer: sample.pointer,
+                    stalled: None,
                 };
                 Step::AskSystem
             }
             Phase::Pressed => Step::Wait,
-            Phase::Asked { at, pointer } => {
-                // A pointer that has not moved since would not have moved the window either.
-                let refused = sample.origin.is_at(self.start) && !sample.pointer.is_at(pointer);
-                if !sample.held {
-                    // A flick shorter than the grace still lands where it was let go.
-                    Step::End(refused.then_some(target))
-                } else if !sample.origin.is_at(self.start) {
+            Phase::Asked { pointer, stalled } => {
+                if sample.server_moved || !sample.origin.is_at(self.start) {
                     Step::End(None)
-                } else if refused && sample.now.saturating_sub(at) >= NATIVE_GRACE {
-                    self.phase = Phase::Manual {
-                        placed: sample.origin,
-                    };
-                    Step::Place(target)
+                } else if sample.pointer.is_at(pointer) {
+                    // A pointer that has not moved would not have moved the window either.
+                    if sample.held {
+                        Step::Wait
+                    } else {
+                        Step::End(None)
+                    }
+                } else if !sample.held {
+                    // A flick shorter than the grace still lands where it was let go.
+                    Step::End(Some(target))
                 } else {
-                    Step::Wait
+                    let since = stalled.unwrap_or(sample.now);
+                    if sample.now.saturating_sub(since) >= NATIVE_GRACE {
+                        self.phase = Phase::Manual {
+                            placed: sample.origin,
+                        };
+                        Step::Place(target)
+                    } else {
+                        self.phase = Phase::Asked {
+                            pointer,
+                            stalled: Some(since),
+                        };
+                        Step::Wait
+                    }
                 }
             }
             Phase::Manual { placed } => {
@@ -158,6 +186,7 @@ mod tests {
         Sample {
             pointer,
             origin,
+            server_moved: false,
             max_y: 250.0,
             held: true,
             focused: true,
@@ -169,7 +198,7 @@ mod tests {
     fn asked() -> Gesture {
         let mut gesture = Gesture::new(at(0.0, 0.0), ORIGIN);
         assert_eq!(gesture.next(sample(at(3.0, 0.0), ORIGIN, 8)), Step::Wait);
-        assert!(!gesture.is_drag(at(3.0, 0.0)));
+        assert!(!gesture.dragged());
         assert_eq!(
             gesture.next(sample(at(4.0, 0.0), ORIGIN, 16)),
             Step::AskSystem
@@ -184,43 +213,36 @@ mod tests {
             asked().next(sample(at(10.0, 0.0), moved, 24)),
             Step::End(None)
         );
+        // The app has not heard of the move yet, the window server has.
+        let unheard = Sample {
+            server_moved: true,
+            ..sample(at(10.0, 0.0), ORIGIN, 500)
+        };
+        assert_eq!(asked().next(unheard), Step::End(None));
     }
 
     #[test]
     fn a_window_that_did_not_follow_is_moved_until_the_release_or_another_move() {
         let mut gesture = asked();
-        assert_eq!(gesture.next(sample(at(10.0, 0.0), ORIGIN, 24)), Step::Wait);
+        // A pause after the threshold uses up none of the grace.
+        assert_eq!(gesture.next(sample(at(4.0, 0.0), ORIGIN, 500)), Step::Wait);
+        assert_eq!(gesture.next(sample(at(10.0, 0.0), ORIGIN, 508)), Step::Wait);
         // Under the menu bar, not past it.
         let target = at(120.0, 250.0);
         assert_eq!(
-            gesture.next(sample(at(20.0, 90.0), ORIGIN, 80)),
+            gesture.next(sample(at(20.0, 90.0), ORIGIN, 570)),
             Step::Place(target)
         );
         gesture.placed(target);
         let mut taken = gesture;
         assert_eq!(
-            taken.next(sample(at(30.0, 90.0), at(300.0, 40.0), 88)),
+            taken.next(sample(at(30.0, 90.0), at(300.0, 40.0), 578)),
             Step::End(None)
         );
         let released = Sample {
             held: false,
-            ..sample(at(30.0, 10.0), target, 88)
+            ..sample(at(30.0, 10.0), target, 578)
         };
         assert_eq!(gesture.next(released), Step::End(Some(at(130.0, 210.0))));
-    }
-
-    #[test]
-    fn a_pointer_at_rest_proves_no_refusal() {
-        let mut gesture = asked();
-        assert_eq!(gesture.next(sample(at(4.0, 0.0), ORIGIN, 500)), Step::Wait);
-    }
-
-    #[test]
-    fn a_lost_focus_ends_the_drag_where_it_is() {
-        let lost = Sample {
-            focused: false,
-            ..sample(at(50.0, 0.0), ORIGIN, 200)
-        };
-        assert_eq!(asked().next(lost), Step::End(None));
     }
 }

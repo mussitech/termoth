@@ -51,7 +51,7 @@ mod armed {
     pub(super) fn was_drag(cx: &App) -> bool {
         cx.try_global::<Armed>()
             .and_then(|armed| armed.drag.as_ref())
-            .is_some_and(|drag| drag.try_borrow().is_ok_and(|drag| drag.is_drag()))
+            .is_some_and(|drag| drag.try_borrow().is_ok_and(|drag| drag.dragged()))
     }
 }
 

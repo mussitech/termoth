@@ -16,6 +16,13 @@ objc2-app-kit = { workspace = true, features = [
     "NSScreen",
     "NSWindow",
 ] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFString",
+] }
+objc2-core-graphics = { workspace = true, features = ["CGGeometry", "CGWindow"] }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSGeometry"] }
 thiserror.workspace = true
 
