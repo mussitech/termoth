@@ -144,20 +144,26 @@ fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActi
     let (title_font, _, _) = ui_semibold_font(theme);
     let chosen = model.query.is_empty().then_some(model.section);
     let compact = model.compact;
-    let sections = SettingsSection::listed().map(|section| {
-        let button = section_button(theme, section, chosen == Some(section), actions);
-        // In a row, the chosen one is brought into view clear of the fades.
-        if compact && chosen == Some(section) {
-            div()
-                .flex_shrink_0()
-                .px(px(FADE_DEPTH_PX))
-                .mx(px(-FADE_DEPTH_PX))
-                .child(button)
-                .into_any_element()
-        } else {
-            button.into_any_element()
-        }
-    });
+    let last = SettingsSection::listed().count().saturating_sub(1);
+    let sections = SettingsSection::listed()
+        .enumerate()
+        .map(|(index, section)| {
+            let button = section_button(theme, section, chosen == Some(section), actions);
+            // In a row, the chosen one is brought into view clear of the fades.
+            if compact && chosen == Some(section) {
+                let mut room = div().flex_shrink_0();
+                // Only towards a neighbour: past an end it would be blank space to scroll into.
+                if index > 0 {
+                    room = room.pl(px(FADE_DEPTH_PX)).ml(px(-FADE_DEPTH_PX));
+                }
+                if index < last {
+                    room = room.pr(px(FADE_DEPTH_PX)).mr(px(-FADE_DEPTH_PX));
+                }
+                room.child(button).into_any_element()
+            } else {
+                button.into_any_element()
+            }
+        });
     let on_close = Rc::clone(&actions.on_close);
     // Reachable with the sidebar hidden, where the tab is not on screen.
     let close = tab_close_button(theme, "settings-close")
