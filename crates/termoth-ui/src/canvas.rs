@@ -1337,10 +1337,7 @@ impl TerminalCanvas {
             return;
         }
 
-        // The right button opens the menu, whose Copy is for what is selected.
-        if (event.button != MouseButton::Right || self.program_owns_mouse(event.modifiers))
-            && std::mem::take(&mut self.all)
-        {
+        if std::mem::take(&mut self.all) {
             cx.notify();
         }
 
