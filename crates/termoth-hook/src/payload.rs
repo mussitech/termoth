@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::ptr;
@@ -1062,8 +1062,24 @@ fn holds_marker(text: &str) -> bool {
     })
 }
 
+/// The one rule for the agent's text on a card: a string or key is shown as the normal strip and
+/// redaction of its raw value, never as an escaped copy of it. The notice says what was removed,
+/// which it reads on the raw values ([`has_hidden_characters`], [`breaks_url`]).
 fn redact_text(redactor: &Redactor, text: &str) -> String {
     redactor.redact_and_sanitize(text, false, usize::MAX)
+}
+
+/// [`redact_text`] for an address, which is one line: a line break or tab in it is removed too.
+fn shown_url(redactor: &Redactor, url: &str) -> String {
+    redact_text(redactor, url)
+        .replace(['\n', '\t'], "")
+        .trim()
+        .to_owned()
+}
+
+/// Whether [`shown_url`] removes a line break or tab from within `url`.
+fn breaks_url(url: &str) -> bool {
+    url.trim().contains(['\n', '\t'])
 }
 
 // The daemon redacts each approval text whole, so a "secret" opened in one part could close in a
@@ -1079,30 +1095,11 @@ fn joins_cleanly(redactor: &Redactor, parts: &[&str], separator: &str) -> bool {
     redact_text(redactor, &parts.join(separator)) == alone.join(separator)
 }
 
-/// Whether JSON writes any of `text` as an escape, which the redactor does not read past.
-fn json_escapes(text: &str) -> bool {
-    text.chars().any(|ch| ch < ' ' || matches!(ch, '"' | '\\'))
-}
-
-/// A string that JSON would escape, as the normal redaction shows it when that hides any of it,
-/// else as received.
-fn redacted_before_json(redactor: &Redactor, text: &str) -> String {
-    if !json_escapes(text) {
-        return text.to_owned();
-    }
-    let (redacted, hidden) = redactor.redact_and_sanitize_with_count(text, false, usize::MAX);
-    if hidden > 0 {
-        redacted
-    } else {
-        text.to_owned()
-    }
-}
-
-/// `value` with each key and string redacted as received where serializing it would hide a
-/// secret from the redactor, so this comes before serializing.
+/// `value` with each key and string as shown, which comes before serializing: JSON would write what
+/// is stripped, and what splits a secret, as an escape that the redactor does not read past.
 fn redact_strings(redactor: &Redactor, value: &Value) -> Value {
     match value {
-        Value::String(text) => Value::String(redacted_before_json(redactor, text)),
+        Value::String(text) => Value::String(redact_text(redactor, text)),
         Value::Array(items) => Value::Array(
             items
                 .iter()
@@ -1111,13 +1108,24 @@ fn redact_strings(redactor: &Redactor, value: &Value) -> Value {
         ),
         Value::Object(map) => {
             let mut redacted = Map::new();
+            // The last number given to keys that redact alike, so that a forged input stays linear.
+            let mut numbered: HashMap<String, usize> = HashMap::new();
             for (key, item) in map {
-                let mut key = redacted_before_json(redactor, key);
+                let shown = redact_text(redactor, key);
+                let mut name = shown.clone();
                 // Two keys that redact alike must not drop a field.
-                while redacted.contains_key(&key) {
-                    key.push('?');
+                if redacted.contains_key(&name) {
+                    let number = numbered.entry(shown.clone()).or_insert(1);
+                    while redacted.contains_key(&name) {
+                        *number += 1;
+                        name = format!("{shown}?{number}");
+                    }
                 }
-                redacted.insert(key, redact_strings(redactor, item));
+                let item = match item {
+                    Value::String(url) if key == "url" => Value::String(shown_url(redactor, url)),
+                    _ => redact_strings(redactor, item),
+                };
+                redacted.insert(name, item);
             }
             Value::Object(redacted)
         }
@@ -1125,57 +1133,24 @@ fn redact_strings(redactor: &Redactor, value: &Value) -> Value {
     }
 }
 
-/// Whether JSON writes any of a key or string of `value` as an escape.
-fn holds_escapes(value: &Value) -> bool {
+/// Every key and string of `value` as received, and whether an address among them is broken.
+fn raw_strings<'a>(value: &'a Value, strings: &mut Vec<&'a str>, broken_url: &mut bool) {
     match value {
-        Value::String(text) => json_escapes(text),
-        Value::Array(items) => items.iter().any(holds_escapes),
-        Value::Object(map) => map
-            .iter()
-            .any(|(key, item)| json_escapes(key) || holds_escapes(item)),
-        _ => false,
-    }
-}
-
-/// `value` serialized with every key and scalar redacted alone, for the same check on JSON.
-fn redact_json_parts(redactor: &Redactor, value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let fields: Vec<String> = map
-                .iter()
-                .map(|(key, item)| {
-                    let key = redact_text(redactor, &Value::from(key.as_str()).to_string());
-                    format!("{key}:{}", redact_json_parts(redactor, item))
-                })
-                .collect();
-            format!("{{{}}}", fields.join(","))
-        }
+        Value::String(text) => strings.push(text),
         Value::Array(items) => {
-            let items: Vec<String> = items
-                .iter()
-                .map(|item| redact_json_parts(redactor, item))
-                .collect();
-            format!("[{}]", items.join(","))
-        }
-        _ => redact_text(redactor, &value.to_string()),
-    }
-}
-
-/// Drops the rule name of each redaction marker, keeping what was hidden: its place and hash. One
-/// token can match one rule inside the whole input and another alone.
-fn without_marker_kinds(text: &str) -> String {
-    let mut pieces = text.split("[REDACTED:");
-    let mut out = pieces.next().unwrap_or_default().to_owned();
-    for piece in pieces {
-        out.push_str("[REDACTED:");
-        out.push_str(match piece.split_once(':') {
-            Some((kind, rest)) if kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
-                rest
+            for item in items {
+                raw_strings(item, strings, broken_url);
             }
-            _ => piece,
-        });
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                strings.push(key);
+                *broken_url |= key == "url" && item.as_str().is_some_and(breaks_url);
+                raw_strings(item, strings, broken_url);
+            }
+        }
+        _ => {}
     }
-    out
 }
 
 /// Parses raw hook JSON stdin, computes its pre-redaction SHA-256 digest, classifies risk across
@@ -1315,29 +1290,14 @@ fn prepare_reading(
         .map(|cmd| cmd.format_redacted_display(redactor));
     let whole_text = whole_command_text(&extracted, bare_display.as_deref(), redactor);
 
-    // A whole input is rated before redaction. It is dropped if redacting it as one text differs
-    // from redacting its parts, or if redacting the shown text again would change it.
+    // A whole input that names something to run is rated before redaction.
     if extracted.command.is_none()
         && extracted.target_path.is_none()
         && let Some(input) = &extracted.fallback_input
+        && names_something_to_run(input)
     {
-        let text = input.to_string();
-        let redacted = redact_strings(redactor, input);
-        let whole = redact_text(redactor, &redacted.to_string());
-        let shown = escape_untrusted(&whole, redactor);
-        let joins = without_marker_kinds(&whole)
-            == without_marker_kinds(&redact_json_parts(redactor, &redacted))
-            && redact_text(redactor, &shown) == shown;
-        if names_something_to_run(input) {
-            extracted
-                .omissions
-                .rated
-                .push((true, ExtractedCommand::ShellString(text)));
-        }
-        if !joins {
-            extracted.fallback_input = None;
-            extracted.omissions.hide("input");
-        }
+        let text = ExtractedCommand::ShellString(input.to_string());
+        extracted.omissions.rated.push((true, text));
     }
 
     let redacted_cmd_display = extracted
@@ -1431,18 +1391,15 @@ fn prepare_reading(
             > 0
     });
     // The shell still runs what sanitizing removes from the text.
-    // Each field shown as text is checked as received: JSON would have escaped what it hides.
-    let mut url_escaped = false;
-    let whole_input: Vec<String> = if extracted.command.is_some() || extracted.target_path.is_some()
+    // A whole input is checked as received: what is shown of it no longer holds what was removed.
+    let mut whole_input = Vec::new();
+    let mut broken_url = false;
+    if extracted.command.is_none()
+        && extracted.target_path.is_none()
+        && let Some(input) = &extracted.fallback_input
     {
-        Vec::new()
-    } else if let Some(fields) = prose_fields(&extracted, redactor) {
-        url_escaped = fields.iter().any(|field| field.escaped);
-        fields.iter().map(|field| field.raw.to_owned()).collect()
-    } else {
-        let json = extracted.fallback_input.as_ref().map(Value::to_string);
-        json.into_iter().collect()
-    };
+        raw_strings(input, &mut whole_input, &mut broken_url);
+    }
     let removes_text = extracted
         .command
         .iter()
@@ -1455,22 +1412,23 @@ fn prepare_reading(
                 &extracted.explicit_summary,
             ]
             .into_iter()
-            .flatten()
-            .chain(&whole_input),
+            .flatten(),
         )
         .chain(&omissions.shown)
         .chain(&omissions.hidden)
-        .any(|part| strips_printable_text(part));
+        .map(String::as_str)
+        .chain(whole_input.iter().copied())
+        .any(strips_printable_text);
     // Sanitizing leaves no trace of a hidden character, so it is said. Read on the text as received.
     let shown_text = extracted
         .command
         .iter()
         .chain(omissions.conflicting.iter().map(|(_, cmd)| cmd))
         .flat_map(ExtractedCommand::words)
-        .chain(&whole_input)
         .chain(&omissions.shown)
         .chain(&omissions.hidden)
         .map(String::as_str)
+        .chain(whole_input.iter().copied())
         .chain(untrimmed(
             root,
             [
@@ -1491,7 +1449,7 @@ fn prepare_reading(
         .target_path
         .as_deref()
         .is_some_and(|path| path.contains(['\t', '\n']));
-    if shown_text || trimmed_away || url_escaped || broken_path {
+    if shown_text || trimmed_away || broken_url || broken_path {
         omissions.hidden_characters = true;
     }
     // An exclusion (`!`) narrows what is read; `*` is dropped so `*.env` rates like `.env`.
@@ -2509,10 +2467,6 @@ fn note_omissions(
         }
         match effect {
             FieldEffect::Quiet => {}
-            // It would be shown as JSON, which hides a split secret from the redactor.
-            FieldEffect::Show if !value.is_string() && holds_escapes(value) => {
-                omissions.hide(key);
-            }
             FieldEffect::Show => {
                 let read = SEARCH_KEYS.contains(&key) || is_filter_key(key);
                 let value = value
@@ -3247,8 +3201,8 @@ fn build_summary(
     let url = prose
         .as_ref()
         .filter(|_| extracted.tool_name.as_deref() == Some("WebFetch"))
-        .and_then(|fields| fields.first())
-        .map(|field| field.shown.as_ref());
+        .and_then(|lines| lines.first())
+        .map(String::as_str);
     let (head, subject, kind) = match (
         extracted.tool_name.as_deref(),
         extracted.explicit_summary.as_deref(),
@@ -3318,101 +3272,47 @@ fn quote_before_options(path: String, extracted: &ExtractedPayload) -> String {
     quoted
 }
 
-/// A field of a tool input that is shown as text rather than as JSON.
-struct Prose<'a> {
-    label: &'static str,
-    /// As received, which is what is checked for hidden and stripped characters.
-    raw: &'a str,
-    shown: Cow<'a, str>,
-    /// `shown` writes out a space or control character of `raw`.
-    escaped: bool,
-}
-
-/// The fields of a `WebFetch` or a plan whose input holds nothing else.
-fn prose_fields<'a>(
-    extracted: &'a ExtractedPayload,
-    redactor: &Redactor,
-) -> Option<Vec<Prose<'a>>> {
-    let (first, second, label) = match extracted.tool_name.as_deref()? {
-        "WebFetch" => ("url", "prompt", "prompt: "),
-        "ExitPlanMode" => ("plan", "planFilePath", "plan file: "),
+/// The lines of a `WebFetch` or a plan whose input holds nothing else, shown as text, not JSON.
+fn prose_fields(extracted: &ExtractedPayload, redactor: &Redactor) -> Option<Vec<String>> {
+    let (first, second, label, opener) = match extracted.tool_name.as_deref()? {
+        "WebFetch" => ("url", "prompt", "prompt: ", "prompt:"),
+        "ExitPlanMode" => ("plan", "planFilePath", "plan file: ", "planfile:"),
         _ => return None,
     };
     let input = extracted.fallback_input.as_ref()?.as_object()?;
     let raw = input.get(first)?.as_str()?;
-    let (shown, escaped) = if first == "url" {
-        let shown = visible_url(raw, redactor);
-        let escaped = matches!(shown, Cow::Owned(_));
-        (shown, escaped)
+    let mut lines = vec![if first == "url" {
+        shown_url(redactor, raw)
     } else {
-        (mark_label_lines(raw, false), false)
-    };
-    let mut fields = vec![Prose {
-        label: "",
-        raw,
-        shown,
-        escaped,
+        mark_label_lines(&redact_text(redactor, raw), opener, false)
     }];
     if let Some(value) = input.get(second) {
-        let raw = value.as_str()?;
-        fields.push(Prose {
-            label,
-            raw,
-            shown: mark_label_lines(raw, true),
-            escaped: false,
-        });
+        let shown = redact_text(redactor, value.as_str()?);
+        lines.push(format!("{label}{}", mark_label_lines(&shown, opener, true)));
     }
-    if input.len() != fields.len() {
+    if input.len() != lines.len() {
         return None;
     }
-    let lines: Vec<String> = fields
-        .iter()
-        .map(|field| format!("{}{}", field.label, field.shown))
+    let parts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    joins_cleanly(redactor, &parts, "\n").then_some(lines)
+}
+
+/// `text`, already stripped, with a backslash before each line that reads like the card's `opener`
+/// label, so that it never looks like that field. `skip_first` leaves the first line, which follows
+/// Termoth's own label.
+fn mark_label_lines(text: &str, opener: &str, skip_first: bool) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            if !(skip_first && index == 0) && opens_with(line, &[opener]) {
+                format!("\\{line}")
+            } else {
+                line.to_owned()
+            }
+        })
         .collect();
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    joins_cleanly(redactor, &lines, "\n").then_some(fields)
-}
-
-/// `text` with a backslash before each line that reads like the label of a field, so that it never
-/// looks like one. `skip_first` leaves the first line, which follows Termoth's own label.
-fn mark_label_lines(text: &str, skip_first: bool) -> Cow<'_, str> {
-    let breaks = |ch| matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
-    let mut out = String::with_capacity(text.len());
-    let mut marked = false;
-    for (index, line) in text.split_inclusive(breaks).enumerate() {
-        let seen = strip_terminal_escapes_and_invisibles(line, true);
-        if !(skip_first && index == 0) && opens_with(&seen, &["prompt:", "planfile:"]) {
-            out.push('\\');
-            marked = true;
-        }
-        out.push_str(line);
-    }
-    if marked {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
-/// `url` with every space and character that cannot be seen written as its escape. When the normal
-/// redaction of the value as received hides any of it, what is written out is that redaction.
-fn visible_url<'a>(url: &'a str, redactor: &Redactor) -> Cow<'a, str> {
-    let breaks = |ch: char| ch.is_whitespace() || is_unsafe_invisible_or_control(ch);
-    let trimmed = url.trim();
-    if !trimmed.contains(breaks) {
-        return Cow::Borrowed(trimmed);
-    }
-    let (redacted, hidden) = redactor.redact_and_sanitize_with_count(url, false, usize::MAX);
-    let shown = if hidden > 0 { redacted.trim() } else { trimmed };
-    let mut out = String::new();
-    for ch in shown.chars() {
-        if breaks(ch) {
-            out.extend(ch.escape_unicode());
-        } else {
-            out.push(ch);
-        }
-    }
-    Cow::Owned(out)
+    lines.join("\n")
 }
 
 /// The command text in two parts: what leads it, with its name if it can be left out, and the rest.
@@ -3435,13 +3335,7 @@ fn command_parts(
         }
         (None, None) => {
             let input = prose_fields(extracted, redactor)
-                .map(|fields| {
-                    let lines: Vec<String> = fields
-                        .iter()
-                        .map(|field| format!("{}{}", field.label, field.shown))
-                        .collect();
-                    lines.join("\n")
-                })
+                .map(|lines| lines.join("\n"))
                 .or_else(|| {
                     extracted
                         .fallback_input
