@@ -3,9 +3,7 @@
 //! in [`ControlPlaneState`], and every choice here is held by id: one that left the list is let
 //! go of, never replaced by whatever took its place.
 
-use termoth_protocol::{
-    ApprovalDecision, ApprovalId, PaneId, PendingAskSource, PendingAskSummary, TimelineEventSummary,
-};
+use termoth_protocol::{ApprovalDecision, ApprovalId, PaneId, PendingAskSource, PendingAskSummary};
 
 use super::{
     ControlPlaneState, MAX_DENY_REASON_DRAFT_BYTES, PendingAsksHubState, PendingResolutionRequest,
@@ -168,14 +166,12 @@ impl ControlPlaneView {
         Some(nearest.map(|(_, ask)| ask.ask_id.clone()))
     }
 
-    /// A closed or restarted terminal takes its asks, and the timeline filter on it. Returns
-    /// whether the filter was cleared, so the caller lists the whole timeline again.
-    pub fn pane_closed(&mut self, plane: &mut ControlPlaneState, pane_id: PaneId) -> bool {
-        plane.on_pane_closed(pane_id);
+    /// Lets go of what was about a terminal the control plane has just dropped. Returns whether
+    /// the timeline filter was on it.
+    pub fn pane_gone(&mut self, plane: &ControlPlaneState, pane_id: PaneId) -> bool {
         let filtered = self.timeline_filter_pane == Some(pane_id);
         if filtered {
             self.timeline_filter_pane = None;
-            plane.clear_timeline();
         }
         self.asks_changed(plane);
         filtered
@@ -192,20 +188,8 @@ impl ControlPlaneView {
             return false;
         }
         self.timeline_filter_pane = pane_id;
-        plane.clear_timeline();
+        plane.set_timeline_pane(pane_id);
         true
-    }
-
-    /// Takes a timeline only if it was listed for the filter in place now.
-    pub fn apply_timeline(
-        &self,
-        plane: &mut ControlPlaneState,
-        pane_filter: Option<PaneId>,
-        events: Vec<TimelineEventSummary>,
-    ) {
-        if pane_filter == self.timeline_filter_pane {
-            plane.apply_timeline(events);
-        }
     }
 
     /// Validates and locks an interactive CAS approval resolution for `ask_id`, with the reason

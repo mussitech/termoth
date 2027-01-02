@@ -1,6 +1,7 @@
 //! The find bar: what is searched, asking the daemon, and which answers still count. What is
 //! searched is private and never logged.
 
+use crate::app_model::WindowKey;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -69,6 +70,16 @@ pub(super) struct FindSearch {
 }
 
 impl FindSearch {
+    pub(super) fn for_window(key: WindowKey) -> Self {
+        Self {
+            wanted: Wanted {
+                ticket: key.first_ticket(),
+                ..Wanted::default()
+            },
+            ..Self::default()
+        }
+    }
+
     fn stop_waiting(&mut self) {
         self.wanted.forget();
         self.unsent = None;

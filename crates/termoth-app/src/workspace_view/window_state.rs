@@ -21,6 +21,7 @@ use super::settings_screen::SettingsScreen;
 use super::terminal_font::TerminalFont;
 use super::update_flow::UpdateFlow;
 use super::{FooterNotices, LiveDragState, PeerNotice, dismiss, find, quota, workspace_close};
+use crate::app_model::WindowKey;
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::InlineRenameState;
 use crate::chrome::accordion::SectionMotion;
@@ -39,6 +40,7 @@ use crate::state_persist::SavedSwitch;
 
 /// One per window.
 pub(super) struct WindowState {
+    pub(super) key: WindowKey,
     pub(super) focus_handle: FocusHandle,
     /// Where a click on a notification comes, once the window is drawn.
     pub(super) handle: Option<AnyWindowHandle>,

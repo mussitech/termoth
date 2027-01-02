@@ -27,7 +27,9 @@ mod daemon_settings;
 mod live;
 mod shows;
 mod update;
+mod windows;
 pub(crate) use shows::{ChoiceFields, ShowsChoices};
+pub(crate) use windows::{Audience, WindowKey};
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +136,7 @@ pub struct AppModel {
     daemon: DaemonSettingsState,
     live: live::Live,
     update: update::UpdateState,
+    windows: windows::Windows,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -201,6 +204,7 @@ impl AppModel {
             daemon,
             live: live::Live::default(),
             update,
+            windows: windows::Windows::default(),
         }
     }
 
@@ -227,6 +231,18 @@ impl AppModel {
     #[must_use]
     pub fn ids(&self) -> Rc<Ids> {
         Rc::clone(&self.ids)
+    }
+
+    pub(crate) fn open_window(&mut self) -> WindowKey {
+        self.windows.open()
+    }
+
+    pub(crate) fn close_window(&mut self, key: WindowKey) {
+        self.windows.close(key);
+    }
+
+    pub(crate) fn windows(&self) -> &windows::Windows {
+        &self.windows
     }
 
     /// For a new window: what it must show. The first one is taken as it is, as only a window
