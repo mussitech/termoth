@@ -13,7 +13,7 @@ pub const MAX_UNSOLICITED_FRAMES: usize = 1024;
 
 /// Maximum time spent sending a non-blocking informational hook event (`PostToolUse`, `Stop`,
 /// `Notification`) so informational hooks never stall an external agent CLI.
-const MAX_INFO_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const MAX_INFO_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Correlated approval outcome returned by `termothd` for a submitted hook request.
 ///

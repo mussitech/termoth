@@ -3,12 +3,14 @@
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, error::ErrorKind as ClapErrorKind};
 use termoth_daemon::{IpcEndpoint, PANE_ID_ENV, PANE_INSTANCE_ENV, default_ipc_endpoint};
 use termoth_hook::{
     DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
-    HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes, pane_of_daemon, read_bounded_stdin,
+    HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes_after, pane_of_daemon,
+    read_bounded_stdin,
 };
 use termoth_protocol::PaneId;
 
@@ -93,6 +95,7 @@ fn main() -> ExitCode {
     };
 
     // `--pane-id` is taken as given; the environment's pane only from the daemon that set it.
+    let started = Instant::now();
     let pane_id = match (resolve_pane_id(cli.pane_id), cli.pane_id) {
         (Some(id), None) => {
             let endpoint = endpoint.clone().or_else(|| default_ipc_endpoint().ok());
@@ -103,6 +106,7 @@ fn main() -> ExitCode {
         }
         (id, _) => id,
     };
+    let spent = started.elapsed();
 
     let options = HookRunOptions {
         agent: cli.agent,
@@ -112,7 +116,7 @@ fn main() -> ExitCode {
         endpoint,
     };
 
-    let output = runtime.block_on(execute_hook_bytes(&raw_stdin, &options));
+    let output = runtime.block_on(execute_hook_bytes_after(&raw_stdin, &options, spent));
     write_stdout_line(&output);
     ExitCode::SUCCESS
 }

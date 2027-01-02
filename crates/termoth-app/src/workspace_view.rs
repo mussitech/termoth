@@ -132,7 +132,7 @@ use crate::chrome::{
 use crate::control_plane_state::{
     ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HookHistoryUpdate,
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
-    agent_question_parties, is_ask_resolvable,
+    agent_question_parties, is_ask_resolvable, same_run,
 };
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
@@ -7481,13 +7481,14 @@ impl WorkspaceView {
     }
 
     fn pane_has_hook_capability(&self, pane_id: PaneId) -> bool {
-        self.control_plane
-            .hook_events
+        self.control_plane.hook_events.iter().any(|ev| {
+            ev.event.pane_id == Some(pane_id)
+                && same_run(ev.instance_id, self.control_plane.hook_instance)
+        }) || self
+            .control_plane
+            .pending_asks
             .iter()
-            .any(|ev| ev.event.pane_id == Some(pane_id))
-            || self.control_plane.pending_asks.iter().any(|ask| {
-                ask.source == PendingAskSource::HookApproval && ask.pane_id == Some(pane_id)
-            })
+            .any(|ask| ask.source == PendingAskSource::HookApproval && ask.pane_id == Some(pane_id))
     }
 
     fn pane_cwd_basename(&self, pane_id: PaneId, project: &ProjectState) -> String {

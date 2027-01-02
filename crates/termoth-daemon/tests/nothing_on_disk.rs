@@ -385,6 +385,9 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     let timeline = client.list_timeline(None, 100).await?;
     assert!(!timeline.is_empty());
     assert!(timeline.iter().all(|ev| ev.summary.ends_with(NOT_KEPT)));
+    // The rows of the earlier run name no pane of this one, though its numbers start over.
+    assert!(timeline.iter().all(|ev| ev.pane_id.is_none()));
+    assert!(client.list_timeline(Some(pane_id), 100).await?.is_empty());
     client.shutdown().await?;
     drop(client);
     tokio::time::timeout(WAIT, server_task).await???;
