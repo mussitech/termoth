@@ -6,6 +6,7 @@ use termoth_protocol::{MouseInput, PaneId};
 use termoth_ui::canvas::{TerminalCanvas, TerminalCanvasEvent};
 
 use super::{ATTACH_WITHOUT_RESIZE, WorkspaceView};
+use crate::app_model::ModelEvent;
 
 #[derive(Debug)]
 pub(super) struct CanvasBinding {
@@ -29,7 +30,16 @@ impl WorkspaceView {
         {
             return;
         }
+        let moved = canvas
+            .read(cx)
+            .bound_window()
+            .is_some_and(|was| was != here);
         canvas.update(cx, |canvas, cx| canvas.bind_window(window, cx));
+        if moved {
+            // Told after what the canvas just sent, the release among it, which the window it
+            // left has still to hear.
+            self.tell_other_windows(ModelEvent::PaneMoved, cx);
+        }
         // A canvas that left a window has no images until the daemon sends them again.
         if canvas.read(cx).viewport().needs_kitty_resync() {
             let daemon = &self.shared.read(cx).daemon;
