@@ -68,17 +68,17 @@ pub(crate) fn settings_row(
     title: impl Into<SharedString>,
     note: Option<(SharedString, Hsla)>,
 ) -> Div {
-    frame(theme, title, note, None, None)
+    frame(theme, title, note, None, [None, None])
 }
 
 /// `over` takes the place of the note. The two share one spot and the taller one sets its height,
-/// so that nothing moves unless `over` needs more lines.
+/// so that nothing moves unless `over` needs more lines. `below` lines are added under it.
 fn frame(
     theme: &TermothTheme,
     title: impl Into<SharedString>,
     note: Option<(SharedString, Hsla)>,
     over: Option<(SharedString, Hsla)>,
-    info: Option<SharedString>,
+    below: [Option<(SharedString, Hsla)>; 2],
 ) -> Div {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, _, _) = ui_body_font(theme);
@@ -121,8 +121,8 @@ fn frame(
                 ),
         });
     }
-    if let Some(info) = info {
-        text = text.child(small(info, theme.colors.apagado));
+    for (line, color) in below.into_iter().flatten() {
+        text = text.child(small(line, color));
     }
     div()
         .w_full()
@@ -223,17 +223,18 @@ pub(super) fn setting_row(
     focused: bool,
     on_command: &UiCallback<SettingsCommand>,
 ) -> Div {
-    let over = match (&state.problem, &state.warning) {
-        (Some(problem), _) => Some((problem.clone(), theme.colors.erro)),
-        (None, Some(warning)) => Some((warning.clone(), theme.colors.cursor)),
-        (None, None) => None,
-    };
+    let over = state.problem.clone().map(|line| (line, theme.colors.erro));
+    let warning = state
+        .warning
+        .clone()
+        .map(|line| (line, theme.colors.cursor));
+    let info = state.info.clone().map(|line| (line, theme.colors.apagado));
     let header = frame(
         theme,
         setting.name,
         Some((setting.sentence.into(), theme.colors.apagado)),
         over,
-        state.info.clone(),
+        [warning, info],
     );
 
     // Keeps its room while hidden, so that choosing a value moves nothing.
@@ -274,7 +275,9 @@ pub(super) fn setting_row(
             .first()
             .map(|option| settings_value(theme, None, option.label.clone()).into_any_element()),
     };
+    // At the right edge on a line of its own too, whatever room the hidden `Reset` keeps.
     let mut right = div()
+        .ml_auto()
         .max_w_full()
         .flex()
         .flex_row()

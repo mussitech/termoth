@@ -125,7 +125,7 @@ fn setup_card(theme: &TermothTheme, model: &SettingsScreenModel, actions: &Setti
                         .text_size(label_size)
                         .line_height(label_lh)
                         .text_color(theme.colors.papel)
-                        .child("External Agent Hook Bridge"),
+                        .child("Agent hooks"),
                 )
                 .child(
                     div()
@@ -134,8 +134,8 @@ fn setup_card(theme: &TermothTheme, model: &SettingsScreenModel, actions: &Setti
                         .line_height(px(16.0))
                         .text_color(theme.colors.apagado)
                         .child(
-                            "Route agent permission prompts and lifecycle notices over \
-                             owner-only local IPC.",
+                            "Send your agent's permission requests and notices to Termoth, \
+                             on this computer only.",
                         ),
                 ),
         )
@@ -231,7 +231,7 @@ fn stream_header(
                 .line_height(cap_lh)
                 .text_color(theme.colors.apagado)
                 .child(SharedString::from(format!(
-                    "LIVE REDACTED HOOK STREAM ({})",
+                    "RECENT HOOK EVENTS ({})",
                     model.hook_events.len()
                 ))),
         )
@@ -247,7 +247,7 @@ fn stream_header(
                             cx.stop_propagation();
                             on_open_inspector(window, cx);
                         })
-                        .child("Open Hook Inspector")
+                        .child("Open hook inspector")
                         .child(keycap_badge(
                             theme,
                             format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY),
@@ -294,8 +294,8 @@ fn no_events(theme: &TermothTheme) -> Div {
                 .text_color(theme.colors.apagado)
                 .text_center()
                 .child(
-                    "External agent hooks invoked with termoth-hook stream here over \
-                     owner-only local IPC.",
+                    "Events from agent hooks that run termoth-hook show up here, with secrets \
+                     hidden.",
                 ),
         )
 }

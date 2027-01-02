@@ -16,47 +16,44 @@ type Shortcut = (&'static str, SharedString);
 #[must_use]
 pub fn shortcut_groups() -> [(&'static str, Vec<Shortcut>); 4] {
     let workspace = vec![
-        ("Quick Terminal", format_primary_shortcut("N")),
-        ("New Tab", format_primary_shortcut("T")),
-        ("New Workspace", format_secondary_shift_shortcut("N")),
-        ("Split Right", format_primary_shortcut("D")),
-        ("Split Down", format_split_down_shortcut()),
-        ("Toggle Pane Zoom", format_secondary_shift_shortcut("Z")),
-        ("Close Active Pane", format_primary_shortcut("W")),
-        ("Command Palette", format_primary_shortcut("K")),
-        ("Pending Asks Hub", format_primary_shortcut("J")),
+        ("Quick terminal", format_primary_shortcut("N")),
+        ("New tab", format_primary_shortcut("T")),
+        ("New workspace", format_secondary_shift_shortcut("N")),
+        ("Split right", format_primary_shortcut("D")),
+        ("Split down", format_split_down_shortcut()),
+        ("Toggle pane zoom", format_secondary_shift_shortcut("Z")),
+        ("Close active pane", format_primary_shortcut("W")),
+        ("Command palette", format_primary_shortcut("K")),
+        ("Pending asks hub", format_primary_shortcut("J")),
         (
-            "Go to Next Waiting Tab",
+            "Go to next waiting tab",
             format_secondary_shift_shortcut("U"),
         ),
         (
-            "Hook Inspector",
+            "Hook inspector",
             format_secondary_shift_shortcut(HOOK_INSPECTOR_KEY),
         ),
-        ("Toggle Agent View", format_secondary_shift_shortcut("V")),
+        ("Toggle agent view", format_secondary_shift_shortcut("V")),
         ("Settings", format_primary_shortcut(",")),
-        ("Toggle Sidebar", format_primary_shortcut("B")),
-        (
-            "System Telemetry Monitor",
-            format_secondary_shift_shortcut("M"),
-        ),
-        ("Find in Terminal", format_primary_shortcut("F")),
-        ("Restart Shell", format_secondary_shift_shortcut("R")),
-        ("Switch Tab 1..9", format_primary_shortcut("1..9")),
-        ("Bigger Terminal Text", format_text_size_shortcut("+")),
-        ("Smaller Terminal Text", format_text_size_shortcut("-")),
-        ("Default Terminal Text Size", format_text_size_shortcut("0")),
+        ("Toggle sidebar", format_primary_shortcut("B")),
+        ("System monitor", format_secondary_shift_shortcut("M")),
+        ("Find in terminal", format_primary_shortcut("F")),
+        ("Restart shell", format_secondary_shift_shortcut("R")),
+        ("Switch tab 1..9", format_primary_shortcut("1..9")),
+        ("Bigger terminal text", format_text_size_shortcut("+")),
+        ("Smaller terminal text", format_text_size_shortcut("-")),
+        ("Default terminal text size", format_text_size_shortcut("0")),
     ];
     let focus = vec![
-        ("Focus Pane Left", format_primary_alt_shortcut("←")),
-        ("Focus Pane Right", format_primary_alt_shortcut("→")),
-        ("Focus Pane Up", format_primary_alt_shortcut("↑")),
-        ("Focus Pane Down", format_primary_alt_shortcut("↓")),
+        ("Focus pane left", format_primary_alt_shortcut("←")),
+        ("Focus pane right", format_primary_alt_shortcut("→")),
+        ("Focus pane up", format_primary_alt_shortcut("↑")),
+        ("Focus pane down", format_primary_alt_shortcut("↓")),
     ];
     let history = vec![
-        ("Scroll One Page", "⇧PgUp  ⇧PgDn".into()),
+        ("Scroll one page", "⇧PgUp  ⇧PgDn".into()),
         (
-            "Scroll to Top or Bottom",
+            "Scroll to top or bottom",
             if cfg!(target_os = "macos") {
                 "⇧Home  ⇧End  ⌘↑  ⌘↓".into()
             } else {
@@ -65,9 +62,9 @@ pub fn shortcut_groups() -> [(&'static str, Vec<Shortcut>); 4] {
         ),
     ];
     let settings = vec![
-        ("Search Settings", format_primary_shortcut("F")),
-        ("Move Between Settings", "Tab  ⇧Tab".into()),
-        ("Reset the Chosen Setting", "⌫".into()),
+        ("Search settings", format_primary_shortcut("F")),
+        ("Move between settings", "Tab  ⇧Tab".into()),
+        ("Reset the chosen setting", "⌫".into()),
         ("Leave Settings", "Esc".into()),
     ];
     [
