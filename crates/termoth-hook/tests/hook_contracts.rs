@@ -2605,7 +2605,7 @@ async fn broken_character_sent_after(
 }
 
 /// Arguments that many commands repeat are rated within a budget. What is past it is said to be
-/// unchecked, and the least nested command is rated before the others.
+/// unchecked.
 #[test]
 fn a_payload_past_the_rating_budget_is_not_fully_checked() -> Result<(), Box<dyn Error>> {
     let (redactor, classifier) = (Redactor::new()?, RiskClassifier::new()?);

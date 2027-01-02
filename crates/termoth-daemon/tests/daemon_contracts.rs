@@ -376,6 +376,8 @@ async fn multi_client_detach_reattach_survival_and_vt_pty_contract() -> Result<(
     let attached1 = client1.attach_pane(pane_id, size).await?;
     assert_eq!(attached1.pane_id, pane_id);
     assert_eq!(attached1.frame.dirty, RenderDirtyKind::Full);
+    // On Windows cmd.exe titles its own console, possibly before this attach.
+    #[cfg(unix)]
     assert_eq!(attached1.summary.title.as_deref(), Some("session-1"));
 
     let mut screen1 = BTreeMap::new();
