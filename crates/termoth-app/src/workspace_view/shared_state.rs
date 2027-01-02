@@ -9,6 +9,7 @@ use gpui::{Subscription, Task};
 use termoth_protocol::{PaneId, PanePidInfo, TerminalSize};
 
 use super::agent_bar::AgentBar;
+use super::dismiss::DismissRequests;
 use super::notifications::Notifications;
 use super::resume::ResumeState;
 use super::{PaneEntry, PendingResume, QuestionText, quota};
@@ -46,6 +47,7 @@ pub(super) struct SharedState {
     pub(super) quota: quota::QuotaState,
     /// A resume lost its connection: the next one looks for its pane.
     pub(super) resume_unheard: bool,
+    pub(super) dismiss: DismissRequests,
     /// What the running request to forget sessions sent.
     pub(super) forgetting: Option<ForgetPlan>,
     /// When each waiting pane was seen to start waiting.

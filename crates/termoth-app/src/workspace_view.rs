@@ -830,6 +830,7 @@ impl WorkspaceView {
                 peer_resume: None,
                 quota: quota::QuotaState::default(),
                 resume_unheard: false,
+                dismiss: dismiss::DismissRequests::default(),
                 forgetting: None,
                 waiting_seen_ms: HashMap::new(),
                 agent_bar: AgentBar::default(),
@@ -3770,6 +3771,7 @@ impl WorkspaceView {
         }
         self.shared.daemon_state = DaemonConnectionState::Reconnecting;
         self.shared.daemon_build = DaemonBuild::Current;
+        self.shared.dismiss.connection_changed();
         self.apply_daemon_build(window, cx);
         self.win.notices.retry_restart();
         self.cancel_asks_hub_deny_reason_editing();
@@ -4109,6 +4111,7 @@ impl WorkspaceView {
                     .control_plane
                     .on_connected(connection_generation);
                 // Before the rest, which may ask whether a sheet is open.
+                self.shared.dismiss.connection_changed();
                 effects.push(WindowEffect::QuotaReset);
                 effects.push(WindowEffect::ConnectionChanged {
                     connected: true,
@@ -4154,6 +4157,7 @@ impl WorkspaceView {
                     self.shared.question_texts.clear();
                     self.shared.control_plane.on_disconnected();
                 }
+                self.shared.dismiss.connection_changed();
                 effects.push(WindowEffect::ConnectionChanged {
                     connected: false,
                     reset,
@@ -4178,6 +4182,7 @@ impl WorkspaceView {
                 self.shared.daemon_build = DaemonBuild::Current;
                 self.shared.truncated_ask_ids.clear();
                 self.shared.control_plane.on_disconnected();
+                self.shared.dismiss.connection_changed();
                 effects.push(WindowEffect::QuotaReset);
                 effects.push(WindowEffect::ConnectionChanged {
                     connected: false,

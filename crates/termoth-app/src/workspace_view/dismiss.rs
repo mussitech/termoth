@@ -22,17 +22,31 @@ use crate::chrome::scroll_hint::scroll_by_key;
 use crate::control_plane_state::agent_question_parties;
 use crate::runtime::{DismissRun, DismissStop, DismissSupportAnswer};
 
-/// The dismissal of one window.
+/// What can be dismissed on this connection, and the request running.
 #[derive(Debug, Default)]
-pub(super) struct QuestionDismiss {
+pub(super) struct DismissRequests {
     /// The latest answer on this connection.
     support: Option<DismissSupportAnswer>,
     checking: bool,
     /// Changes with the connection, so that an answer of an earlier one is dropped.
     connection: u64,
-    dialog: Option<DismissDialog>,
     /// What the request running sent.
     running: Option<Vec<DismissTarget>>,
+}
+
+impl DismissRequests {
+    /// An answer about support never carries over to another connection.
+    pub(super) fn connection_changed(&mut self) {
+        self.support = None;
+        self.checking = false;
+        self.connection = self.connection.wrapping_add(1);
+    }
+}
+
+/// The confirmation and the result one window shows.
+#[derive(Debug, Default)]
+pub(super) struct QuestionDismiss {
+    dialog: Option<DismissDialog>,
     report: Option<DismissReport>,
     /// The report has been on screen, so the next opening of the list starts without it.
     report_seen: bool,
@@ -48,24 +62,24 @@ impl QuestionDismiss {
 impl WorkspaceView {
     /// Asks, off the UI thread, whether questions can be dismissed.
     pub(super) fn check_dismiss_support(&mut self, cx: &mut Context<Self>) {
-        if cfg!(windows) || self.win.question_dismiss.checking {
+        if cfg!(windows) || self.shared.dismiss.checking {
             return;
         }
         let Some(answer) = self.shared.daemon.read_mthop_dismiss_support() else {
             return;
         };
-        self.win.question_dismiss.checking = true;
-        let connection = self.win.question_dismiss.connection;
+        self.shared.dismiss.checking = true;
+        let connection = self.shared.dismiss.connection;
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let answer = answer
                 .await
                 .unwrap_or_else(|_| Err("the check stopped".to_owned()));
             let _ = this.update(cx, |view, cx| {
-                if view.win.question_dismiss.connection != connection {
+                if view.shared.dismiss.connection != connection {
                     return;
                 }
-                view.win.question_dismiss.checking = false;
-                view.win.question_dismiss.support = Some(answer);
+                view.shared.dismiss.checking = false;
+                view.shared.dismiss.support = Some(answer);
                 cx.notify();
             });
         })
@@ -82,13 +96,10 @@ impl WorkspaceView {
         self.check_dismiss_support(cx);
     }
 
-    /// A confirmation and an answer about support never carry over to another connection.
+    /// A confirmation never carries over to another connection. Support is asked again, after
+    /// [`DismissRequests::connection_changed`].
     pub(super) fn dismiss_on_connection_change(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.win.question_dismiss;
-        state.dialog = None;
-        state.support = None;
-        state.checking = false;
-        state.connection = state.connection.wrapping_add(1);
+        self.win.question_dismiss.dialog = None;
         if self.win.control_plane.asks_hub.open {
             self.check_dismiss_support(cx);
         }
@@ -106,9 +117,9 @@ impl WorkspaceView {
     }
 
     fn can_dismiss(&self) -> bool {
-        self.win.question_dismiss.running.is_none()
+        self.shared.dismiss.running.is_none()
             && matches!(
-                self.win.question_dismiss.support,
+                self.shared.dismiss.support,
                 Some(Ok(Some(MthopDismissSupport::Available)))
             )
     }
@@ -167,7 +178,7 @@ impl WorkspaceView {
             return;
         };
         let sent = dialog.picked();
-        if sent.is_empty() || self.win.question_dismiss.running.is_some() {
+        if sent.is_empty() || self.shared.dismiss.running.is_some() {
             return;
         }
         self.win.question_dismiss.report = None;
@@ -180,14 +191,14 @@ impl WorkspaceView {
             self.finish_dismiss(&sent, &run, cx);
             return;
         };
-        self.win.question_dismiss.running = Some(sent);
+        self.shared.dismiss.running = Some(sent);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let run = run.await.unwrap_or_else(|_| DismissRun {
                 results: Vec::new(),
                 stopped: Some(DismissStop::Unknown),
             });
             let _ = this.update(cx, |view, cx| {
-                if let Some(sent) = view.win.question_dismiss.running.take() {
+                if let Some(sent) = view.shared.dismiss.running.take() {
                     view.finish_dismiss(&sent, &run, cx);
                 }
                 cx.notify();
@@ -201,11 +212,10 @@ impl WorkspaceView {
         // No button is left that can only fail again.
         match run.stopped {
             Some(DismissStop::NotInstalled) => {
-                self.win.question_dismiss.support =
-                    Some(Ok(Some(MthopDismissSupport::NotInstalled)));
+                self.shared.dismiss.support = Some(Ok(Some(MthopDismissSupport::NotInstalled)));
             }
             Some(DismissStop::TooOld) => {
-                self.win.question_dismiss.support = Some(Ok(Some(MthopDismissSupport::TooOld)));
+                self.shared.dismiss.support = Some(Ok(Some(MthopDismissSupport::TooOld)));
             }
             _ => {}
         }
@@ -346,12 +356,12 @@ impl WorkspaceView {
 
     /// What the asks list shows about dismissing.
     pub(super) fn dismiss_view(&self) -> DismissView {
-        let state = &self.win.question_dismiss;
+        let (state, requests) = (&self.win.question_dismiss, &self.shared.dismiss);
         let offered = matches!(
-            state.support,
+            requests.support,
             Some(Ok(Some(MthopDismissSupport::Available)))
         );
-        let status: Option<SharedString> = if let Some(sent) = &state.running {
+        let status: Option<SharedString> = if let Some(sent) = &requests.running {
             let what = match sent.len() {
                 1 => "1 question".to_owned(),
                 n => format!("{n} questions"),
@@ -360,7 +370,7 @@ impl WorkspaceView {
         } else if cfg!(windows) {
             Some("Dismissing questions is not available on Windows yet.".into())
         } else {
-            match &state.support {
+            match &requests.support {
                 None | Some(Ok(Some(MthopDismissSupport::Available))) => None,
                 Some(Ok(None)) => Some(
                     "To dismiss questions, restart the daemon, which closes every terminal.".into(),
@@ -382,7 +392,7 @@ impl WorkspaceView {
         };
         DismissView {
             offered,
-            running: state
+            running: requests
                 .running
                 .iter()
                 .flatten()
