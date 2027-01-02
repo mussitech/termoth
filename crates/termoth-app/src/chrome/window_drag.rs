@@ -77,8 +77,16 @@ pub fn press_control(window: &Window, cx: &mut App) {
 /// Whether the press behind this click dragged the window instead.
 #[must_use]
 pub fn took_click(event: &ClickEvent, cx: &App) -> bool {
+    // The event's own positions cover a drag that ended before it was followed once: the window
+    // has not moved then.
     #[cfg(target_os = "macos")]
-    return matches!(event, ClickEvent::Mouse(_)) && armed::was_drag(cx);
+    return match event {
+        ClickEvent::Mouse(mouse) => {
+            (mouse.up.position - mouse.down.position).magnitude() > termoth_macos::DRAG_THRESHOLD
+                || armed::was_drag(cx)
+        }
+        _ => false,
+    };
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (event, cx);

@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 /// How far the pointer travels, in points, before a press is a drag and no longer a click.
-const DRAG_THRESHOLD: f64 = 3.0;
+pub const DRAG_THRESHOLD: f64 = 3.0;
 
 /// How long the pointer may move with a window the system's drag does not move.
 const NATIVE_GRACE: Duration = Duration::from_millis(60);
@@ -124,9 +124,14 @@ impl Gesture {
             Phase::Asked { pointer, stalled } => {
                 if sample.server_moved || !sample.origin.is_at(self.start) {
                     Step::End(None)
-                } else if sample.pointer.is_at(pointer) {
-                    // A pointer that has not moved would not have moved the window either.
+                } else if sample.pointer.is_at(pointer) || target.is_at(self.start) {
+                    // A pointer that has not moved, or one that only pushes into the menu bar,
+                    // would not have moved the window either.
                     if sample.held {
+                        self.phase = Phase::Asked {
+                            pointer,
+                            stalled: None,
+                        };
                         Step::Wait
                     } else {
                         Step::End(None)
@@ -219,6 +224,15 @@ mod tests {
             ..sample(at(10.0, 0.0), ORIGIN, 500)
         };
         assert_eq!(asked().next(unheard), Step::End(None));
+        // Pushed up against the menu bar, a window the system holds cannot move.
+        let mut gesture = asked();
+        for millis in [100, 200] {
+            let pushed = Sample {
+                max_y: ORIGIN.y,
+                ..sample(at(0.0, 40.0), ORIGIN, millis)
+            };
+            assert_eq!(gesture.next(pushed), Step::Wait);
+        }
     }
 
     #[test]

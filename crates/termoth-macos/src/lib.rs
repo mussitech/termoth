@@ -13,6 +13,7 @@ mod window_drag;
 #[allow(unsafe_code)]
 mod sys;
 
+pub use gesture::DRAG_THRESHOLD;
 pub use sys::intercept_quit;
 pub use window_drag::WindowDrag;
 
