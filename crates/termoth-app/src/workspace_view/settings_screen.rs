@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
     WeakEntity, Window, div, px,
 };
-use termoth_protocol::HookDetailKind;
+use termoth_protocol::{ApprovalLevel, HookDetailKind};
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
@@ -35,6 +35,8 @@ pub(super) struct SettingsScreen {
     pub(super) query: String,
     /// The search result the keyboard is on.
     pub(super) cursor: usize,
+    /// The approval level saved, as last read.
+    pub(super) approval_level: ApprovalLevel,
     pub(super) scroll: ScrollHandle,
     /// The row of sections of a narrow window.
     sections: ScrollHandle,
@@ -129,6 +131,18 @@ impl WorkspaceView {
             .open_settings(self.control_plane.settings_section);
         self.enter_settings_section(active_before, fresh, cx);
         self.sync_focus(window, cx);
+    }
+
+    /// Opens Settings on the approval level, for the level named elsewhere.
+    pub(super) fn show_approval_level(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some(hit) = search("approval level")
+            .into_iter()
+            .find(|hit| hit.setting == Some(SettingId::ApprovalLevel))
+        {
+            self.jump_to_setting(&hit, cx);
+        }
+        cx.notify();
     }
 
     /// Opens Settings on About, for the application menu.
@@ -267,6 +281,10 @@ impl WorkspaceView {
             }
             SettingsCommand::Daemon(command) => self.run_daemon_settings_command(command, cx),
             SettingsCommand::ForgetAge(age) => self.choose_forget_age(age),
+            SettingsCommand::ApprovalLevel(level) => self.choose_level(level, cx),
+            SettingsCommand::AskBeforeClosing(choice) => {
+                self.choose_ask_before_closing(choice, cx);
+            }
             SettingsCommand::Updates(on) => {
                 if on != self.update_checks_enabled() {
                     self.toggle_update_checks(cx);
@@ -298,6 +316,10 @@ impl WorkspaceView {
                 self.read_daemon_settings();
                 changed = true;
             }
+        }
+        if let Some(level) = self.daemon_unsaved.due_level() {
+            self.choose_level(level, cx);
+            changed |= self.daemon_unsaved.approval_level().is_none();
         }
         let was = self.update_checks_enabled();
         if self.update.switch.retry() {

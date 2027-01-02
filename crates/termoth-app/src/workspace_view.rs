@@ -4048,6 +4048,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            DaemonUiEvent::ApprovalLevelSent => self.read_daemon_settings(),
             DaemonUiEvent::Connected {
                 existing_panes,
                 pane_tags,
@@ -9694,7 +9695,7 @@ impl Render for WorkspaceView {
             .capture_key_down(cx.listener(Self::handle_key_down))
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 let key = event.keystroke.key.as_str();
-                this.enter_repeat_guard.released(key);
+                this.enter_repeat_guard.released(key, Instant::now());
                 this.arrow_down.released(key);
             }))
             // The card and hand of a link follow the modifier, also over a pane without focus.
@@ -9779,6 +9780,17 @@ impl Render for WorkspaceView {
         if self.control_plane.asks_hub.open {
             let asks_model = self.build_asks_hub_model();
             let asks_actions = AsksHubActions {
+                on_open_level: {
+                    let view = view.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            // Settings shows under the pointer: a second click is not for it.
+                            this.swallow_repeat_clicks = true;
+                            this.close_asks_hub(window, cx);
+                            this.show_approval_level(window, cx);
+                        });
+                    })
+                },
                 on_dismiss: {
                     let view = view.clone();
                     Rc::new(move |window, cx| {

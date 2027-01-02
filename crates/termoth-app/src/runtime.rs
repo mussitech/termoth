@@ -408,6 +408,8 @@ pub enum DaemonUiEvent {
         waits: Vec<PaneWait>,
         connection_generation: u64,
     },
+    /// The daemon answered, or was given up on, about the approval level.
+    ApprovalLevelSent,
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
     /// Reply to [`DaemonBridge::find_in_pane`].
@@ -571,6 +573,7 @@ pub enum DaemonUiEvent {
 impl fmt::Debug for DaemonUiEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ApprovalLevelSent => f.write_str("ApprovalLevelSent"),
             Self::Connected {
                 existing_panes,
                 embedded,
@@ -1465,12 +1468,15 @@ impl DaemonBridge {
         self.settings.level_in_force()
     }
 
-    /// Saves the approval level and tells the daemon, now or on the next connection. `false` when
-    /// it could not be saved. Asks already waiting keep waiting.
-    pub fn choose_approval_level(&self, level: ApprovalLevel) -> bool {
-        if !self.settings.choose_level(level) {
-            return false;
-        }
+    /// Saves the approval level and tells the daemon, now or on the next connection. Asks already
+    /// waiting keep waiting.
+    ///
+    /// # Errors
+    ///
+    /// It could not be saved, and the daemon is not told: what was saved then, `None` when there
+    /// is nowhere to save.
+    pub fn choose_approval_level(&self, level: ApprovalLevel) -> Result<(), Option<Before>> {
+        self.settings.choose_level(level)?;
         let client = self
             .state
             .lock()
@@ -1479,10 +1485,14 @@ impl DaemonBridge {
             .clone();
         if let Some(client) = client {
             let link = Arc::clone(&self.settings);
-            self.rt
-                .spawn(async move { link.keep_level_sent(&client).await });
+            let event_tx = self.event_tx.clone();
+            self.rt.spawn(async move {
+                link.keep_level_sent(&client).await;
+                // The screen shows the level in force.
+                let _ = event_tx.send(DaemonUiEvent::ApprovalLevelSent).await;
+            });
         }
-        true
+        Ok(())
     }
 
     /// Saves one setting and tells the daemon, now or on the next connection.
@@ -1824,7 +1834,11 @@ impl DaemonBridge {
             settings.send_changed(&client).await;
             if settings.send_level(&client).await {
                 let (link, client) = (Arc::clone(&settings), Arc::clone(&client));
-                tokio::spawn(async move { link.keep_level_sent(&client).await });
+                let event_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    link.keep_level_sent(&client).await;
+                    let _ = event_tx.send(DaemonUiEvent::ApprovalLevelSent).await;
+                });
             }
 
             if event_tx

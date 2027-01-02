@@ -30,6 +30,7 @@ pub enum DaemonSettingsCommand {
 pub struct DaemonUnsaved {
     history: Option<(u16, Before)>,
     approval_wait: Option<(u16, Before)>,
+    approval_level: Option<(ApprovalLevel, Before)>,
 }
 
 impl DaemonUnsaved {
@@ -42,6 +43,30 @@ impl DaemonUnsaved {
             DaemonSettingsCommand::ApprovalWait(secs) => {
                 self.approval_wait = failed.map(|before| (secs, before));
             }
+        }
+    }
+
+    /// Notes how saving the approval level went, as [`Self::note`] does.
+    pub fn note_level(&mut self, level: ApprovalLevel, failed: Option<Before>) {
+        self.approval_level = failed.map(|before| (level, before));
+    }
+
+    /// The approval level still to be saved.
+    #[must_use]
+    pub fn approval_level(&self) -> Option<ApprovalLevel> {
+        self.approval_level.as_ref().map(|(level, _)| *level)
+    }
+
+    /// The level to save again, by the rule of [`Self::due`].
+    pub fn due_level(&mut self) -> Option<ApprovalLevel> {
+        let (level, before) = self.approval_level.as_ref()?;
+        let level = *level;
+        match before.replaced()? {
+            true => {
+                self.approval_level = None;
+                None
+            }
+            false => Some(level),
         }
     }
 
@@ -214,6 +239,12 @@ impl DaemonSettingsFiles {
                 ApprovalLevel::AskMe
             }
         }
+    }
+
+    /// What the file of the level is now, for a save of it that failed.
+    #[must_use]
+    pub fn level_before(&self) -> Before {
+        Before::of(self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE))
     }
 
     /// # Errors

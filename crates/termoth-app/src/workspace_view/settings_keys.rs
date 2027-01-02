@@ -52,8 +52,7 @@ impl WorkspaceView {
             } else {
                 self.settings.clear_search();
                 // Held, it must not go on to leave Settings.
-                self.enter_repeat_guard
-                    .arm_pressed(key, Instant::now(), cx.compositor_name());
+                self.take_press(key, cx);
             }
             return true;
         }
@@ -103,6 +102,10 @@ impl WorkspaceView {
         }
         if let Some(id) = self.settings.focus {
             if self.handle_setting_row_key(id, key, cx) {
+                // Held, a switch must not flip over and over.
+                if matches!(key, "enter" | "space") {
+                    self.take_press(key, cx);
+                }
                 return;
             }
         } else if !self.settings.query.is_empty() {
@@ -116,6 +119,8 @@ impl WorkspaceView {
                 "enter" => {
                     if let Some(hit) = hits.get(self.settings.cursor) {
                         self.jump_to_setting(hit, cx);
+                        // Held, it must not go on to change the row it went to.
+                        self.take_press(key, cx);
                     }
                     return;
                 }
@@ -162,6 +167,12 @@ impl WorkspaceView {
         }
     }
 
+    /// This press of `key` did its one thing: its repeats are dropped.
+    fn take_press(&mut self, key: &str, cx: &Context<Self>) {
+        self.enter_repeat_guard
+            .arm_once(key, Instant::now(), cx.compositor_name());
+    }
+
     /// From the sections through the rows that can be changed, and back.
     fn tab_through_settings(&mut self, back: bool) {
         if !self.settings.query.is_empty() {
@@ -202,7 +213,7 @@ impl WorkspaceView {
                 self.run_optional(step(usize::from(state.selected != Some(1))), cx);
             }
             (
-                SettingKind::Switch | SettingKind::Segmented,
+                SettingKind::Switch | SettingKind::Segmented | SettingKind::Choices,
                 "left" | "right" | "up" | "down" | "home" | "end",
             ) => {
                 let next = next_option(key, state.selected, state.options.len());

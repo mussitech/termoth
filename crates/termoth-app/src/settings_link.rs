@@ -80,17 +80,21 @@ impl SettingsLink {
         }
     }
 
-    /// Saves the level for [`Self::send_level`]. `false` when it could not be saved.
-    pub(crate) fn choose_level(&self, level: ApprovalLevel) -> bool {
+    /// Saves the level for [`Self::send_level`].
+    ///
+    /// # Errors
+    ///
+    /// It could not be saved: what was saved then, `None` when there is nowhere to save.
+    pub(crate) fn choose_level(&self, level: ApprovalLevel) -> Result<(), Option<Before>> {
         let Some(files) = &self.files else {
-            return false;
+            return Err(None);
         };
         // shortcut: a few bytes written on the UI thread, move off it if a slow disk shows.
-        let saved = files.save_approval_level(level);
-        if let Err(err) = &saved {
+        if let Err(err) = files.save_approval_level(level) {
             tracing::warn!(kind = err.kind(), "failed to save the approval level");
+            return Err(Some(files.level_before()));
         }
-        saved.is_ok()
+        Ok(())
     }
 
     /// Tells the daemon the saved level. Until it confirms one, it keeps what it had, and a
@@ -181,5 +185,25 @@ impl SettingsLink {
             Ok(Err(err)) => tracing::debug!(error = %err, "daemon settings not sent"),
             Err(_) => tracing::debug!("daemon settings not answered in time"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_that_was_not_saved_is_not_the_chosen_one() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("termoth-unsaved-{}", std::process::id()));
+        // A folder where the file goes makes the save fail.
+        std::fs::create_dir_all(dir.join("daemon-approval-level"))?;
+        let link = SettingsLink::new(Some(DaemonSettingsFiles::beside(dir.join("ui.json"))));
+        let chosen = link.choose_level(ApprovalLevel::Full);
+        let level = link.approval_level();
+        std::fs::remove_dir_all(&dir)?;
+        assert!(chosen.is_err());
+        assert_ne!(level, ApprovalLevel::Full);
+        Ok(())
     }
 }

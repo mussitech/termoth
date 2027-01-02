@@ -8,6 +8,9 @@ use gpui::Modifiers;
 // shortcut: a longer custom delay gets through; read the system's setting if someone has one.
 const ENTER_REPEAT_QUIET_GAP: Duration = Duration::from_millis(800);
 
+/// Longer than what parts the release and the press of an X11 repeat, which arrive together.
+const X11_REPEAT_PAIR: Duration = Duration::from_millis(20);
+
 fn within_quiet_gap(since: Instant, now: Instant) -> bool {
     now.saturating_duration_since(since) < ENTER_REPEAT_QUIET_GAP
 }
@@ -25,6 +28,9 @@ pub(super) struct EnterRepeatGuard {
     until_release: bool,
     /// A release of the key has come, in a guard that does not wait for one.
     let_go: bool,
+    /// Whether a release followed by a pause ends the guard: see [`Self::arm_once`].
+    release_counts: bool,
+    released_at: Option<Instant>,
     /// When a dialog last closed on an answer that came after its press.
     answered: Option<Instant>,
 }
@@ -68,6 +74,14 @@ impl EnterRepeatGuard {
         }
     }
 
+    /// So that one press of `key` changes one thing on the screen it stays on. As
+    /// [`Self::arm_pressed`], but on X11 a release with no press right behind it is a real one,
+    /// so that a new press acts at once. Not for what answers an ask.
+    pub(super) fn arm_once(&mut self, key: &str, now: Instant, compositor: &str) {
+        self.arm_pressed(key, now, compositor);
+        self.release_counts = compositor == "X11";
+    }
+
     /// For what the system opened, by a key it does not tell: `Enter` or `Space`.
     pub(super) fn arm_opening(&mut self, now: Instant) {
         self.arm_key(now, "open", false);
@@ -82,9 +96,11 @@ impl EnterRepeatGuard {
         self.key = key;
         self.until_release = until_release;
         self.let_go = false;
+        self.release_counts = false;
+        self.released_at = None;
     }
 
-    pub(super) fn released(&mut self, key: &str) {
+    pub(super) fn released(&mut self, key: &str, now: Instant) {
         if !self.counts(key) {
             return;
         }
@@ -92,6 +108,7 @@ impl EnterRepeatGuard {
             self.last_press = None;
         } else {
             self.let_go = true;
+            self.released_at = self.release_counts.then_some(now);
         }
     }
 
@@ -156,7 +173,11 @@ impl EnterRepeatGuard {
         let soon = within_quiet_gap(last, now);
         // shortcut: on X11 a key whose first repeat comes after the gap gets through; ask the
         // X server for its repeat state if someone meets that.
-        let repeat = self.counts(key) && (is_held || self.until_release || soon);
+        let pressed_anew = self
+            .released_at
+            .take()
+            .is_some_and(|at| now.saturating_duration_since(at) > X11_REPEAT_PAIR);
+        let repeat = self.counts(key) && !pressed_anew && (is_held || self.until_release || soon);
         self.last_press = repeat.then_some(now);
         if repeat {
             self.let_go = false;
@@ -238,19 +259,19 @@ mod tests {
         for ms in [6500, 8000, 12000] {
             assert!(guard.drops("escape", false, at(ms)), "repeat at {ms} ms");
         }
-        guard.released("escape");
+        guard.released("escape", at(6000));
         assert!(!guard.drops("escape", false, at(12001)));
 
         // On X11 a release may be false, so the quiet gap ends it.
         guard.arm_pressed("escape", at(13000), "X11");
-        guard.released("escape");
+        guard.released("escape", at(13000));
         assert!(guard.drops("escape", false, at(13660)));
         assert!(!guard.drops("escape", false, at(15000)));
 
         // A press that closed something is let go like `Escape`: a new one acts at once.
         guard.arm_pressed("space", at(16000), "");
         assert!(guard.drops("space", false, at(18000)));
-        guard.released("space");
+        guard.released("space", at(18000));
         assert!(!guard.drops("space", false, at(18001)));
 
         // After `Cmd` or the focus, no release may come, so the quiet gap ends it.
@@ -296,7 +317,7 @@ mod tests {
         guard.arm(at(600_000));
         guard.clicked();
         assert!(guard.drops("enter", false, at(600_100)));
-        guard.released("enter");
+        guard.released("enter", at(600_100));
         guard.clicked();
         assert!(!guard.drops("enter", false, at(600_200)));
 

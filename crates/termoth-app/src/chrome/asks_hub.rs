@@ -347,6 +347,8 @@ pub struct AsksHubActions {
     pub on_dismiss_question: UiCallback<String>,
     pub on_dismiss_old_questions: UiAction,
     pub on_dismiss_dismiss_report: UiAction,
+    /// The level named in the header opens where it is chosen.
+    pub on_open_level: UiAction,
 }
 
 impl fmt::Debug for AsksHubActions {
@@ -1312,7 +1314,17 @@ pub fn render_asks_hub(
                         .child(count_text),
                 )
                 .children(model.level.map(|level| {
+                    let on_open = Rc::clone(&actions.on_open_level);
+                    let hover_fg = theme.colors.papel;
                     div()
+                        .id("asks-hub-level")
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(hover_fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_open(window, cx);
+                        })
                         .min_w(px(0.0))
                         .truncate()
                         .font(cap_font.clone())
