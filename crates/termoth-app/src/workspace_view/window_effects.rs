@@ -622,7 +622,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let report = plan.report(reply, |raw| self.sanitize(raw));
+        let report = plan.report(reply, |raw| self.shared.sanitize(raw));
         self.win.peer_forget.leaving = report
             .leaves_by_itself()
             .then(|| self.dismiss_peer_report_later(window, cx));

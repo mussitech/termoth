@@ -149,8 +149,7 @@ use crate::chrome::{
     RenameTarget, SanitizedGitSummary, aggregate_cursor_state, bounded_utf8_prefix,
     chrome_hairline, collapse_home_prefix, current_home_dir, format_display_path,
     format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
-    resolve_inline_rename_seed, sanitize_display_text_opt, tab_shortcut_hint, ui_body_font,
-    ui_label_font,
+    resolve_inline_rename_seed, tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{
     ControlPlaneState, ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
@@ -905,10 +904,6 @@ impl WorkspaceView {
             .is_none_or(|saver| !saver.save_choice(choice, value))
     }
 
-    fn sanitize(&self, raw: &str) -> String {
-        sanitize_display_text_opt(self.redactor.as_deref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
-    }
-
     fn sync_control_plane_active(&self) {
         self.shared
             .daemon
@@ -1033,19 +1028,21 @@ impl WorkspaceView {
     }
 
     fn sanitized_tab_fallback_title(&self, path: &Path) -> String {
-        self.sanitize(&default_tab_fallback_title(
+        self.shared.sanitize(&default_tab_fallback_title(
             path,
             self.shared.home_dir.as_deref(),
         ))
     }
 
     fn sanitize_git_snapshot(&self, snapshot: &RepoSnapshot) -> SanitizedGitSummary {
-        let head_label = SharedString::from(self.sanitize(&format_head_ref(&snapshot.head_ref)));
+        let head_label =
+            SharedString::from(self.shared.sanitize(&format_head_ref(&snapshot.head_ref)));
         let worktree_tag = match &snapshot.worktree_kind {
             WorktreeKind::Main => None,
-            WorktreeKind::Linked { name } => {
-                Some(SharedString::from(format!("wt:{}", self.sanitize(name))))
-            }
+            WorktreeKind::Linked { name } => Some(SharedString::from(format!(
+                "wt:{}",
+                self.shared.sanitize(name)
+            ))),
         };
         SanitizedGitSummary {
             head_label,
@@ -1213,7 +1210,7 @@ impl WorkspaceView {
         let entry = self.shared.panes.get(&pane_id);
         let osc = entry
             .and_then(|e| e.title.as_deref())
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| self.shared.sanitize(raw));
         let cwd = entry
             .and_then(|e| e.cwd.as_deref())
             .map(|raw| self.sanitize_path(raw));
@@ -1238,7 +1235,7 @@ impl WorkspaceView {
             .win
             .workspace
             .pane_custom_title(pane_id)
-            .map(|raw| self.sanitize(raw))
+            .map(|raw| self.shared.sanitize(raw))
             .filter(|s| !s.trim().is_empty())
         {
             return smart_session_title(Some(&custom), None, None, "Shell");
@@ -1250,12 +1247,12 @@ impl WorkspaceView {
         let entry = self.shared.panes.get(&tab.active_pane);
         let osc = entry
             .and_then(|e| e.title.as_deref())
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| self.shared.sanitize(raw));
         let cwd = entry
             .and_then(|e| e.cwd.as_deref())
             .map(|raw| self.sanitize_path(raw));
         let fallback = if !tab.title.trim().is_empty() && tab.title.trim() != "/" {
-            self.sanitize(&tab.title)
+            self.shared.sanitize(&tab.title)
         } else {
             self.sanitized_tab_fallback_title(&project.root_path)
         };
@@ -1271,7 +1268,7 @@ impl WorkspaceView {
         if let Some(custom) = tab
             .custom_title
             .as_deref()
-            .map(|raw| self.sanitize(raw))
+            .map(|raw| self.shared.sanitize(raw))
             .filter(|s| !s.trim().is_empty())
         {
             return smart_session_title(Some(&custom), None, None, "Shell");
@@ -1315,7 +1312,7 @@ impl WorkspaceView {
                     .projects()
                     .iter()
                     .find(|p| p.id == project_id)
-                    .map(|p| self.sanitize(&p.name))
+                    .map(|p| self.shared.sanitize(&p.name))
                     .unwrap_or_default();
                 (current.clone(), current)
             }
@@ -1326,7 +1323,10 @@ impl WorkspaceView {
                 .iter()
                 .find_map(|project| {
                     project.tabs.iter().find(|t| t.id == tab_id).map(|tab| {
-                        let custom = tab.custom_title.as_deref().map(|raw| self.sanitize(raw));
+                        let custom = tab
+                            .custom_title
+                            .as_deref()
+                            .map(|raw| self.shared.sanitize(raw));
                         let auto_title = self.tab_auto_display_title(tab, project);
                         resolve_inline_rename_seed(custom.as_deref(), &auto_title)
                     })
@@ -1337,7 +1337,7 @@ impl WorkspaceView {
                     .win
                     .workspace
                     .pane_custom_title(pane_id)
-                    .map(|raw| self.sanitize(raw));
+                    .map(|raw| self.shared.sanitize(raw));
                 let auto_title = self.pane_auto_display_title(pane_id);
                 resolve_inline_rename_seed(custom.as_deref(), &auto_title)
             }
@@ -1361,7 +1361,7 @@ impl WorkspaceView {
         }
         let sanitized = state
             .trimmed_draft()
-            .map(|draft| self.sanitize(&draft))
+            .map(|draft| self.shared.sanitize(&draft))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
@@ -3261,13 +3261,13 @@ impl WorkspaceView {
                 Ok(pane_id)
             }
             Ok(MthopResumeOutcome::Refused(why)) => Err(resume_refusal_text(why).into()),
-            Ok(MthopResumeOutcome::Failed(reason)) => Err(self.sanitize(&reason).into()),
+            Ok(MthopResumeOutcome::Failed(reason)) => Err(self.shared.sanitize(&reason).into()),
             Err(reason) => {
                 // The request may have gone through all the same.
                 self.shared.daemon.list_panes();
                 // On a lost connection that list is dropped: list again after the next one.
                 self.shared.resume_unheard |= matches!(pane, ResumedPane::Lost);
-                Err(self.sanitize(&reason).into())
+                Err(self.shared.sanitize(&reason).into())
             }
         }
     }
@@ -4200,7 +4200,7 @@ impl WorkspaceView {
     ) -> String {
         let osc = summary
             .and_then(|s| s.title.as_deref())
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| self.shared.sanitize(raw));
         let cwd = summary
             .and_then(|s| s.cwd.as_deref())
             .map(|raw| self.sanitize_path(raw));
@@ -4463,7 +4463,7 @@ impl WorkspaceView {
         );
 
         let resolved_title = self.shared.panes.get(&tab_active_pane).and_then(|entry| {
-            let osc = entry.title.as_deref().map(|raw| self.sanitize(raw));
+            let osc = entry.title.as_deref().map(|raw| self.shared.sanitize(raw));
             let cwd = entry.cwd.as_deref().map(|raw| self.sanitize_path(raw));
             let resumed = self.resumed_name(tab_active_pane);
             let resolved = smart_session_title(resumed, osc.as_deref(), cwd.as_deref(), "");
@@ -6237,7 +6237,7 @@ impl WorkspaceView {
             .iter()
             .enumerate()
             .map(|(index, peer)| {
-                let sanitized_name = self.sanitize(&peer.name);
+                let sanitized_name = self.shared.sanitize(&peer.name);
                 let name = if sanitized_name.trim().is_empty() {
                     SharedString::from("peer")
                 } else {
@@ -6246,7 +6246,7 @@ impl WorkspaceView {
                 let agent = peer
                     .agent
                     .as_deref()
-                    .map(|raw| self.sanitize(raw))
+                    .map(|raw| self.shared.sanitize(raw))
                     .filter(|s| !s.trim().is_empty())
                     .map(SharedString::from);
                 let place = self.shared.control_plane.mthop_places.get(index);
@@ -6308,7 +6308,7 @@ impl WorkspaceView {
         let foreground_proc = self
             .monitor_state
             .foreground_process(tab.active_pane)
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| self.shared.sanitize(raw));
         resolve_tab_subline(
             display_title,
             git_branch.as_deref(),
@@ -6326,7 +6326,7 @@ impl WorkspaceView {
     ) -> TitlebarState {
         let (active_workspace, active_tab) = match self.win.workspace.active_project() {
             Some(project) => {
-                let ws_name = SharedString::from(self.sanitize(&project.name));
+                let ws_name = SharedString::from(self.shared.sanitize(&project.name));
                 let tab_name = project
                     .tabs
                     .iter()
@@ -6374,8 +6374,8 @@ impl WorkspaceView {
         let pane_label = live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid)));
         let parties = agent_question_parties(ask, &self.shared.control_plane.mthop_peers);
         let question = parties.map(|(asker, asked)| AgentQuestion {
-            asker: SharedString::from(self.sanitize(asker)),
-            asked: SharedString::from(self.sanitize(asked)),
+            asker: SharedString::from(self.shared.sanitize(asker)),
+            asked: SharedString::from(self.shared.sanitize(asked)),
             asked_open: self.peer_open(asked),
             age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
         });
@@ -6402,7 +6402,7 @@ impl WorkspaceView {
         } else if is_hook {
             SharedString::from(text.preview)
         } else {
-            SharedString::from(self.sanitize(&ask.detail))
+            SharedString::from(self.shared.sanitize(&ask.detail))
         };
         let reason = SharedString::from(text.reason);
         let payload_may_be_truncated = text.cut;
@@ -6449,7 +6449,7 @@ impl WorkspaceView {
                 let detail = fb
                     .detail
                     .as_deref()
-                    .map(|raw| self.sanitize(raw))
+                    .map(|raw| self.shared.sanitize(raw))
                     .filter(|s| !s.trim().is_empty());
                 AsksHubFeedback {
                     kind: fb.kind,
@@ -6518,7 +6518,7 @@ impl WorkspaceView {
         }
         cwd.file_name()
             .and_then(|name| name.to_str())
-            .map(|name| self.sanitize(name))
+            .map(|name| self.shared.sanitize(name))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s != "/" && s != "\\")
             .unwrap_or(folded)
@@ -6774,7 +6774,7 @@ impl WorkspaceView {
 
                 SidebarProjectItem {
                     id: project.id,
-                    name: SharedString::from(self.sanitize(&project.name)),
+                    name: SharedString::from(self.shared.sanitize(&project.name)),
                     color: project.color,
                     collapsed: project.collapsed,
                     body_mounted: !project.collapsed
@@ -6920,7 +6920,7 @@ impl WorkspaceView {
                 foreground_process: usage
                     .foreground_process
                     .as_deref()
-                    .map(|p| SharedString::from(self.sanitize(p))),
+                    .map(|p| SharedString::from(self.shared.sanitize(p))),
                 process_count: usage.process_count,
                 cpu_percent: usage.cpu_percent,
                 rss_bytes: usage.rss_bytes,

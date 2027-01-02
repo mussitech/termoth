@@ -333,7 +333,7 @@ impl WorkspaceView {
             .mthop_accounts
             .iter()
             .find(|on| on.key == session.key)
-            .map(|on| self.sanitize(&on.account));
+            .map(|on| self.shared.sanitize(&on.account));
         let choice = ResumeChoice {
             session,
             name,

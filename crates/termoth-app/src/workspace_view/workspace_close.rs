@@ -449,7 +449,7 @@ impl WorkspaceView {
             .projects()
             .iter()
             .find(|project| self.terminals_of(project.id).iter().any(|t| t.0 == pane))
-            .map(|project| self.sanitize(&project.name).into())
+            .map(|project| self.shared.sanitize(&project.name).into())
     }
 
     /// What is named in the question: each program and where it runs, then each approval.
@@ -470,11 +470,11 @@ impl WorkspaceView {
                 .iter()
                 .find(|p| p.id == project)
         {
-            names.push(listed(self.sanitize(&project.name), "", None));
+            names.push(listed(self.shared.sanitize(&project.name), "", None));
         }
         for (&pane, (what, process)) in &stake.running {
             let name = match (process, what) {
-                (Some(process), _) => self.sanitize(process),
+                (Some(process), _) => self.shared.sanitize(process),
                 (None, Running::Agent) => "an agent".to_owned(),
                 (None, _) => "something".to_owned(),
             };
@@ -484,7 +484,7 @@ impl WorkspaceView {
             // Another user's program under an agent has its own line.
             let other = stays
                 .filter(|_| !noted)
-                .map(|job| (self.sanitize(job), true));
+                .map(|job| (self.shared.sanitize(job), true));
             for (name, may_stay) in std::iter::once((name, noted)).chain(other) {
                 if seen.insert((name.clone(), place.clone(), may_stay)) {
                     let mut listed = listed(name, "in", place.clone());
@@ -500,7 +500,10 @@ impl WorkspaceView {
                 .pending_asks
                 .iter()
                 .find(|ask| ask.pane_id == pane && ask.approval_id == approval_id)
-                .map_or_else(|| "approval".to_owned(), |ask| self.sanitize(&ask.title));
+                .map_or_else(
+                    || "approval".to_owned(),
+                    |ask| self.shared.sanitize(&ask.title),
+                );
             let place = pane.and_then(|pane| self.workspace_name_of(pane));
             names.push(listed(title, "waiting in", place));
         }

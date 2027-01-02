@@ -1414,7 +1414,7 @@ impl WorkspaceView {
                 // The request may have gone through all the same.
                 self.shared.daemon.list_panes();
                 self.shared.resume_unheard |= matches!(pane, ResumedPane::Lost);
-                let reason = self.sanitize(&reason);
+                let reason = self.shared.sanitize(&reason);
                 self.shared.resume.memory.set_error(slot, reason);
             }
         }

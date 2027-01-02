@@ -380,14 +380,14 @@ impl WorkspaceView {
             .map(|entry| {
                 let ev = &entry.event;
                 let or = |raw: &str, otherwise: &'static str| {
-                    let shown = self.sanitize(raw);
+                    let shown = self.shared.sanitize(raw);
                     if shown.trim().is_empty() {
                         SharedString::from(otherwise)
                     } else {
                         SharedString::from(shown)
                     }
                 };
-                let mut detail = self.sanitize(&ev.detail);
+                let mut detail = self.shared.sanitize(&ev.detail);
                 if entry.detail_kind == HookDetailKind::Description && !detail.is_empty() {
                     detail.insert_str(0, "Agent's description: ");
                 }
@@ -399,7 +399,7 @@ impl WorkspaceView {
                     outcome: ev
                         .outcome
                         .as_deref()
-                        .map(|raw| self.sanitize(raw))
+                        .map(|raw| self.shared.sanitize(raw))
                         .filter(|s| !s.trim().is_empty())
                         .map(SharedString::from),
                     exit_code: ev.exit_code,

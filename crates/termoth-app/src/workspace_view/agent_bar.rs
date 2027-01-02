@@ -110,7 +110,7 @@ impl WorkspaceView {
             })
             .max_by_key(|(peer, _)| peer.last_used_at_ms)?
             .0;
-        let name = smart_session_title(Some(&self.sanitize(&peer.name)), None, None, "");
+        let name = smart_session_title(Some(&self.shared.sanitize(&peer.name)), None, None, "");
         (!name.is_empty()).then_some(name)
     }
 

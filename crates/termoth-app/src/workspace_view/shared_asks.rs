@@ -261,8 +261,33 @@ impl SharedState {
                 });
                 effects.push(WindowEffect::PaneAttention(affected_pane));
             }
-            // Only what is listed above is sent here.
-            _ => {}
+            // Taken by the caller. Listed, so that a new event cannot be lost here.
+            DaemonUiEvent::ApprovalLevelSent
+            | DaemonUiEvent::Connected { .. }
+            | DaemonUiEvent::ConnectionFailed { .. }
+            | DaemonUiEvent::AgentReports { .. }
+            | DaemonUiEvent::Disconnected { .. }
+            | DaemonUiEvent::Find { .. }
+            | DaemonUiEvent::PaneList { .. }
+            | DaemonUiEvent::PanePids { .. }
+            | DaemonUiEvent::RecallFailed { .. }
+            | DaemonUiEvent::PaneGone { .. }
+            | DaemonUiEvent::PaneSpawned { .. }
+            | DaemonUiEvent::PaneAttached { .. }
+            | DaemonUiEvent::RenderDelta { .. }
+            | DaemonUiEvent::KeyModeChanged { .. }
+            | DaemonUiEvent::PaneStatusUpdate { .. }
+            | DaemonUiEvent::PaneClosed { .. }
+            | DaemonUiEvent::ClipboardWrite { .. }
+            | DaemonUiEvent::DropLeftOut { .. }
+            | DaemonUiEvent::PaneText { .. }
+            | DaemonUiEvent::HookEventNotice { .. }
+            | DaemonUiEvent::MthopForgetFinished { .. }
+            | DaemonUiEvent::MthopResumeFinished { .. }
+            | DaemonUiEvent::MthopResumeSlow { .. }
+            | DaemonUiEvent::MthopQuotaRead { .. }
+            | DaemonUiEvent::ExactCommand { .. }
+            | DaemonUiEvent::Error { .. } => {}
         }
     }
 

@@ -129,8 +129,11 @@ impl WorkspaceView {
     fn question_target(&self, ask: &PendingAskSummary, quoted: bool) -> DismissTarget {
         let (name, asked) =
             match agent_question_parties(ask, &self.shared.control_plane.mthop_peers) {
-                Some((asker, asked)) => (self.sanitize(asker), Some(self.sanitize(asked))),
-                None => (self.sanitize(&ask.title), None),
+                Some((asker, asked)) => (
+                    self.shared.sanitize(asker),
+                    Some(self.shared.sanitize(asked)),
+                ),
+                None => (self.shared.sanitize(&ask.title), None),
             };
         let question = if quoted {
             sanitize_display_text_opt(
@@ -208,7 +211,7 @@ impl WorkspaceView {
     }
 
     fn finish_dismiss(&mut self, sent: &[DismissTarget], run: &DismissRun, cx: &mut Context<Self>) {
-        let report = dismiss_report(sent, run, |raw| self.sanitize(raw));
+        let report = dismiss_report(sent, run, |raw| self.shared.sanitize(raw));
         // No button is left that can only fail again.
         match run.stopped {
             Some(DismissStop::NotInstalled) => {
@@ -384,7 +387,7 @@ impl WorkspaceView {
                 Some(Ok(Some(MthopDismissSupport::Failed(why)))) | Some(Err(why)) => Some(
                     format!(
                         "Cannot dismiss now ({}). Refresh to check again.",
-                        self.sanitize(why)
+                        self.shared.sanitize(why)
                     )
                     .into(),
                 ),

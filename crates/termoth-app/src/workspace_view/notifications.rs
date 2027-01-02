@@ -216,7 +216,7 @@ impl WorkspaceView {
                 });
                 (
                     pane.and_then(|pane| self.agent_kind(pane)),
-                    workspace.map_or_else(String::new, |p| self.sanitize(&p.name)),
+                    workspace.map_or_else(String::new, |p| self.shared.sanitize(&p.name)),
                 )
             },
         );
