@@ -11,7 +11,7 @@ use termoth_ui::{TermothTheme, mono_font, ui_font};
 use crate::chrome::update_pill::render_update_pill;
 use crate::chrome::{
     UiAction, UiCallback, chrome_hairline, format_palette_shortcut, is_compact_chrome,
-    mono_metric_font, overlay_hairline, srgb, ui_body_font,
+    mono_metric_font, overlay_hairline, srgb, ui_body_font, window_drag,
 };
 use crate::control_plane_state::SurfaceMode;
 use crate::updates::Notice;
@@ -579,10 +579,13 @@ pub fn render_titlebar(
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_dismiss_palette(window, cx);
+            window_drag::press_control(window, cx);
         })
-        .on_click(move |_, window, cx| {
+        .on_click(move |event, window, cx| {
             cx.stop_propagation();
-            on_palette(window, cx);
+            if !window_drag::took_click(event, cx) {
+                on_palette(window, cx);
+            }
         })
         .child(
             div()
@@ -874,9 +877,9 @@ pub fn render_titlebar(
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             on_dismiss_bar(window, cx);
             if event.click_count >= 2 {
-                window.zoom_window();
+                window_drag::double_click(window);
             } else {
-                window.start_window_move();
+                window_drag::press_bar(window, cx);
             }
         });
 

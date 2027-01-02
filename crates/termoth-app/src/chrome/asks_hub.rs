@@ -18,9 +18,10 @@ use crate::chrome::ask_decision::{
     BAR_HEAD_PX, OPEN_REASON_LINES, render_decision_bar, render_exact_state,
     render_preview_with_notice, render_reason,
 };
-use crate::chrome::card_preview::{is_question_title, render_exact_preview};
+use crate::chrome::card_preview::{is_plan_title, is_question_title, render_exact_preview};
 use crate::chrome::exact_command::{render_exact_command_block, short_window};
 use crate::chrome::steady_press::steady_press;
+use crate::chrome::tool_input::{Opened, ToolInput};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
     mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
@@ -700,6 +701,10 @@ pub(crate) fn render_ask_summary_preview(
 const INSPECT_PX: f32 = 164.0;
 /// What the Pending Asks modal holds around an opened payload.
 const KEPT_AROUND_TEXT_PX: f32 = 360.0;
+/// Under the payload of a card that fills the list in a short window.
+const FILLED_CARD_PB_PX: f32 = 6.0;
+/// That padding and the card's border, with no padding of the list.
+const UNDER_FILLED_TEXT_PX: f32 = FILLED_CARD_PB_PX + 1.0;
 
 /// Whether the redacted text is all there is to read, as of a plan.
 fn text_only(item: &AsksHubAskItem) -> bool {
@@ -738,7 +743,18 @@ pub(crate) fn render_ask_expanded(
             list,
         ));
     }
-    body.child(render_cas_inspect_box(theme, item, id_prefix, max_h_px))
+    let input = render_cas_inspect_box(theme, item, id_prefix, max_h_px);
+    body.child(if fills_short_window(id_prefix, item) {
+        input.fill_short_window(list.clone(), UNDER_FILLED_TEXT_PX)
+    } else {
+        input
+    })
+}
+
+/// Whether, in a short window, an opened card gives its payload the whole list: in Pending Asks,
+/// where Approve stays in view whatever the list shows, and with no command to read instead.
+fn fills_short_window(id_prefix: &str, item: &AsksHubAskItem) -> bool {
+    id_prefix == "asks-hub" && item.resolvable && text_only(item)
 }
 
 /// Shared expanded CAS payload inspection box with SHA-256 verification header, bounded
@@ -748,9 +764,9 @@ pub(crate) fn render_cas_inspect_box(
     item: &AsksHubAskItem,
     id_prefix: &str,
     max_h_px: f32,
-) -> Stateful<Div> {
+) -> ToolInput {
     let (cap_font, _, _) = caption_font(theme);
-    let (metric_font, metric_size, metric_lh) = mono_metric_font(theme);
+    let (metric_font, _, _) = mono_metric_font(theme);
     let item_key = ask_item_key(item);
     let escalated = is_ask_escalated(item.priority, item.risk_level);
     let payload_text = if item.expanded_detail.is_empty() {
@@ -844,25 +860,7 @@ pub(crate) fn render_cas_inspect_box(
         inspect_box = inspect_box.child(header_row);
     }
 
-    for line in payload_text.split('\n').take(MAX_INSPECT_LINES) {
-        inspect_box = inspect_box.child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_shrink_0()
-                .font(metric_font.clone())
-                .text_size(metric_size)
-                .line_height(metric_lh)
-                .text_color(theme.colors.texto)
-                .child(SharedString::from(if line.is_empty() {
-                    " ".to_owned()
-                } else {
-                    line.to_owned()
-                })),
-        );
-    }
-
-    if is_truncated {
+    let foot = is_truncated.then(|| {
         let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
             (true, true) => SharedString::from(format!(
                 "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
@@ -877,26 +875,39 @@ pub(crate) fn render_cas_inspect_box(
             ),
             (false, false) => SharedString::from("Payload truncated at protocol size limit"),
         };
-        inspect_box = inspect_box.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .mt(px(2.0))
-                .px(px(6.0))
-                .py(px(5.0))
-                .rounded(px(4.0))
-                .bg(warn_accent.alpha(0.12))
-                .border_1()
-                .border_color(warn_accent.alpha(0.42))
-                .font(cap_font)
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_color(warn_accent)
-                .child(truncation_notice),
-        );
-    }
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .mt(px(2.0))
+            .px(px(6.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .bg(warn_accent.alpha(0.12))
+            .border_1()
+            .border_color(warn_accent.alpha(0.42))
+            .font(cap_font)
+            .text_size(px(11.0))
+            .line_height(px(15.0))
+            .text_color(warn_accent)
+            .child(truncation_notice)
+    });
 
-    inspect_box
+    // A command stays as it was sent: fields are only for an approval without an exact one.
+    let opened = Opened {
+        text: SharedString::from(payload_text.to_owned()),
+        structured: item.source == PendingAskSource::HookApproval
+            && !matches!(item.exact, Some(ExactContent::Ready(_))),
+        whole: !is_truncated,
+        plan_tool: is_plan_title(&item.title),
+    };
+    ToolInput::new(
+        theme,
+        SharedString::from(format!("{id_prefix}-input-{item_key}")),
+        opened,
+        inspect_box,
+        foot,
+        max_h_px,
+    )
 }
 
 /// Shared zero-CLS CAS action button cluster (`Resolving…` vs `Approve`/`Inspect`/`Deny`, or
@@ -1453,6 +1464,11 @@ pub fn render_asks_hub(
         .border_b_1()
     });
 
+    let filled = short
+        && model
+            .items
+            .iter()
+            .any(|item| item.expanded && fills_short_window("asks-hub", item));
     let mut list = div()
         .id("asks-hub-list")
         .w_full()
@@ -1461,6 +1477,7 @@ pub fn render_asks_hub(
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
         .p(px(10.0))
+        .when(filled, |list| list.pb(px(0.0)))
         .flex()
         .flex_col()
         .gap(px(6.0));
@@ -1551,6 +1568,10 @@ pub fn render_asks_hub(
                 .flex_1()
                 .min_w(px(0.0))
                 .p(px(10.0))
+                .when(
+                    filled && item.expanded && fills_short_window("asks-hub", item),
+                    |card| card.pb(px(FILLED_CARD_PB_PX)),
+                )
                 .flex()
                 .flex_col()
                 .gap(px(6.0));

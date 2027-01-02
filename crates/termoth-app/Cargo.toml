@@ -16,7 +16,7 @@ path = "src/main.rs"
 async-channel.workspace = true
 gpui.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 termoth-daemon = { path = "../termoth-daemon" }
 termoth-git = { path = "../termoth-git" }
 termoth-monitor = { path = "../termoth-monitor" }
