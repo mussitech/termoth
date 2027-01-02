@@ -104,6 +104,10 @@ fn words(theme: &TermothTheme, words: MthopNoticeWords) -> Div {
         .items_center()
         .text_color(theme.colors.apagado);
     match words {
+        // Empty quotes would say nothing.
+        MthopNoticeWords::Quoted(line) if line.trim().is_empty() => {
+            row.child("No text in the question")
+        }
         MthopNoticeWords::Quoted(line) => row
             .child(div().flex_shrink_0().child("\u{201c}"))
             .child(div().min_w(px(0.0)).truncate().child(line))
