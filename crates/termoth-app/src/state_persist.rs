@@ -29,14 +29,12 @@ use crate::session_memory::{RememberedSession, lenient_sessions};
 use crate::tab_recall::{SplitStep, encode_split, lenient, tabs_to_recall};
 use crate::terminal_font::TerminalFontChoice;
 
+mod set_aside;
 mod window_layout;
 pub use window_layout::{MAX_PERSISTED_WINDOWS, PersistedWindow};
 
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
-
-/// Where a layout file that cannot be read is copied, beside it, before a save replaces it.
-const DAMAGED_UI_STATE_FILE: &str = "workspace-ui.damaged.json";
 
 /// Current JSON schema version for persisted workspace UI state.
 pub const UI_STATE_SCHEMA_VERSION: u32 = 1;
@@ -838,7 +836,7 @@ pub fn load_ui_state_or_default(path: &Path) -> PersistedUiState {
         Err(err) => {
             tracing::warn!(
                 kind = err.kind(),
-                "ignoring unreadable or invalid workspace-ui.json; starting with defaults"
+                "could not use workspace-ui.json; starting with defaults"
             );
             PersistedUiState::default()
         }
@@ -1057,6 +1055,8 @@ struct SaverState {
     /// Newest revision the worker wrote or failed to write.
     tried: u64,
     stopped: bool,
+    /// Why the file is being left alone instead of saved over.
+    hold: Option<set_aside::Hold>,
     /// The worker thread has not finished yet.
     running: bool,
 }
@@ -1141,6 +1141,8 @@ pub struct UiStateSaver {
     path: PathBuf,
     /// The preferences still to be saved.
     failed: Mutex<Vec<FailedChoice>>,
+    /// The layout found at startup, until [`Self::open`] takes it.
+    loaded: PersistedUiState,
 }
 
 /// A preference that could not be saved.
@@ -1180,20 +1182,41 @@ impl UiStateSaver {
         Ok(saver)
     }
 
-    fn without_worker(path: PathBuf) -> Self {
-        let found = read_state_file_if_present(&path).unwrap_or_default();
-        if let Some(raw) = &found {
-            keep_if_damaged(&path, raw);
+    /// [`Self::spawn`] with the layout to start from, read once. Without a saver nothing is
+    /// written, and the layout is still shown.
+    #[must_use]
+    pub fn open(path: PathBuf) -> (PersistedUiState, Option<Self>) {
+        match Self::spawn(path.clone()) {
+            Ok(mut saver) => (std::mem::take(&mut saver.loaded), Some(saver)),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to spawn background UI state saver");
+                (load_ui_state_or_default(&path), None)
+            }
         }
+    }
+
+    fn without_worker(path: PathBuf) -> Self {
+        let found = set_aside::open(&path);
         let shared = SaverShared {
-            file: Mutex::new(found),
+            state: Mutex::new(SaverState {
+                hold: found.hold,
+                ..SaverState::default()
+            }),
+            file: Mutex::new(found.known),
             ..SaverShared::default()
         };
         Self {
             shared: Arc::new(shared),
             path,
             failed: Mutex::default(),
+            loaded: found.state,
         }
+    }
+
+    /// What to tell the person while the layout is not being saved.
+    #[must_use]
+    pub fn hold_notice(&self) -> Option<&'static str> {
+        lock(&self.shared.state).hold.map(set_aside::Hold::notice)
     }
 
     /// The newest layout: one not yet written (waiting or failed), unless another window has
@@ -1370,17 +1393,6 @@ impl Drop for UiStateSaver {
     }
 }
 
-/// Copies a file that cannot be parsed, which would be read as defaults and then saved over.
-fn keep_if_damaged(path: &Path, raw: &[u8]) {
-    if parse_ui_state(raw).is_ok() {
-        return;
-    }
-    match write_private_file(&path.with_file_name(DAMAGED_UI_STATE_FILE), raw) {
-        Ok(()) => tracing::warn!("kept a copy of the unreadable workspace-ui.json"),
-        Err(err) => tracing::warn!(kind = err.kind(), "could not keep the unreadable layout"),
-    }
-}
-
 fn run_saver_loop(path: &Path, debounce: Duration, shared: &SaverShared) {
     loop {
         let (queued, stopped) = {
@@ -1441,10 +1453,18 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
             }
         }
     }
+    if let Err(hold) = set_aside::make_way(path, file.as_deref()) {
+        let mut guard = lock(&shared.state);
+        guard.hold = Some(hold);
+        guard.tried = revision;
+        shared.wake.notify_all();
+        return;
+    }
     match write_state_file(path, &state) {
         Ok(written) => {
             *file = Some(written);
             let mut guard = lock(&shared.state);
+            guard.hold = None;
             if guard.revision == revision {
                 guard.unsaved = None;
             }
@@ -2019,23 +2039,6 @@ mod tests {
         assert!(latest.superseded);
         assert_eq!(latest.state, Some(other));
         assert!(!saver.has_unsaved());
-        let _ = fs::remove_dir_all(dir);
-        Ok(())
-    }
-
-    #[test]
-    fn a_damaged_layout_is_kept_aside_before_any_save() -> Result<(), StatePersistError> {
-        let dir = env::temp_dir().join(format!("termoth-ui-damaged-{}", std::process::id()));
-        let path = dir.join("workspace-ui.json");
-        // One number out of range makes the whole file unreadable.
-        let damaged = br#"{"version":1,"sidebar_width":1e999,"workspaces":[]}"#;
-        write_private_file(&path, damaged)?;
-        let saver = UiStateSaver::without_worker(path.clone());
-        saver.schedule(PersistedUiState::default());
-        write_unsaved(&path, &saver.shared, false);
-        assert_eq!(load_ui_state(&path)?, PersistedUiState::default());
-        let aside = read_state_file(&dir.join(DAMAGED_UI_STATE_FILE))?;
-        assert_eq!(aside, damaged);
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

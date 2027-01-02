@@ -165,7 +165,7 @@ The command remaps local build paths and refuses to produce an archive if it sti
 | Daemon endpoint | `$XDG_RUNTIME_DIR/termoth/termothd.sock`, else `~/.termoth/run/termothd.sock` | a named pipe specific to your user |
 | Downloaded `libghostty-vt` | `$XDG_CACHE_HOME/termoth/`, else `~/.cache/termoth/` | `%LOCALAPPDATA%\termoth\cache\` |
 
-`workspace-ui.json` keeps what is needed to reopen tabs (titles, layout, local folders, and each mthop session's name, tool, last use and whether it is still to be offered or was resumed) with no commands or screen text. A layout file that cannot be parsed is copied to `workspace-ui.damaged.json` beside it before a save replaces it. Each UI preference, such as a panel width or the terminal font, has a `choice-*` file of its own, written only when you change it.
+`workspace-ui.json` keeps what is needed to reopen tabs (titles, layout, local folders, and each mthop session's name, tool, last use and whether it is still to be offered or was resumed) with no commands or screen text. A layout file that cannot be used is never saved over: a damaged one is renamed to `workspace-ui.damaged-N.json` beside it, and one refused for its size or permissions to `workspace-ui.refused-N.json`, four of each at most. One written by a newer Termoth, or one that cannot be renamed, stays where it is, the layout is not saved, and the window says so. Each UI preference, such as a panel width or the terminal font, has a `choice-*` file of its own, written only when you change it.
 
 `state.db` keeps no command text. Nothing an agent or a shell sends as text is written to it: no command, arguments, paths, folders, tool input, pane or notification titles, or reasons. What it keeps:
 

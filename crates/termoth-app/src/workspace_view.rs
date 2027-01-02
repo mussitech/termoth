@@ -152,7 +152,7 @@ use crate::runtime::{
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
-    default_ui_state_path, layout_for_connection, load_ui_state_or_default,
+    default_ui_state_path, layout_for_connection,
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
@@ -451,6 +451,8 @@ struct DaemonNotice {
 struct FooterNotices {
     /// What a resume answered.
     resume: Option<String>,
+    /// Why the layout is not being saved.
+    layout: Option<&'static str>,
     /// A resume is taking long; not true once it is answered.
     resume_slow: bool,
     /// Why a restart to update did not happen.
@@ -485,6 +487,7 @@ impl FooterNotices {
 
     fn text(&self) -> Option<String> {
         let said = [
+            self.layout,
             self.resume.as_deref(),
             self.resume_slow.then_some(STILL_RESUMING),
             self.update.as_deref(),
@@ -794,17 +797,7 @@ impl WorkspaceView {
         };
 
         let (persisted_ui, ui_state_saver) = match default_ui_state_path() {
-            Ok(path) => {
-                let loaded = load_ui_state_or_default(&path);
-                let saver = match UiStateSaver::spawn(path) {
-                    Ok(saver) => Some(saver),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to spawn background UI state saver");
-                        None
-                    }
-                };
-                (loaded, saver)
-            }
+            Ok(path) => UiStateSaver::open(path),
             Err(err) => {
                 tracing::debug!(error = %err, "UI state directory unavailable; running ephemeral");
                 (PersistedUiState::default(), None)
