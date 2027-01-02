@@ -467,6 +467,26 @@ impl ResumeState {
             .collect()
     }
 
+    /// For a window that went without closing its workspaces: gives up the terminals opened
+    /// for its waiting tabs that nothing ran in, and returns them. The tabs stay waiting.
+    pub(super) fn release_shells(&mut self, projects: &[ProjectId]) -> Vec<PaneId> {
+        let mut unused = Vec::new();
+        let shells = &mut self.shells;
+        for waiting in self.pending.iter_mut().chain(&mut self.failed) {
+            if projects.contains(&waiting.project) {
+                waiting.tab.opened.retain(|_, pane| {
+                    let ours = shells.get(&PaneId(*pane)).is_some_and(|shell| shell.ours);
+                    if ours {
+                        shells.remove(&PaneId(*pane));
+                        unused.push(PaneId(*pane));
+                    }
+                    !ours
+                });
+            }
+        }
+        unused
+    }
+
     /// Keeps the terminal opened for the place `asked`. `false` when its tab waits no longer.
     fn keep_shell(
         &mut self,
@@ -512,6 +532,17 @@ impl ResumeState {
         }
         panes
     }
+}
+
+/// Takes a workspace out of its window. Returns the terminals that end with it.
+pub(super) fn take_workspace(
+    tree: &mut WorkspaceTree,
+    resume: &mut ResumeState,
+    project: ProjectId,
+) -> Option<Vec<PaneId>> {
+    let mut panes = tree.close_project(project).ok()?;
+    panes.extend(resume.drop_workspace(project, tree));
+    Some(panes)
 }
 
 impl WorkspaceView {
@@ -698,7 +729,7 @@ impl WorkspaceView {
                 continue;
             };
             let model = self.app.model.read(cx);
-            let in_tree = |pane| model.windows().holder(pane).is_some();
+            let in_tree = |pane| model.windows().is_placed(pane);
             let tabs = self
                 .shared
                 .read(cx)
@@ -913,13 +944,15 @@ impl WorkspaceView {
             shared.resume.lists_after = Some(Instant::now());
             shared.resume.spawning.take()
         });
-        let holder = self.app.model.read(cx).windows().holder(pane_id);
-        if let Some(holder) = holder {
+        let windows = self.app.model.read(cx).windows();
+        let (holder, placed) = (windows.holder(pane_id), windows.is_placed(pane_id));
+        if placed {
             // The same tag was asked for before: this terminal got its tab meanwhile.
             if let Some((serial, old)) = asked {
                 if let Some(title) = self.shared.update(cx, |shared, _| {
                     shared.resume.already_in_a_tab(serial, old, pane_id)
-                }) {
+                }) && let Some(holder) = holder
+                {
                     let _ = self
                         .edit_tree_of(holder, cx, |tree| tree.rename_pane(pane_id, Some(title)));
                 }
@@ -967,7 +1000,7 @@ impl WorkspaceView {
         let placed: HashSet<PaneId> = live
             .keys()
             .copied()
-            .filter(|pane| model.windows().holder(*pane).is_some())
+            .filter(|pane| model.windows().is_placed(*pane))
             .collect();
         let free = |pane: PaneId| {
             live.get(&pane)

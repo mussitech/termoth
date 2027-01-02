@@ -94,6 +94,20 @@ impl WorkspaceView {
             .update(cx, |shared, _| shared.kept_layout = Some(layout));
     }
 
+    /// For a window released while others stay: ends the terminals opened for its waiting tabs
+    /// that nobody has seen. At a quit the terminals are the quit's business.
+    pub(super) fn close_unused_shells(&self, cx: &mut App) {
+        if self.app.model.read(cx).windows().len() <= 1 || self.shared.read(cx).leaving {
+            return;
+        }
+        let projects: Vec<ProjectId> = self.tree(cx).projects().iter().map(|p| p.id).collect();
+        self.shared.update(cx, |shared, _| {
+            for pane in shared.resume.release_shells(&projects) {
+                shared.daemon.close_pane(pane, false);
+            }
+        });
+    }
+
     /// The window the workspaces of the saved window `saved` go to: that one when it is open,
     /// else this one.
     pub(super) fn window_for(&self, saved: Option<u32>, cx: &App) -> WindowKey {

@@ -159,8 +159,27 @@ impl<A> Windows<A> {
             let slot = (Self::saved_id(entry.key), place(entry));
             (Some(slot), Rc::clone(&entry.tree))
         });
-        let left = self.left.iter().map(|tree| (None, Rc::clone(tree)));
+        let left = self.left.iter().map(|tree| (None, self.without_held(tree)));
         open.chain(left).collect()
+    }
+
+    /// `left` without the terminals an open window has taken since.
+    fn without_held(&self, left: &Rc<WorkspaceTree>) -> Rc<WorkspaceTree> {
+        let mut tree = Rc::clone(left);
+        let tabs = left.projects().iter().flat_map(|project| &project.tabs);
+        for pane in tabs.flat_map(|tab| tab.root.pane_ids()) {
+            if self.holder(pane).is_some() {
+                // Listed just now, so it is there to close.
+                let _ = Rc::make_mut(&mut tree).close_pane(pane);
+            }
+        }
+        tree
+    }
+
+    /// Whether `pane` has a place: in an open window, or in what a closed one left.
+    #[must_use]
+    pub fn is_placed(&self, pane: PaneId) -> bool {
+        self.holder(pane).is_some() || self.left.iter().any(|tree| tree.contains_pane(pane))
     }
 
     /// The workspaces of every open window.

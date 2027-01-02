@@ -59,7 +59,7 @@ impl Abandoned {
     /// The terminal is ended only when no window holds it: a list may have placed it, and a
     /// saved tab may be answered with one that was already running.
     pub(super) fn ends<A>(&self, windows: &Windows<A>) -> bool {
-        windows.holder(self.pane_id).is_none()
+        !windows.is_placed(self.pane_id)
     }
 }
 
@@ -69,6 +69,17 @@ pub(super) struct ResumeAnswer {
     pub(super) pane: ResumedPane,
     /// Asked on the connection that is still accepted.
     pub(super) current: bool,
+}
+
+impl ResumeAnswer {
+    /// The terminal to end when the window that asked is gone: one started for this request
+    /// that has no place. One that was already running is left as it is.
+    fn orphan<A>(&self, windows: &Windows<A>) -> Option<PaneId> {
+        match self.outcome {
+            Ok(MthopResumeOutcome::Started(pane)) if !windows.is_placed(pane) => Some(pane),
+            _ => None,
+        }
+    }
 }
 
 pub(super) enum WindowEffect {
@@ -343,7 +354,8 @@ impl WorkspaceView {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             WindowEffect::DetachUnplaced(pane_id) => {
-                if !self.is_placed(pane_id, cx) {
+                let windows = self.app.model.read(cx).windows();
+                if windows.holder(pane_id).is_none() {
                     self.shared.read(cx).daemon.detach_pane(pane_id);
                 }
             }
@@ -507,7 +519,7 @@ impl WorkspaceView {
             .is_some_and(UiStateSaver::has_unsaved);
         if rebuild
             && !hold_save
-            && !self.tree(cx).projects().is_empty()
+            && !self.no_workspaces(cx)
             && (unsaved || self.layout_snapshot(cx) != saved)
         {
             self.schedule_ui_state_save(cx);
@@ -685,6 +697,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let windows = self.app.model.read(cx).windows();
+        if answer.current && !windows.is_open(answer.pending.asked.window) {
+            if let Some(pane) = answer.orphan(windows) {
+                self.shared.read(cx).daemon.close_pane(pane, false);
+            }
+            // The answer still moves the queue of saved sessions on.
+            return self.resume_next(cx);
+        }
         let ResumeAnswer {
             pending,
             outcome,

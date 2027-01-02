@@ -84,7 +84,7 @@ use self::new_terminals::NewTerminals;
 use self::notices::{DaemonNotice, FooterNotices};
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
-use self::resume::ResumeView;
+use self::resume::{ResumeView, take_workspace};
 use self::settings_screen::SettingsScreen;
 pub(crate) use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
@@ -623,6 +623,7 @@ impl WorkspaceView {
         cx.on_release(|this, cx| {
             let key = this.win.key;
             this.shared.update(cx, |shared, _| shared.leave_window(key));
+            this.close_unused_shells(cx);
             this.save_waiting(cx);
             // After the save, which reads the tree that goes with the window.
             this.app
@@ -4125,7 +4126,7 @@ impl WorkspaceView {
             let recorded = self.adopt_recorded(&summary_by_id, cx);
             ordered_ids.retain(|pane_id| !recorded.contains(pane_id));
             let windows = self.app.model.read(cx);
-            let placed = |pane| windows.windows().holder(pane).is_some();
+            let placed = |pane| windows.windows().is_placed(pane);
             let unplaced: HashSet<PaneId> = ordered_ids
                 .iter()
                 .copied()
@@ -4829,16 +4830,17 @@ impl WorkspaceView {
             self.win.hovered_sidebar_project = None;
         }
         let prev_pane = self.tree(cx).active_pane();
-        let Ok(mut pane_ids) = self.edit_tree(cx, |tree| tree.close_project(project_id)) else {
+        let key = self.win.key;
+        let taken = self.app.model.update(cx, |model, cx| {
+            self.shared.update(cx, |shared, _| {
+                model.edit_tree(key, |tree| {
+                    take_workspace(tree, &mut shared.resume, project_id)
+                })
+            })
+        });
+        let Some(pane_ids) = taken else {
             return;
         };
-        let tree = self.tree(cx);
-        pane_ids.extend(self.shared.update(cx, |shared, _| {
-            shared.resume.drop_workspace(project_id, &tree)
-        }));
-        self.shared.update(cx, |shared, _| {
-            shared.resume.standing_in.remove(&project_id)
-        });
         for pane_id in pane_ids {
             self.discard_pane(pane_id, window, cx);
             self.cleanup_closed_pane_control_plane(pane_id, cx);
