@@ -100,8 +100,7 @@ impl WorkspaceView {
         }
         self.win.canvases.clear();
         self.edit_tree(cx, |tree| *tree = WorkspaceTree::new());
-        // The draft keeps its text: its terminal's id may be another terminal's now.
-        self.release_agent_composer_target();
+        self.forget_agent_terminals();
         self.win.keyless_pane = None;
         self.win.resumed_behind = None;
         self.win.section_motion.clear();

@@ -410,7 +410,7 @@ impl WorkspaceView {
                     // Closed first, so that the new tab can take the focus.
                     self.dismiss_quota(window, cx);
                 }
-                self.show_resumed(pending.asked, pane_id, pane, window, cx);
+                self.show_resumed(pending, pane_id, pane, window, cx);
             }
             Err(reason) if in_sheet => {
                 if refused == Some(MthopResumeRefusal::UnknownAccount) {

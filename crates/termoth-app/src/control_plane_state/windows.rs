@@ -90,14 +90,34 @@ impl ControlPlaneState {
         self.retarget_timeline();
     }
 
+    /// Whether the rows held are the list now wanted, so that their number and absence are
+    /// known.
+    #[must_use]
+    pub fn timeline_settled(&self) -> bool {
+        self.timeline_listed == Some(self.timeline_pane)
+    }
+
+    /// Lists the timeline of one terminal's page, or of the window's filter again. The rows held
+    /// stay until the new list is in: the page draws only its terminal's. Returns whether to list.
+    #[must_use]
+    pub fn scope_window_timeline(&mut self, key: WindowKey, pane: Option<PaneId>) -> bool {
+        self.window(key).timeline = pane;
+        let wanted = self.wanted_timeline();
+        std::mem::replace(&mut self.timeline_pane, wanted) != wanted
+    }
+
+    fn wanted_timeline(&self) -> Option<PaneId> {
+        let mut filters = self.windows.values().map(|window| window.timeline);
+        let first = filters.next().flatten();
+        first.filter(|pane| filters.all(|filter| filter == Some(*pane)))
+    }
+
     /// One terminal's timeline is held only while every window filters to it; otherwise the
     /// whole one is, and each window filters its rows.
     // shortcut: a filtered window then sees that terminal's share of the latest 200 events;
     // list one timeline per filter when that is too few.
     pub fn retarget_timeline(&mut self) -> bool {
-        let mut filters = self.windows.values().map(|window| window.timeline);
-        let first = filters.next().flatten();
-        let wanted = first.filter(|pane| filters.all(|filter| filter == Some(*pane)));
+        let wanted = self.wanted_timeline();
         if wanted == self.timeline_pane {
             return false;
         }

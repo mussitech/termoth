@@ -356,6 +356,8 @@ pub struct ControlPlaneState {
     pub timeline: Vec<TimelineEventSummary>,
     /// The terminal `timeline` is listed for; `None` for the whole one.
     timeline_pane: Option<PaneId>,
+    /// The `timeline_pane` the rows of `timeline` were listed for; `None` before any arrived.
+    timeline_listed: Option<Option<PaneId>>,
     /// Newest first.
     pub hook_events: Vec<HookHistoryEntry>,
     /// Who decided the approvals among them, by event id.
@@ -602,6 +604,7 @@ impl ControlPlaneState {
     ) -> bool {
         let wanted = pane == self.timeline_pane;
         if wanted {
+            self.timeline_listed = Some(pane);
             self.apply_timeline(events);
         }
         wanted
@@ -722,6 +725,7 @@ impl ControlPlaneState {
     /// to be listed.
     fn set_timeline_pane(&mut self, pane: Option<PaneId>) {
         self.timeline_pane = pane;
+        self.timeline_listed = None;
         self.timeline.clear();
         self.bump_generation();
     }
@@ -985,6 +989,7 @@ impl ControlPlaneState {
         self.mthop_bus = None;
         self.timeline.clear();
         self.timeline_pane = None;
+        self.timeline_listed = None;
         for window in self.windows.values_mut() {
             window.timeline = None;
         }

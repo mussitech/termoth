@@ -10,6 +10,7 @@ use gpui::{FocusHandle, ScrollHandle, SharedString, Subscription, Task};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{ProjectId, TabId};
 
+use super::agent_drafts::AgentDrafts;
 use super::canvas_binding::CanvasBinding;
 use super::deny_field::DenyField;
 use super::held_keys::{ArrowDown, EnterRepeatGuard};
@@ -108,6 +109,13 @@ pub(super) struct WindowState {
     /// A jumped-to pane whose sidebar row still has to scroll into view.
     pub(super) sidebar_reveal: Option<PaneId>,
     pub(super) agent_composer_draft: String,
+    /// Drafts of other terminals, set aside while the box writes elsewhere.
+    pub(super) agent_drafts: AgentDrafts,
+    /// The terminal the arrows are on in Overview, and where its row is drawn.
+    pub(super) agent_row_cursor: Option<PaneId>,
+    pub(super) agent_row_view: PeerCursorView,
+    /// A terminal's page had its timeline listed, so the window's filter is to be listed again.
+    pub(super) agent_page_listed: bool,
     pub(super) agent_composer_target: Option<PaneId>,
     pub(super) agent_composer_notice: Option<SharedString>,
     pub(super) settings: SettingsScreen,

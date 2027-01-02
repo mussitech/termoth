@@ -34,7 +34,7 @@ fn page_top(page: AgentsPage, compact: bool) -> f32 {
         GROUP_GAP + LABEL_HEIGHT + ITEM_GAP
     };
     match page {
-        AgentsPage::Overview => first,
+        AgentsPage::Overview | AgentsPage::Agent(_) => first,
         AgentsPage::Activity => first + step,
         AgentsPage::Peers => first + step + ITEM_HEIGHT + between,
     }
@@ -63,7 +63,7 @@ fn line(
     let (path, count, gold) = match page {
         // What waits for the person, else the questions the agents ask each other, quietly.
         AgentsPage::Overview if waiting > 0 => (icon::OVERVIEW, Some(waiting), true),
-        AgentsPage::Overview => {
+        AgentsPage::Overview | AgentsPage::Agent(_) => {
             let between = model.agent_questions_count;
             (icon::OVERVIEW, (between > 0).then_some(between), false)
         }
@@ -72,7 +72,13 @@ fn line(
     };
     let on_show = Rc::clone(&actions.on_show_page);
     let line = pressed(
-        item(theme, page.title(), path, model.page == page, compact),
+        item(
+            theme,
+            page.title(),
+            path,
+            model.page.entry() == page,
+            compact,
+        ),
         actions,
         move |window, cx| on_show(page, window, cx),
     );

@@ -1704,7 +1704,7 @@ impl WorkspaceView {
             _ => false,
         };
         if !replaced && !elsewhere {
-            self.show_resumed(pending.asked, new_pane, pane, window, cx);
+            self.show_resumed(pending, new_pane, pane, window, cx);
         }
         if self.is_placed(new_pane, cx) {
             self.shared

@@ -8,7 +8,7 @@ use gpui::{
 };
 use termoth_ui::{TermothTheme, mono_font};
 
-use super::{AgentViewActions, AgentViewModel, NARROW_PX, PAGE_MAX_PX};
+use super::{AgentViewActions, AgentViewModel, AgentsPage, NARROW_PX, PAGE_MAX_PX};
 use crate::chrome::{caption_font, chrome_hairline, mono_metric_font};
 
 /// The message box under the page, `width` wide: the pane it goes to, the draft and `Send`.
@@ -242,8 +242,14 @@ pub(super) fn composer_bar(
                 })
                 .child("❯"),
         )
-        // A narrow bar names the target in the box alone.
-        .children((!narrow || model.composer_target_label.is_none()).then_some(target_chip))
+        // A narrow bar names the target in the box alone, except on a terminal's page, which
+        // has to keep saying where it sends.
+        .children(
+            (!narrow
+                || model.composer_target_label.is_none()
+                || matches!(model.page, AgentsPage::Agent(_)))
+            .then_some(target_chip),
+        )
         .child(input_box)
         .child(send_btn);
     let bar = div()

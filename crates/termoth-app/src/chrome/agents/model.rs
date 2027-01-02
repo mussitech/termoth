@@ -36,8 +36,12 @@ pub struct AgentSessionItem {
     pub pane_id: PaneId,
     pub title: SharedString,
     pub cwd_basename: SharedString,
+    /// The name of the workspace it is in.
+    pub workspace: SharedString,
     pub badge: SessionBadgeKind,
     pub cursor_state: CursorState,
+    /// Why it waits for the person, in the words of its sidebar row.
+    pub waiting: Option<&'static str>,
     pub has_hook_capability: bool,
     pub is_active_pane: bool,
     pub is_timeline_filtered: bool,
@@ -49,8 +53,10 @@ impl fmt::Debug for AgentSessionItem {
             .field("pane_id", &self.pane_id)
             .field("title_len", &self.title.len())
             .field("cwd_basename_len", &self.cwd_basename.len())
+            .field("workspace_len", &self.workspace.len())
             .field("badge", &self.badge)
             .field("cursor_state", &self.cursor_state)
+            .field("waiting", &self.waiting)
             .field("has_hook_capability", &self.has_hook_capability)
             .field("is_active_pane", &self.is_active_pane)
             .field("is_timeline_filtered", &self.is_timeline_filtered)
@@ -94,6 +100,15 @@ impl fmt::Debug for AgentTimelineItem {
     }
 }
 
+/// What waits for the person in the terminal whose page is on screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentPageCounts {
+    /// Requests of this terminal.
+    pub asks_here: usize,
+    /// Questions between agents that only the person can unstick, asked to this terminal.
+    pub stuck_here: usize,
+}
+
 /// Complete pre-sanitized snapshot passed into [`render_agent_view`](super::render_agent_view).
 ///
 /// All free-text labels and the bottom composer draft are omitted from [`fmt::Debug`] (printing
@@ -103,6 +118,11 @@ pub struct AgentViewModel {
     /// The page on screen, and the one it was reached from.
     pub page: AgentsPage,
     pub page_from: Option<AgentsPage>,
+    /// All zero away from a terminal's page.
+    pub page_counts: AgentPageCounts,
+    /// The terminal the arrows are on in Overview, and where its row is drawn.
+    pub row_cursor: Option<PaneId>,
+    pub row_view: PeerCursorView,
     /// The approval level the daemon says it is at.
     pub approval_level: Option<ApprovalLevel>,
     pub total_panes: usize,
@@ -154,6 +174,8 @@ pub struct AgentViewModel {
     pub inline_approvals: Vec<AsksHubAskItem>,
     pub feedback: Option<AsksHubFeedback>,
     pub timeline: Vec<AgentTimelineItem>,
+    /// Whether the list of `timeline` has arrived.
+    pub timeline_settled: bool,
     pub composer_target_pane: Option<PaneId>,
     pub composer_target_label: Option<SharedString>,
     pub composer_draft: SharedString,
@@ -207,7 +229,7 @@ pub struct AgentViewActions {
     pub on_show_page: UiCallback<AgentsPage>,
     pub on_show_approval_level: UiAction,
     /// Shows what one terminal did.
-    pub on_show_terminal_activity: UiCallback<PaneId>,
+    pub on_show_terminal: UiCallback<PaneId>,
     pub on_refresh: UiAction,
     pub on_copy_mthop_command: UiAction,
     pub on_open_asks_hub: UiAction,
