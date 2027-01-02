@@ -1527,7 +1527,7 @@ impl WorkspaceView {
         self.close_transient_overlays(cx);
         // A pane header is not on screen under Settings.
         if surface == RenameSurface::PaneHeader {
-            self.leave_settings();
+            self.leave_settings(window, cx);
         }
         let (initial, placeholder) = match target {
             RenameTarget::Workspace(project_id) => {
@@ -2262,7 +2262,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.leave_settings();
+        self.leave_settings(window, cx);
         self.dismiss_inline_rename_if_active(window, cx);
         self.blur_agent_composer();
         let prev_pane = self.workspace.active_pane();
@@ -2784,9 +2784,7 @@ impl WorkspaceView {
     fn set_surface_mode(&mut self, mode: SurfaceMode, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_inline_rename_if_active(window, cx);
         // Asking for a surface leaves Settings, which covers it.
-        if self.control_plane.settings_open {
-            self.close_settings(window, cx);
-        }
+        self.leave_settings(window, cx);
         if self.control_plane.surface_mode == mode {
             self.sync_focus(window, cx);
             return;
@@ -2882,9 +2880,7 @@ impl WorkspaceView {
             JumpTrigger::Pointer => self.swallow_repeat_clicks = true,
             JumpTrigger::Direct => {}
         }
-        if self.control_plane.settings_open {
-            self.close_settings(window, cx);
-        }
+        self.leave_settings(window, cx);
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
@@ -4127,7 +4123,7 @@ impl WorkspaceView {
                     && !self.resume.has_recall(project.id)
                 {
                     let project_id = project.id;
-                    self.action_new_tab_in_project(project_id, cx);
+                    self.spawn_tab_in_project(project_id, cx);
                     auto_spawn = true;
                 }
                 self.hold_spawn_save = hold_save && auto_spawn;
@@ -5495,8 +5491,8 @@ impl WorkspaceView {
         self.daemon.spawn_pane(request, title, purpose);
     }
 
-    fn action_quick_terminal(&mut self, cx: &App) {
-        self.leave_settings();
+    fn action_quick_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let project = self.workspace.active_project_id();
@@ -5509,12 +5505,22 @@ impl WorkspaceView {
         }
     }
 
-    fn action_new_tab(&mut self, cx: &App) {
-        self.action_quick_terminal(cx);
+    fn action_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.action_quick_terminal(window, cx);
     }
 
-    fn action_new_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
-        self.leave_settings();
+    fn action_new_tab_in_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_settings(window, cx);
+        self.spawn_tab_in_project(project_id, cx);
+    }
+
+    /// Asks for the tab and nothing else: a reconnect does this without the person.
+    fn spawn_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let _ = self.workspace.set_project_collapsed(project_id, false);
@@ -5550,19 +5556,25 @@ impl WorkspaceView {
         true
     }
 
-    fn action_split(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+    fn action_split(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target_pane) = self.workspace.active_pane() else {
-            self.action_new_tab(cx);
+            self.action_new_tab(window, cx);
             return;
         };
-        self.action_split_pane(target_pane, axis, cx);
+        self.action_split_pane(target_pane, axis, window, cx);
     }
 
-    fn action_split_pane(&mut self, target_pane: PaneId, axis: SplitAxis, cx: &mut Context<Self>) {
+    fn action_split_pane(
+        &mut self,
+        target_pane: PaneId,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_while_disconnected(cx) {
             return;
         }
-        self.leave_settings();
+        self.leave_settings(window, cx);
         let cwd = self.pane_cwd_for(target_pane);
         self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis }, cx);
     }
@@ -5726,7 +5738,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.leave_settings();
+        self.leave_settings(window, cx);
         if self.workspace.toggle_zoom_pane(tab_id, pane_id).is_ok() {
             self.reconcile_agent_composer_target();
             self.sync_focus(window, cx);
@@ -5761,8 +5773,8 @@ impl WorkspaceView {
         }
     }
 
-    fn action_new_workspace(&mut self, cx: &App) {
-        self.leave_settings();
+    fn action_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         // A new workspace has no folder of its own yet.
@@ -5802,11 +5814,11 @@ impl WorkspaceView {
         );
     }
 
-    fn action_restart_shell(&mut self, cx: &mut Context<Self>) {
+    fn action_restart_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let Some(active_pane) = self.workspace.active_pane() else {
-            self.action_new_tab(cx);
+            self.action_new_tab(window, cx);
             return;
         };
         if self.refuse_while_disconnected(cx) {
@@ -5859,7 +5871,7 @@ impl WorkspaceView {
             return;
         };
         let (project_id, tab_id) = (project.id, tab.id);
-        self.leave_settings();
+        self.leave_settings(window, cx);
         let _ = self.workspace.select_tab(project_id, tab_id);
         self.reconcile_agent_composer_target();
         self.evict_hidden_tab_images(Some(window), cx);
@@ -5945,11 +5957,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.palette.close();
-        self.leave_settings_for(&cmd);
+        self.leave_settings_for(&cmd, window, cx);
         match cmd {
-            PaletteCommand::QuickTerminal => self.action_quick_terminal(cx),
-            PaletteCommand::NewTab => self.action_new_tab(cx),
-            PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
+            PaletteCommand::QuickTerminal => self.action_quick_terminal(window, cx),
+            PaletteCommand::NewTab => self.action_new_tab(window, cx),
+            PaletteCommand::NewWorkspace => self.action_new_workspace(window, cx),
             PaletteCommand::RenameWorkspace => {
                 if let Some(project_id) = self.workspace.active_project_id() {
                     self.set_sidebar_open(true);
@@ -6017,8 +6029,8 @@ impl WorkspaceView {
                 }
             }
             PaletteCommand::CycleWorkspaceColor => self.action_cycle_workspace_color(),
-            PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, cx),
-            PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, cx),
+            PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, window, cx),
+            PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, window, cx),
             PaletteCommand::TogglePaneZoom => self.action_toggle_active_pane_zoom(window, cx),
             PaletteCommand::ClosePane => self.action_close_active_pane(window, cx),
             PaletteCommand::FocusLeft => {
@@ -6091,7 +6103,7 @@ impl WorkspaceView {
                 }
                 self.open_find_bar(window, cx);
             }
-            PaletteCommand::RestartShell => self.action_restart_shell(cx),
+            PaletteCommand::RestartShell => self.action_restart_shell(window, cx),
             PaletteCommand::BiggerText => self.run_font_command(FontCommand::Bigger, cx),
             PaletteCommand::SmallerText => self.run_font_command(FontCommand::Smaller, cx),
             PaletteCommand::DefaultTextSize => {
@@ -6631,7 +6643,7 @@ impl WorkspaceView {
             match key.to_ascii_lowercase().as_str() {
                 "d" => {
                     if !in_agent_view {
-                        self.action_split(SplitAxis::Vertical, cx);
+                        self.action_split(SplitAxis::Vertical, window, cx);
                         self.sync_focus(window, cx);
                         cx.notify();
                     }
@@ -6639,7 +6651,7 @@ impl WorkspaceView {
                     return;
                 }
                 "n" => {
-                    self.action_new_workspace(cx);
+                    self.action_new_workspace(window, cx);
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -6647,7 +6659,7 @@ impl WorkspaceView {
                 }
                 "r" => {
                     if !in_agent_view {
-                        self.action_restart_shell(cx);
+                        self.action_restart_shell(window, cx);
                         self.sync_focus(window, cx);
                         cx.notify();
                     }
@@ -6715,7 +6727,7 @@ impl WorkspaceView {
             }
             match key.to_ascii_lowercase().as_str() {
                 "n" => {
-                    self.action_quick_terminal(cx);
+                    self.action_quick_terminal(window, cx);
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -6756,7 +6768,7 @@ impl WorkspaceView {
                     return;
                 }
                 "t" => {
-                    self.action_new_tab(cx);
+                    self.action_new_tab(window, cx);
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -6772,7 +6784,7 @@ impl WorkspaceView {
                 }
                 "d" => {
                     if !in_agent_view {
-                        self.action_split(SplitAxis::Horizontal, cx);
+                        self.action_split(SplitAxis::Horizontal, window, cx);
                         self.sync_focus(window, cx);
                         cx.notify();
                     }
@@ -7832,7 +7844,7 @@ impl WorkspaceView {
                 Rc::new(move |project_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_new_tab_in_project(project_id, cx);
+                        this.action_new_tab_in_project(project_id, window, cx);
                         cx.notify();
                     });
                 })
@@ -7883,7 +7895,7 @@ impl WorkspaceView {
                         this.dismiss_context_menu(window, cx);
                         let _ = this.workspace.select_tab(project_id, tab_id);
                         this.reconcile_agent_composer_target();
-                        this.action_split(SplitAxis::Horizontal, cx);
+                        this.action_split(SplitAxis::Horizontal, window, cx);
                         cx.notify();
                     });
                 })
@@ -7895,7 +7907,7 @@ impl WorkspaceView {
                         this.dismiss_context_menu(window, cx);
                         let _ = this.workspace.select_tab(project_id, tab_id);
                         this.reconcile_agent_composer_target();
-                        this.action_split(SplitAxis::Vertical, cx);
+                        this.action_split(SplitAxis::Vertical, window, cx);
                         cx.notify();
                     });
                 })
@@ -7924,7 +7936,7 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_split_pane(pane_id, SplitAxis::Horizontal, cx);
+                        this.action_split_pane(pane_id, SplitAxis::Horizontal, window, cx);
                         cx.notify();
                     });
                 })
@@ -7934,7 +7946,7 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_split_pane(pane_id, SplitAxis::Vertical, cx);
+                        this.action_split_pane(pane_id, SplitAxis::Vertical, window, cx);
                         cx.notify();
                     });
                 })
@@ -7967,7 +7979,7 @@ impl WorkspaceView {
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_context_menu(window, cx);
-                            this.leave_settings();
+                            this.leave_settings(window, cx);
                             this.resume_or_go(pane_id, window, cx);
                         });
                     })
@@ -7977,7 +7989,7 @@ impl WorkspaceView {
                     Rc::new(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_context_menu(window, cx);
-                            this.leave_settings();
+                            this.leave_settings(window, cx);
                             this.resume_all(cx);
                         });
                     })
@@ -8108,9 +8120,9 @@ impl WorkspaceView {
                             .text_color(theme.colors.papel)
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let _ = new_tab_view.update(cx, |this, cx| {
-                                    this.action_new_tab(cx);
+                                    this.action_new_tab(window, cx);
                                     cx.notify();
                                 });
                             })
@@ -8510,7 +8522,7 @@ impl Render for WorkspaceView {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
                         if !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
-                            this.action_split(SplitAxis::Horizontal, cx);
+                            this.action_split(SplitAxis::Horizontal, window, cx);
                         }
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -8524,7 +8536,7 @@ impl Render for WorkspaceView {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
                         if !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
-                            this.action_split(SplitAxis::Vertical, cx);
+                            this.action_split(SplitAxis::Vertical, window, cx);
                         }
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -8706,7 +8718,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.leave_settings();
+                            this.leave_settings(window, cx);
                             if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
                                 this.leave_agent_view_surface();
                             }
@@ -8847,7 +8859,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.leave_settings();
+                            this.leave_settings(window, cx);
                             if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
                                 this.leave_agent_view_surface();
                             }
@@ -8918,7 +8930,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_new_tab_in_project(project_id, cx);
+                            this.action_new_tab_in_project(project_id, window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -8961,7 +8973,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_new_workspace(cx);
+                            this.action_new_workspace(window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -8972,7 +8984,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_quick_terminal(cx);
+                            this.action_quick_terminal(window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -9200,7 +9212,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |pane_id, axis, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_split_pane(pane_id, axis, cx);
+                            this.action_split_pane(pane_id, axis, window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -9672,17 +9684,9 @@ impl Render for WorkspaceView {
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            let prev_pane = this.workspace.active_pane();
-                            this.swallow_repeat_clicks = true;
                             this.monitor_modal_open = false;
-                            if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
-                                this.leave_agent_view_surface();
-                            }
-                            let _ = this.workspace.select_pane(pane_id);
-                            this.evict_hidden_tab_images(Some(window), cx);
-                            this.resync_visible_kitty_images(cx);
-                            this.sync_find_after_pane_switch(prev_pane, cx);
                             this.sync_focus(window, cx);
+                            this.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
                             cx.notify();
                         });
                     })

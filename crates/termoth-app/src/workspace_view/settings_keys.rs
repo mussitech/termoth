@@ -37,12 +37,12 @@ impl WorkspaceView {
         let primary = is_chrome_primary_modifier(&mods);
 
         if primary && (is_settings_shortcut_key(key) || key.eq_ignore_ascii_case("w")) {
-            self.close_settings(window, cx);
+            self.leave_settings(window, cx);
             return true;
         }
         if key == "escape" {
             if self.settings.query.is_empty() {
-                self.close_settings(window, cx);
+                self.leave_settings(window, cx);
             } else {
                 self.settings.clear_search();
             }

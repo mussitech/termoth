@@ -163,9 +163,6 @@ impl WorkspaceView {
             ),
         };
         self.dismiss_inline_rename_if_active(window, cx);
-        if self.control_plane.settings_open {
-            self.close_settings(window, cx);
-        }
         self.close_transient_overlays(cx);
         match pane {
             Some(pane) => self.jump_to_waiting(pane, JumpTrigger::Enter, window, cx),

@@ -129,14 +129,10 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_settings();
-        self.sync_focus(window, cx);
-    }
-
-    /// Closes Settings, if open, for an action that shows a terminal; the caller moves the focus.
-    /// What opens over Settings leaves it open.
-    pub(super) fn leave_settings(&mut self) {
+    /// The one way out of Settings, if open: closes it and gives the keyboard to what is shown.
+    /// Only what the person does calls it, never a background event; what opens over Settings
+    /// leaves it open.
+    pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.control_plane.settings_open {
             return;
         }
@@ -145,10 +141,16 @@ impl WorkspaceView {
         self.copied_command = None;
         self._copy_reset_task = None;
         self.sync_control_plane_active();
+        self.sync_focus(window, cx);
     }
 
     /// The palette commands that act on a terminal Settings covers.
-    pub(super) fn leave_settings_for(&mut self, command: &PaletteCommand) {
+    pub(super) fn leave_settings_for(
+        &mut self,
+        command: &PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(
             command,
             PaletteCommand::TogglePaneZoom
@@ -161,13 +163,13 @@ impl WorkspaceView {
                 | PaletteCommand::ResumeHere
                 | PaletteCommand::ResumeAll
         ) {
-            self.leave_settings();
+            self.leave_settings(window, cx);
         }
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.control_plane.settings_open {
-            self.close_settings(window, cx);
+            self.leave_settings(window, cx);
         } else {
             self.dismiss_inline_rename_if_active(window, cx);
             self.open_settings(self.control_plane.settings_section, window, cx);
