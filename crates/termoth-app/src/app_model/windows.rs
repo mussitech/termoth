@@ -234,4 +234,19 @@ mod tests {
         assert_eq!(windows.holder(left), None);
         assert_eq!(windows.holder(right), Some(second));
     }
+
+    #[test]
+    fn an_outside_terminal_goes_to_its_workspace_else_to_the_window_last_in_front() {
+        let mut windows = Windows::default();
+        let (first, second) = (windows.open(()), windows.open(()));
+        let placed = windows.edit_tree(first, |tree| {
+            tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", PaneId(1))
+        });
+        assert!(placed.is_ok());
+        windows.activated(second);
+        assert_eq!(windows.home_of(Path::new("/api")), Some(first));
+        assert_eq!(windows.home_of(Path::new("/web")), Some(second));
+        windows.activated(first);
+        assert_eq!(windows.home_of(Path::new("/web")), Some(first));
+    }
 }
