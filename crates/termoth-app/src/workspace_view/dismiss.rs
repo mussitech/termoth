@@ -240,10 +240,7 @@ impl WorkspaceView {
         self.win.question_dismiss.report = Some(report);
         self.win.question_dismiss.report_seen = self.win.control_plane.asks_hub.open;
         self.sync_all_pane_attention(cx);
-        self.shared
-            .read(cx)
-            .daemon
-            .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
+        self.refresh_control_plane(cx);
     }
 
     pub(super) fn clear_dismiss_report(&mut self) {

@@ -202,7 +202,7 @@ impl ControlPlaneView {
             return false;
         }
         self.timeline_filter_pane = pane_id;
-        plane.set_timeline_pane(pane_id);
+        plane.set_window_timeline(self.window, pane_id);
         true
     }
 

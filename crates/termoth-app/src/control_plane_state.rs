@@ -17,6 +17,7 @@ use crate::app_model::WindowKey;
 
 mod view;
 pub use view::ControlPlaneView;
+mod windows;
 
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
 pub type AskPriority = PendingAskPriority;
@@ -374,6 +375,7 @@ pub struct ControlPlaneState {
     pub snapshot_generation: u64,
     /// Which window sent the latest answer to each approval, for its result to be shown there.
     answered: BTreeMap<ApprovalId, WindowKey>,
+    windows: BTreeMap<WindowKey, windows::WindowShows>,
     active_connection_generation: Option<u64>,
     latest_event_seq: u64,
     last_snapshot_seq: Option<u64>,
@@ -947,6 +949,9 @@ impl ControlPlaneState {
         }
 
         self.bump_generation();
+        for window in self.windows.values_mut() {
+            window.timeline.take_if(|filter| *filter == pane_id);
+        }
         let of_pane = self.timeline_pane == Some(pane_id);
         if of_pane {
             self.set_timeline_pane(None);
@@ -968,6 +973,9 @@ impl ControlPlaneState {
         self.mthop_bus = None;
         self.timeline.clear();
         self.timeline_pane = None;
+        for window in self.windows.values_mut() {
+            window.timeline = None;
+        }
         self.answered.clear();
         self.hook_events.clear();
         self.hook_deciders.clear();

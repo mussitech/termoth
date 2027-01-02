@@ -33,6 +33,7 @@ mod text_keys;
 mod update_flow;
 mod window_effects;
 mod window_state;
+mod window_sync;
 mod workspace_close;
 
 use std::cell::RefCell;
@@ -152,8 +153,8 @@ use crate::chrome::{
     tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{
-    ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
-    MAX_DENY_REASON_DRAFT_BYTES, SurfaceMode, agent_question_parties, is_ask_resolvable, same_run,
+    ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, MAX_DENY_REASON_DRAFT_BYTES, SurfaceMode,
+    agent_question_parties, is_ask_resolvable, same_run,
 };
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{GitBridge, GitSnapshotCache, format_head_ref, is_broken_worktree};
@@ -618,6 +619,8 @@ impl WorkspaceView {
             this.app
                 .model
                 .update(cx, |model, _| model.close_window(this.win.key));
+            let key = this.win.key;
+            this.shared.update(cx, |shared, _| shared.leave_window(key));
             this.save_before_quit(cx);
             for dismissed in this.take_back_notifications(cx) {
                 dismissed.detach();
@@ -640,6 +643,7 @@ impl WorkspaceView {
         let (key, shared) = model.update(cx, |model, cx| {
             (model.open_window(address), model.shared_state(cx))
         });
+        shared.update(cx, |shared, _| shared.join_window(key));
         let app = model.read(cx);
         let (git, git_snapshots) = (app.git(), app.git_snapshots());
         let (monitor, monitor_state) = (app.monitor(), app.monitor_state());
@@ -670,11 +674,13 @@ impl WorkspaceView {
                             .as_deref()
                             .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
-                        let hidden = view.win.resume.is_hidden();
-                        if view
-                            .shared
-                            .update(cx, |shared, _| shared.resume.poll_is_due(hidden))
-                        {
+                        let (key, hidden) = (view.win.key, view.win.resume.is_hidden());
+                        if view.shared.update(cx, |shared, _| {
+                            shared
+                                .control_plane
+                                .poll_tick(key, hidden)
+                                .is_some_and(|all_hidden| shared.resume.poll_is_due(all_hidden))
+                        }) {
                             view.shared.read(cx).daemon.list_mthop_peers();
                         }
                     }
@@ -831,13 +837,6 @@ impl WorkspaceView {
             .is_none_or(|saver| !saver.save_choice(choice, value))
     }
 
-    fn sync_control_plane_active(&self, cx: &App) {
-        self.shared
-            .read(cx)
-            .daemon
-            .set_control_plane_active(self.win.control_plane.is_control_plane_active());
-    }
-
     const fn is_approval_surface_visible(&self) -> bool {
         self.win.control_plane.asks_hub.open
             || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
@@ -908,7 +907,7 @@ impl WorkspaceView {
         self.win.peer_notice = None;
     }
 
-    fn leave_agent_view_surface(&mut self, cx: &App) {
+    fn leave_agent_view_surface(&mut self, cx: &mut App) {
         self.clear_agent_composer();
         self.reset_peer_list_state();
         self.win.quota.close_sheet();
@@ -2274,10 +2273,7 @@ impl WorkspaceView {
         }) {
             self.win.expanded_timeline_events.clear();
             self.reconcile_agent_composer_target(cx);
-            self.shared
-                .read(cx)
-                .daemon
-                .list_timeline(target, DEFAULT_TIMELINE_LIMIT);
+            self.shared.read(cx).list_held_timeline();
         }
     }
 
@@ -2593,10 +2589,7 @@ impl WorkspaceView {
         self.scroll_asks_hub_to_selected(cx);
         self.dismiss_on_hub_opened(cx);
         self.sync_control_plane_active(cx);
-        self.shared
-            .read(cx)
-            .daemon
-            .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
+        self.refresh_control_plane(cx);
         self.sync_focus(window, cx);
     }
 
@@ -2646,10 +2639,7 @@ impl WorkspaceView {
         }
         self.sync_control_plane_active(cx);
         if matches!(mode, SurfaceMode::AgentView) {
-            self.shared
-                .read(cx)
-                .daemon
-                .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
+            self.refresh_control_plane(cx);
         }
         self.sync_focus(window, cx);
     }
@@ -2771,8 +2761,9 @@ impl WorkspaceView {
             .hook_inspector
             .reset(!cx.global::<TermothTheme>().source.reduced_motion);
         self.win.hook_labels_key = 0;
+        let key = self.win.key;
         self.shared
-            .update(cx, |shared, _| shared.control_plane.open_hook_history());
+            .update(cx, |shared, _| shared.control_plane.inspector_opened(key));
         self.refresh_hook_inspector_rows(cx);
         self.sync_control_plane_active(cx);
         self.shared
@@ -2788,11 +2779,13 @@ impl WorkspaceView {
             return;
         }
         self.win.control_plane.inspector_open = false;
+        let key = self.win.key;
         self.shared.update(cx, |shared, _| {
-            shared.control_plane.release_hook_history();
-            shared
-                .daemon
-                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+            if shared.control_plane.inspector_closed(key) {
+                shared
+                    .daemon
+                    .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+            }
         });
     }
 
@@ -5253,10 +5246,7 @@ impl WorkspaceView {
             }
             PaletteCommand::ShowNotices => self.open_notices(window, cx),
             PaletteCommand::RefreshControlPlane => {
-                self.shared
-                    .read(cx)
-                    .daemon
-                    .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
+                self.refresh_control_plane(cx);
             }
             PaletteCommand::FindInTerminal => {
                 if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
@@ -6644,11 +6634,14 @@ impl WorkspaceView {
                 .collect();
 
         let redactor_available = self.redactor.is_some();
+        // The held timeline is the whole one while the windows filter differently.
+        let filter = self.win.control_plane.timeline_filter_pane;
         let timeline: Vec<AgentTimelineItem> = shared
             .control_plane
             .timeline
             .iter()
             .rev()
+            .filter(|ev| filter.is_none_or(|pane| ev.pane_id == Some(pane)))
             .map(|ev| {
                 let live_pane_id = ev
                     .pane_id
@@ -7427,10 +7420,7 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.shared
-                            .read(cx)
-                            .daemon
-                            .refresh_control_plane(this.win.control_plane.timeline_filter_pane);
+                        this.refresh_control_plane(cx);
                         cx.notify();
                     });
                 })
@@ -9047,10 +9037,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.shared
-                                .read(cx)
-                                .daemon
-                                .refresh_control_plane(this.win.control_plane.timeline_filter_pane);
+                            this.refresh_control_plane(cx);
                             this.check_dismiss_support(cx);
                             cx.notify();
                         });
