@@ -24,6 +24,7 @@ use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path
 use crate::terminal_font::TerminalFontChoice;
 
 mod daemon_settings;
+mod live;
 mod shows;
 pub(crate) use shows::{ChoiceFields, ShowsChoices};
 #[cfg(test)]
@@ -114,6 +115,10 @@ impl From<&PersistedUiState> for Choices {
 pub enum ModelEvent {
     /// [`AppModel::choices`] changed.
     Choices,
+    /// New git information is in.
+    Git,
+    /// A new resource sample is in.
+    Monitor,
 }
 
 pub struct AppModel {
@@ -126,6 +131,7 @@ pub struct AppModel {
     redactor: Option<Rc<Redactor>>,
     ids: Rc<Ids>,
     daemon: DaemonSettingsState,
+    live: live::Live,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -153,7 +159,11 @@ impl AppModel {
                 None
             }
         };
-        let model = cx.new(|_| Self::new(path));
+        let model = cx.new(|cx| {
+            let mut model = Self::new(path);
+            model.start_live(cx);
+            model
+        });
         cx.set_global(AppModelGlobal(model.clone()));
         model
     }
@@ -185,6 +195,7 @@ impl AppModel {
             redactor,
             ids: Rc::default(),
             daemon,
+            live: live::Live::default(),
         }
     }
 

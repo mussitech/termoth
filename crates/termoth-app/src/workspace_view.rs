@@ -26,7 +26,7 @@ mod text_keys;
 mod update_flow;
 mod workspace_close;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -150,9 +150,7 @@ use crate::control_plane_state::{
     is_ask_resolvable, same_run,
 };
 use crate::exact_view::{ExactSurface, ExactViewState};
-use crate::git_bridge::{
-    GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
-};
+use crate::git_bridge::{GitBridge, GitSnapshotCache, format_head_ref, is_broken_worktree};
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
     DAEMON_VERSION_UNKNOWN, DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent,
@@ -181,7 +179,6 @@ const ATTACH_WITHOUT_RESIZE: TerminalSize = TerminalSize {
     pixel_height: 0,
 };
 const MAX_DAEMON_EVENT_BATCH: usize = 32;
-const MAX_GIT_EVENT_BATCH: usize = 16;
 /// The first line of an agent's question, as a peer row tooltip shows it.
 const MAX_QUESTION_LINE_BYTES: usize = 120;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -660,10 +657,10 @@ pub struct WorkspaceView {
     settings: SettingsScreen,
     copied_command: Option<&'static str>,
     _copy_reset_task: Option<Task<()>>,
-    git: Option<GitBridge>,
-    git_snapshots: GitSnapshotCache,
-    monitor: Option<MonitorBridge>,
-    monitor_state: MonitorState,
+    git: Option<Rc<GitBridge>>,
+    git_snapshots: Rc<RefCell<GitSnapshotCache>>,
+    monitor: Option<Rc<MonitorBridge>>,
+    monitor_state: Rc<MonitorState>,
     monitor_modal_open: bool,
     monitor_modal_generation: u64,
     app: AppLink,
@@ -710,8 +707,6 @@ pub struct WorkspaceView {
     _app_quit_sub: Subscription,
     _exact_view_sub: Subscription,
     _daemon_pump: Task<()>,
-    _git_pump: Option<Task<()>>,
-    _monitor_pump: Option<Task<()>>,
     resume: ResumeState,
     _pid_poll_task: Task<()>,
 }
@@ -834,8 +829,10 @@ impl WorkspaceView {
         let model = AppModel::shared(cx);
         cx.subscribe(&model, Self::on_model_event).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let app = model.read(cx);
+        let (git, git_snapshots) = (app.git(), app.git_snapshots());
+        let (monitor, monitor_state) = (app.monitor(), app.monitor_state());
         let (persisted_ui, ui_state_saver, choices, redactor, ids, settings_link) = {
-            let app = model.read(cx);
             (
                 app.opened().clone(),
                 app.saver(),
@@ -854,62 +851,9 @@ impl WorkspaceView {
         let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
         let reduced_motion = Motion::new(choices.reduced_motion, cx);
 
-        let (git, git_pump) = match GitBridge::start() {
-            Ok((git, git_rx)) => {
-                git.watch_dir(default_cwd.clone());
-                let pump = cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    while let Ok(first) = git_rx.recv().await {
-                        let mut batch = Vec::with_capacity(MAX_GIT_EVENT_BATCH);
-                        batch.push(first);
-                        while batch.len() < MAX_GIT_EVENT_BATCH {
-                            match git_rx.try_recv() {
-                                Ok(ev) => batch.push(ev),
-                                Err(_) => break,
-                            }
-                        }
-                        let updated = this.update(cx, |view, cx| {
-                            for ev in batch {
-                                view.handle_git_event(ev);
-                            }
-                            cx.notify();
-                        });
-                        if updated.is_err() {
-                            break;
-                        }
-                    }
-                });
-                (Some(git), Some(pump))
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to start git watcher bridge");
-                (None, None)
-            }
-        };
-
-        let (monitor, monitor_pump) = match MonitorBridge::start() {
-            Ok((monitor, monitor_rx)) => {
-                let pump = cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    while let Ok(mut latest) = monitor_rx.recv().await {
-                        while let Ok(newer) = monitor_rx.try_recv() {
-                            latest = newer;
-                        }
-                        let updated = this.update(cx, |view, cx| {
-                            view.monitor_state.apply_snapshot(latest);
-                            view.observe_agents(cx);
-                            cx.notify();
-                        });
-                        if updated.is_err() {
-                            break;
-                        }
-                    }
-                });
-                (Some(monitor), Some(pump))
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to start system monitor bridge");
-                (None, None)
-            }
-        };
+        if let Some(git) = git.as_ref() {
+            git.watch_dir(default_cwd.clone());
+        }
 
         let daemon_pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             while let Ok(first) = daemon_rx.recv().await {
@@ -1038,9 +982,9 @@ impl WorkspaceView {
             copied_command: None,
             _copy_reset_task: None,
             git,
-            git_snapshots: GitSnapshotCache::default(),
+            git_snapshots,
             monitor,
-            monitor_state: MonitorState::default(),
+            monitor_state,
             monitor_modal_open: false,
             monitor_modal_generation: 0,
             ui_state_saver,
@@ -1083,8 +1027,6 @@ impl WorkspaceView {
             _app_quit_sub: app_quit_sub,
             _exact_view_sub: exact_view_sub,
             _daemon_pump: daemon_pump,
-            _git_pump: git_pump,
-            _monitor_pump: monitor_pump,
             resume: ResumeState::watch(window, cx),
             _pid_poll_task: pid_poll_task,
         };
@@ -1307,30 +1249,9 @@ impl WorkspaceView {
 
     fn git_snapshot_for_path(&self, path: &Path) -> Option<SanitizedGitSummary> {
         self.git_snapshots
+            .borrow()
             .lookup(path)
             .map(|snap| self.sanitize_git_snapshot(snap))
-    }
-
-    fn handle_git_event(&mut self, event: GitUiEvent) {
-        match event {
-            GitUiEvent::Snapshot {
-                watch_keys,
-                canonical_worktree_root,
-                snapshot,
-            } => {
-                self.git_snapshots
-                    .insert(watch_keys, canonical_worktree_root, *snapshot);
-            }
-            GitUiEvent::Error { path, message } => {
-                let safe_path = self.sanitize_path(&path.to_string_lossy());
-                let safe_message = self.sanitize(&message);
-                tracing::debug!(
-                    path = %safe_path,
-                    error = %safe_message,
-                    "git bridge watch notice"
-                );
-            }
-        }
     }
 
     fn has_modal_or_inline_focus(&self) -> bool {
