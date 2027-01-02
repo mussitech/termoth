@@ -410,12 +410,18 @@ impl TerminalCanvas {
         }
     }
 
+    /// The window this terminal is drawn in, once it has one.
+    #[must_use]
+    pub fn bound_window(&self) -> Option<WindowId> {
+        self.window.as_ref().map(|(bound, _)| *bound)
+    }
+
     /// Makes `window` the one this terminal is drawn in. Leaving another one drops what was of
     /// it: the textures, the hit area, the pointer and input method state, and the size and focus
     /// last told, so that the new window says both again.
     pub fn bind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = window.window_handle().window_id();
-        if self.window.as_ref().is_some_and(|(bound, _)| *bound == id) {
+        if self.bound_window() == Some(id) {
             return;
         }
         let activation = cx.observe_window_activation(window, Self::window_activated);
@@ -437,11 +443,14 @@ impl TerminalCanvas {
         self.link_card = None;
         self.path_check = None;
         self.selection_dragging = false;
+        // No program stays in a drag. Without bounds, the release goes where the pointer was
+        // last seen.
+        self.last_bounds = None;
+        self.release_buttons(Point::default(), Modifiers::default(), cx);
         self.program_mouse = ProgramMouse::default();
         self.ime_marked_text = None;
         self.ime_selected_utf16 = None;
         self.was_focused = false;
-        self.last_bounds = None;
         self.last_reported_size = None;
         cx.notify();
     }

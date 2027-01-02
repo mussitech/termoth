@@ -2,10 +2,10 @@
 //! for each terminal it shows, through which it hears the canvas.
 
 use gpui::{App, Context, Entity, EntityId, Subscription, Window};
-use termoth_protocol::PaneId;
-use termoth_ui::canvas::TerminalCanvas;
+use termoth_protocol::{MouseInput, PaneId};
+use termoth_ui::canvas::{TerminalCanvas, TerminalCanvasEvent};
 
-use super::WorkspaceView;
+use super::{ATTACH_WITHOUT_RESIZE, WorkspaceView};
 
 #[derive(Debug)]
 pub(super) struct CanvasBinding {
@@ -22,13 +22,31 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let here = window.window_handle().window_id();
         let bound = self.win.canvases.get(&pane_id);
-        if bound.is_some_and(|binding| binding.canvas == canvas.entity_id()) {
+        if bound.is_some_and(|binding| binding.canvas == canvas.entity_id())
+            && canvas.read(cx).bound_window() == Some(here)
+        {
             return;
         }
         canvas.update(cx, |canvas, cx| canvas.bind_window(window, cx));
+        // A canvas that left a window has no images until the daemon sends them again.
+        if canvas.read(cx).viewport().needs_kitty_resync() {
+            let daemon = &self.shared.read(cx).daemon;
+            daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
+        }
         let events = cx.subscribe_in(canvas, window, move |view, canvas, event, window, cx| {
-            view.handle_canvas_event(pane_id, canvas, event, window, cx);
+            if canvas.read(cx).bound_window() == Some(window.window_handle().window_id()) {
+                view.handle_canvas_event(pane_id, canvas, event, window, cx);
+            } else if matches!(
+                event,
+                TerminalCanvasEvent::Mouse(MouseInput::Release { .. })
+            ) {
+                // Made by the move itself, before the new window listens.
+                view.handle_canvas_event(pane_id, canvas, event, window, cx);
+            } else {
+                view.win.canvases.remove(&pane_id);
+            }
         });
         let binding = CanvasBinding {
             canvas: canvas.entity_id(),

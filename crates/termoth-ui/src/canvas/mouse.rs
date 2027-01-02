@@ -353,7 +353,7 @@ impl TerminalCanvas {
         self.emit_release(button, event.position, event.modifiers, cx);
     }
 
-    fn release_buttons(
+    pub(super) fn release_buttons(
         &mut self,
         position: Point<Pixels>,
         modifiers: Modifiers,
