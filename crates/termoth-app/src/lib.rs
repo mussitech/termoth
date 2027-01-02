@@ -42,6 +42,7 @@ pub mod reduced_motion;
 pub mod runtime;
 pub mod session_memory;
 mod settings_link;
+pub mod single_instance;
 pub mod state_persist;
 pub mod system;
 pub mod tab_recall;
