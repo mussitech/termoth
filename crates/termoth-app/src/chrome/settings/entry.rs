@@ -7,16 +7,19 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, Div, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, ease_out_quint, px,
 };
+use termoth_theme::WorkspaceColor;
 use termoth_ui::TermothTheme;
 
 use super::SettingsSection;
+use crate::chrome::sidebar::{TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT, tab_row_insets};
 use crate::chrome::tab_row::{
     TAB_ROW_HEIGHT, tab_action_pill, tab_close_button, tab_detail, tab_right_slot_width,
     tab_row_frame, tab_row_surface, tab_title,
 };
 use crate::chrome::{
-    UiAction, blend_hsla, chrome_hairline, format_primary_shortcut, keycap_badge, mono_metric_font,
-    quiet_glyph_badge, ui_label_font,
+    UiAction, chrome_hairline, format_primary_shortcut, keycap_badge, mono_metric_font,
+    quiet_glyph_badge, ui_label_font, workspace_active_muted, workspace_active_surface,
+    workspace_hover_surface, workspace_muted,
 };
 
 const FOOT_PAD: f32 = 6.0;
@@ -56,6 +59,7 @@ pub fn render_settings_entry(
     } else {
         quiet_line(theme, &actions.on_show)
     };
+    let (left, right) = tab_row_insets(theme);
     div()
         .w_full()
         .h(px(TAB_ROW_HEIGHT + FOOT_PAD * 2.0))
@@ -63,7 +67,9 @@ pub fn render_settings_entry(
         .flex()
         .flex_col()
         .justify_center()
-        .p(px(FOOT_PAD))
+        .py(px(FOOT_PAD))
+        .pl(left)
+        .pr(right)
         .border_t_1()
         .border_color(chrome_hairline(theme))
         .child(content)
@@ -103,15 +109,23 @@ fn quiet_line(theme: &TermothTheme, on_show: &UiAction) -> AnyElement {
 }
 
 fn tab(theme: &TermothTheme, entry: SettingsEntry, actions: &SettingsEntryActions) -> AnyElement {
-    let ground = theme.colors.carvao;
-    let active_surface = blend_hsla(ground, theme.colors.dobra, 0.55);
-    let hover_surface = blend_hsla(ground, theme.colors.papel, 0.06);
-    let (ink, detail_ink) = if entry.shown {
-        (theme.colors.papel, theme.colors.texto)
+    // The colours of a terminal tab in a workspace with no colour of its own.
+    let color = WorkspaceColor::Default;
+    let active_surface = workspace_active_surface(theme, color);
+    let hover_surface = workspace_hover_surface(theme, color);
+    let (ink, detail_ink, ring) = if entry.shown {
+        (
+            theme.colors.papel,
+            workspace_active_muted(theme),
+            active_surface,
+        )
     } else {
-        (theme.colors.texto, theme.colors.apagado)
+        (
+            theme.colors.texto,
+            workspace_muted(theme, color),
+            theme.colors.carvao,
+        )
     };
-    let ring = if entry.shown { active_surface } else { ground };
     let (metric_font, _, _) = mono_metric_font(theme);
 
     let on_show = Rc::clone(&actions.on_show);
@@ -127,9 +141,13 @@ fn tab(theme: &TermothTheme, entry: SettingsEntry, actions: &SettingsEntryAction
         .child(format_primary_shortcut(","));
     let close = tab_close_button(theme, "sidebar-settings-close")
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
+        .on_click(move |ev, window, cx| {
             cx.stop_propagation();
-            on_close(window, cx);
+            // The second click of a double-click on the quiet line must not close what the
+            // first one opened.
+            if ev.click_count() <= 1 {
+                on_close(window, cx);
+            }
         });
     let pill = div()
         .absolute()
@@ -158,7 +176,7 @@ fn tab(theme: &TermothTheme, entry: SettingsEntry, actions: &SettingsEntryAction
         .child(tab_title(theme, "Settings".into(), entry.shown))
         .child(tab_detail(theme, entry.section.title().into(), detail_ink));
 
-    let row = tab_row_frame("sidebar-settings-tab", 8.0, 4.0)
+    let row = tab_row_frame("sidebar-settings-tab", TAB_ROW_PAD_LEFT, TAB_ROW_PAD_RIGHT)
         .group(HOVER_GROUP)
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

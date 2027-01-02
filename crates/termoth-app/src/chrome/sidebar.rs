@@ -357,6 +357,16 @@ pub fn sidebar_tab_row_width(theme: &TermothTheme) -> Pixels {
         - px(SECTION_BORDER_WIDTH * 2.0 + RAIL_SPACE + RAIL_GAP + ROW_INSET)
 }
 
+/// The room a tab row leaves at the left and right of the drawer, seam included, so that a row
+/// drawn outside the list lines up with those in it.
+pub(crate) fn tab_row_insets(theme: &TermothTheme) -> (Pixels, Pixels) {
+    let side = theme.geometry.spacing_sm + px(SECTION_BORDER_WIDTH);
+    (
+        side + px(RAIL_SPACE + RAIL_GAP),
+        side + px(ROW_INSET + SIDEBAR_HAIRLINE_WIDTH),
+    )
+}
+
 /// Laid-out height of a section's tab list, including split sub-pane rows.
 fn tab_list_height(tabs: &[SidebarTabItem]) -> f32 {
     if tabs.is_empty() {
