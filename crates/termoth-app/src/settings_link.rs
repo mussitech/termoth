@@ -1,6 +1,8 @@
 //! Keeps the daemon on the saved settings, over every connection.
 
+use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use termoth_daemon::{ApprovalLevelInForce, DaemonClient};
@@ -24,8 +26,9 @@ pub(crate) struct SettingsLink {
     no_levels: StdMutex<bool>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
-    /// The newest connection: its generation, and the address of its client.
-    newest: StdMutex<(u64, usize)>,
+    /// The newest connection of each bridge: its generation, and the address of its client.
+    newest: StdMutex<HashMap<u64, (u64, usize)>>,
+    bridges: AtomicU64,
 }
 
 impl SettingsLink {
@@ -78,11 +81,25 @@ impl SettingsLink {
         *lock(&self.no_levels)
     }
 
-    /// Says which client is connected now, so that an older one no longer says what is in force.
-    pub(crate) fn connected(&self, generation: u64, client: &DaemonClient) {
+    /// A name for one bridge, whose connections are counted apart from every other's.
+    pub(crate) fn add_bridge(&self) -> u64 {
+        self.bridges.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether `client` is still the connection of some bridge, or none was made yet.
+    fn is_current(&self, client: &DaemonClient) -> bool {
+        let newest = lock(&self.newest);
+        let address = std::ptr::from_ref(client).addr();
+        newest.is_empty() || newest.values().any(|(_, current)| *current == address)
+    }
+
+    /// Says which client a bridge is connected with now, so that an older one of it no longer
+    /// says what is in force.
+    pub(crate) fn connected(&self, bridge: u64, generation: u64, client: &DaemonClient) {
         let mut newest = lock(&self.newest);
-        if generation >= newest.0 {
-            *newest = (generation, std::ptr::from_ref(client).addr());
+        let current = newest.entry(bridge).or_default();
+        if generation >= current.0 {
+            *current = (generation, std::ptr::from_ref(client).addr());
             *lock(&self.level_in_force) = client.approval_level_in_force();
             *lock(&self.no_levels) = false;
         }
@@ -129,10 +146,13 @@ impl SettingsLink {
                 (false, true)
             }
         };
-        let (_, newest) = *lock(&self.newest);
-        // A retry of an old connection says nothing about the new one.
-        if newest != 0 && newest != std::ptr::from_ref(client).addr() {
+        // A retry of a replaced connection says nothing about the new one.
+        if !self.is_current(client) {
             return false;
+        }
+        // Another bridge may have connected since: what this one was told is the later word.
+        if !no_levels && !failed {
+            *lock(&self.level_in_force) = client.approval_level_in_force();
         }
         *lock(&self.no_levels) = no_levels;
         failed

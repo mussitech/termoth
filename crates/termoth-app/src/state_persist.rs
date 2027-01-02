@@ -1328,15 +1328,19 @@ impl UiStateSaver {
         }
     }
 
-    /// The preferences of `layout`, each taken from its own file when it has one. A file that
-    /// cannot be read leaves that one preference as `layout` has it. The result holds no
-    /// workspaces.
+    /// The preferences of `layout`, each taken from its own file when it has one, unless the
+    /// save of a later value is still waiting: that one holds. A file that cannot be read leaves
+    /// that one preference as `layout` has it. The result holds no workspaces.
     #[must_use]
     pub fn with_choices(&self, layout: &PersistedUiState) -> PersistedUiState {
         let mut only = PersistedUiState::default();
         only.keep_choices_of(layout);
         let merged = serde_json::to_value(&only).and_then(|mut merged| {
             for choice in Choice::ALL {
+                if let Some(value) = self.waiting_value(choice) {
+                    merged[choice.key()] = value;
+                    continue;
+                }
                 match read_state_file_if_present(&choice.path(&self.path)) {
                     Ok(Some(raw)) => match serde_json::from_slice(&raw) {
                         Ok(value) => merged[choice.key()] = value,
@@ -1351,6 +1355,14 @@ impl UiStateSaver {
             serde_json::from_value(merged)
         });
         merged.unwrap_or(only)
+    }
+
+    /// The value still to be saved, unless another process has saved one since.
+    fn waiting_value(&self, choice: Choice) -> Option<serde_json::Value> {
+        lock(&self.failed)
+            .iter()
+            .find(|waiting| waiting.choice == choice && waiting.before.replaced() != Some(true))
+            .and_then(|waiting| serde_json::from_slice(&waiting.payload).ok())
     }
 
     /// Writes the one preference that changed, at once. `false` when it could not be saved; it is
@@ -2065,6 +2077,27 @@ mod tests {
         write_private_file(&file, b"24").map_err(std::io::Error::other)?;
         assert!(saver.retry_choices());
         assert_eq!(fs::read(&file)?, b"24");
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reload_keeps_the_choice_still_waiting_to_be_saved() -> Result<(), StatePersistError> {
+        let dir = env::temp_dir().join(format!("termoth-ui-waiting-{}", std::process::id()));
+        let saver = UiStateSaver::without_worker(dir.join("workspace-ui.json"));
+        let file = Choice::PasteWarning.path(&saver.path);
+        write_private_file(&file, b"false")?;
+        // As after a save of `true` that failed and left the older file.
+        lock(&saver.failed).push(FailedChoice {
+            choice: Choice::PasteWarning,
+            payload: b"true".to_vec(),
+            before: Before::of(file.clone()),
+        });
+        let layout = PersistedUiState::default();
+        assert_eq!(saver.with_choices(&layout).paste_warning, Some(true));
+        // Another process saved since: the later choice is its own.
+        write_private_file(&file, b"null")?;
+        assert_eq!(saver.with_choices(&layout).paste_warning, None);
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

@@ -123,8 +123,14 @@ impl WorkspaceView {
             SettingId::StartFolder => self.start_folder_state(),
             SettingId::Shell => self.shell_state(),
             SettingId::UpdateChecks => RowState {
-                problem: self.update.switch.problem().map(SharedString::from),
-                ..on_off(self.update_checks_enabled(), SettingsCommand::Updates)
+                problem: self
+                    .app
+                    .model
+                    .read(cx)
+                    .update_switch()
+                    .problem()
+                    .map(SharedString::from),
+                ..on_off(self.update_checks_enabled(cx), SettingsCommand::Updates)
             },
             SettingId::DaemonConnection => only(match self.daemon_state {
                 DaemonConnectionState::Connected if self.daemon_embedded => "Embedded",

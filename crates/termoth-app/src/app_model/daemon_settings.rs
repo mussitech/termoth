@@ -31,11 +31,12 @@ impl DaemonSettingsState {
         let choice = link
             .saved(DaemonSettingsChoice::default())
             .unwrap_or_default();
+        let level = link.approval_level();
         Self {
             link,
             choice,
             unsaved: DaemonUnsaved::default(),
-            level: ApprovalLevel::default(),
+            level,
         }
     }
 }

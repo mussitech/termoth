@@ -307,7 +307,7 @@ impl WorkspaceView {
             SettingsCommand::CopyOnSelect(on) => self.set_copy_on_select(on, cx),
             SettingsCommand::ClipboardWrite(on) => self.set_clipboard_write(on, cx),
             SettingsCommand::Updates(on) => {
-                if on != self.update_checks_enabled() {
+                if on != self.update_checks_enabled(cx) {
                     self.toggle_update_checks(cx);
                 }
             }
@@ -360,17 +360,10 @@ impl WorkspaceView {
                 changed = true;
             }
         }
-        let was = self.update_checks_enabled();
-        if self.update.switch.retry() {
-            if was != self.update_checks_enabled() {
-                if was {
-                    self.update.updates.switched_off();
-                } else {
-                    self.check_for_updates(false, cx);
-                }
-            }
-            changed = true;
-        }
+        changed |= self
+            .app
+            .model
+            .update(cx, |model, cx| model.retry_update_choice(cx));
         if changed {
             cx.notify();
         }
@@ -416,7 +409,8 @@ impl WorkspaceView {
 
     fn settings_model(&self, content_width: f32, cx: &Context<Self>) -> SettingsScreenModel {
         let section = self.control_plane.settings_section;
-        let enabled = self.update_checks_enabled();
+        let enabled = self.update_checks_enabled(cx);
+        let updates = self.app.model.read(cx).updates();
         SettingsScreenModel {
             open_generation: self.settings.generation,
             animate_enter: self.settings.animate,
@@ -440,9 +434,9 @@ impl WorkspaceView {
                 daemon_embedded: self.daemon_embedded,
                 daemon_build: self.daemon_build.clone(),
                 details_copied: self.copied_command == Some(about::DETAILS_COPIED),
-                update_line: self.update.updates.status_line(enabled).into(),
-                update_found: self.update.updates.notice().is_some(),
-                update_checking: self.update.updates.is_checking(),
+                update_line: updates.status_line(enabled).into(),
+                update_found: updates.notice().is_some(),
+                update_checking: updates.is_checking(),
             },
             scroll: self.settings.scroll.clone(),
             sections_scroll: self.settings.sections.clone(),
