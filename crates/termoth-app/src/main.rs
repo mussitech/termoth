@@ -13,14 +13,16 @@ use std::process::ExitCode;
 #[cfg(not(target_os = "macos"))]
 use gpui::WindowDecorations;
 use gpui::{
-    App, AppContext as _, Menu, MenuItem, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Context, IntoElement, Menu, MenuItem, PromptLevel, Render, Styled as _,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, px,
+    size,
 };
 #[cfg(target_os = "macos")]
 use gpui::{KeyBinding, SystemMenuType, point};
 use termoth_app::runtime::TokioRuntimeGlobal;
+use termoth_app::single_instance::{self, ActivateRequest, Claim, Limits};
 use termoth_app::window_frame::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
-use termoth_app::workspace_view::{WorkspaceView, request_quit};
+use termoth_app::workspace_view::{WorkspaceView, activate_app, request_quit};
 use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
 
@@ -28,6 +30,8 @@ const APP_ID: &str = "tech.mussi.termoth";
 const APP_NAME: &str = "Termoth";
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1220.0;
 const DEFAULT_WINDOW_HEIGHT_PX: f32 = 780.0;
+const NOT_ANSWERING: &str = "Termoth is already running and did not answer.";
+const NOT_ANSWERING_DETAIL: &str = "Quit it, or end its process, then open Termoth again.";
 
 macro_rules! define_app_action {
     ($name:ident, $action_name:literal) => {
@@ -157,6 +161,94 @@ fn quit_when_the_system_asks(requests: async_channel::Receiver<()>, cx: &mut App
     .detach();
 }
 
+/// Takes this start's place as the only app of its folders. `None` when it is to end: another
+/// one has come to the front, or did not answer and the person was told. The receiver brings
+/// the other starts' requests; with no guard it never yields.
+fn claim_instance(tokio: &TokioRuntimeGlobal) -> Option<async_channel::Receiver<ActivateRequest>> {
+    let (requests, received) = async_channel::bounded(1);
+    let Some(endpoint) = single_instance::default_endpoint() else {
+        return Some(received);
+    };
+    let handle = tokio.handle();
+    match handle.block_on(single_instance::claim(endpoint, Limits::DEFAULT)) {
+        Claim::Primary(listener) => {
+            handle.spawn(single_instance::serve(
+                listener,
+                requests,
+                Limits::DEFAULT.answer,
+            ));
+        }
+        Claim::Unguarded(err) => {
+            tracing::warn!(error = %err, "cannot tell whether Termoth already runs; starting");
+        }
+        Claim::Activated => return None,
+        Claim::Unanswered => report_not_answering(),
+    }
+    Some(received)
+}
+
+fn activate_when_asked(requests: async_channel::Receiver<ActivateRequest>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while let Ok(reply) = requests.recv().await {
+            // A start that gave up waiting is not there to hear it.
+            let _ = reply.send(cx.update(activate_app));
+        }
+    })
+    .detach();
+}
+
+struct Notice;
+
+impl Render for Notice {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<TermothTheme>();
+        div().size_full().bg(theme.colors.noite)
+    }
+}
+
+/// A start with no window of the app to show: says why and ends with a failure.
+fn report_not_answering() -> ! {
+    tracing::error!("another Termoth holds this profile and does not answer");
+    // A Windows release build and an app opened from a launcher show no stderr.
+    let _ = writeln!(
+        std::io::stderr(),
+        "termoth: {NOT_ANSWERING} {NOT_ANSWERING_DETAIL}"
+    );
+    create_application().run(|cx: &mut App| {
+        cx.set_app_identity(APP_ID, APP_NAME);
+        cx.set_global(TermothTheme::dark());
+        cx.on_window_closed(|_, _| std::process::exit(1)).detach();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(460.0), px(200.0)), cx)),
+            app_id: Some(APP_ID.to_owned()),
+            ..WindowOptions::default()
+        };
+        let open_task = cx.open_window(options, |window, cx| {
+            let answered = window.prompt(
+                PromptLevel::Critical,
+                NOT_ANSWERING,
+                Some(NOT_ANSWERING_DETAIL),
+                &["Close"],
+                cx,
+            );
+            cx.spawn(async move |_| {
+                let _ = answered.await;
+                std::process::exit(1);
+            })
+            .detach();
+            cx.new(|_| Notice)
+        });
+        cx.spawn(async move |_| {
+            if open_task.await.is_err() {
+                std::process::exit(1);
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+    std::process::exit(1);
+}
+
 fn build_window_options(cx: &App) -> WindowOptions {
     let bounds = WindowBounds::centered(
         None,
@@ -210,6 +302,11 @@ fn main() -> ExitCode {
         }
     };
 
+    // Before any window, daemon connection or state write.
+    let Some(activations) = claim_instance(&tokio_global) else {
+        return ExitCode::SUCCESS;
+    };
+
     let app = create_application();
     // Before `run`, so that the delegate answers from the start.
     #[cfg(target_os = "macos")]
@@ -239,6 +336,7 @@ fn main() -> ExitCode {
         let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| WorkspaceView::new(window, cx))
         });
+        activate_when_asked(activations, cx);
         cx.spawn(async move |_| {
             if let Err(err) = open_task.await {
                 tracing::error!(error = %err, "failed to open Termoth desktop window");
