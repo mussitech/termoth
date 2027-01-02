@@ -27,6 +27,8 @@ mod macos {
         first_name: String,
         /// `None` when it could not be read.
         cpu_time_ns: Option<u64>,
+        /// As read in that sample: `0` when it could not be.
+        rss_bytes: u64,
         read_at: Instant,
     }
 
@@ -74,6 +76,13 @@ mod macos {
                         (elapsed > 0).then_some((used as f64 / elapsed as f64 * 100.0) as f32)
                     })
                     .unwrap_or(0.0);
+                // A reading that failed for a moment shows the one before, never older: what
+                // cannot be read any more reads `0`.
+                let rss_bytes = usage.map_or(0, |usage| usage.rss_bytes);
+                let shown_rss = match &last {
+                    Some(last) if rss_bytes == 0 => last.rss_bytes,
+                    _ => rss_bytes,
+                };
                 let first_name = match last {
                     Some(last) => last.first_name,
                     None => {
@@ -88,7 +97,7 @@ mod macos {
                     name: first_name.clone(),
                     start_time: started_at_us / 1_000_000,
                     cpu_percent,
-                    rss_bytes: usage.map_or(0, |usage| usage.rss_bytes),
+                    rss_bytes: shown_rss,
                 });
                 seen.insert(
                     pid,
@@ -96,6 +105,7 @@ mod macos {
                         started_at_us,
                         first_name,
                         cpu_time_ns,
+                        rss_bytes,
                         read_at,
                     },
                 );
