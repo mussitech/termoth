@@ -49,6 +49,8 @@ pub use sys::{ProcessUsage, process_ids, process_path, process_usage};
 pub use sys::{executable_name, name_of_executable};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use sys::{may_read_terminal, process_groups, process_name};
+#[cfg(target_os = "linux")]
+pub use sys::{process_label, process_label_for};
 pub use types::{
     BackpressureStats, DEFAULT_GRACE_PERIOD_MS, DEFAULT_HIGH_WATER_BYTES, DEFAULT_LOW_WATER_BYTES,
     ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PANE_ID_ENV, PANE_INSTANCE_ENV, PtyConfig,
