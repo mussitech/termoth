@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalRiskLevel, HookDetailKind,
-    HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState,
-    MthopPeerLocation, MthopPeerSummary, MthopResumable, MthopSessionAccount, PaneId, PaneStatus,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, TimelineEventSummary,
+    ApprovalDecider, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalRequest,
+    ApprovalRiskLevel, HookDetailKind, HookEventSummary, HookHistoryEntry, MAX_HOOK_EVENTS,
+    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerLocation, MthopPeerSummary, MthopResumable,
+    MthopSessionAccount, PaneId, PaneStatus, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
@@ -337,6 +338,8 @@ pub struct ControlPlaneState {
     pub timeline: Vec<TimelineEventSummary>,
     /// Newest first.
     pub hook_events: Vec<HookHistoryEntry>,
+    /// Who decided the approvals among them, by event id.
+    pub hook_deciders: HashMap<u64, ApprovalDecider>,
     /// The daemon run that listed the history; `None` for a daemon too old to say.
     pub hook_instance: Option<u64>,
     pub hook_cut: HistoryCut,
@@ -630,6 +633,16 @@ impl ControlPlaneState {
         self.trim_hook_events();
     }
 
+    /// Takes who decided, for the events of the reply about to be applied. A reply with only
+    /// what is new names only its own, so these add to what is held.
+    pub fn apply_decisions(&mut self, decisions: Vec<ApprovalDecisionRecord>) {
+        self.hook_deciders.extend(
+            decisions
+                .into_iter()
+                .map(|record| (record.hook_event_id, record.decider)),
+        );
+    }
+
     /// Applies a hook history reply. Returns whether the rows changed.
     pub fn apply_hook_history(&mut self, mut update: HookHistoryUpdate) -> bool {
         update.events_mut().iter_mut().for_each(bound_hook_entry);
@@ -664,6 +677,14 @@ impl ControlPlaneState {
             }
         }
         self.trim_hook_events();
+        if !self.hook_deciders.is_empty() {
+            let held: BTreeSet<u64> = self
+                .hook_events
+                .iter()
+                .map(|entry| entry.event.hook_event_id)
+                .collect();
+            self.hook_deciders.retain(|id, _| held.contains(id));
+        }
         self.bump_generation();
         true
     }
@@ -1037,6 +1058,7 @@ impl ControlPlaneState {
         self.mthop_bus = None;
         self.timeline.clear();
         self.hook_events.clear();
+        self.hook_deciders.clear();
         self.hook_instance = None;
         self.hook_cut = HistoryCut::None;
         self.hook_full_pending = self.hook_history_full;

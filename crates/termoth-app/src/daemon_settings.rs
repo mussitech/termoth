@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use termoth_protocol::DaemonSettings;
+use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
 use crate::state_persist::{StatePersistError, read_state_file_if_present, write_private_file};
 
@@ -81,6 +81,16 @@ impl DaemonSettingsChoice {
 
 const HISTORY_FILE: &str = "daemon-history";
 const APPROVAL_WAIT_FILE: &str = "daemon-approval-wait";
+const APPROVAL_LEVEL_FILE: &str = "daemon-approval-level";
+
+/// How each level is saved.
+const fn level_name(level: ApprovalLevel) -> &'static str {
+    match level {
+        ApprovalLevel::AskMe => "ask-me",
+        ApprovalLevel::RiskyOnly => "risky-only",
+        ApprovalLevel::Full => "full",
+    }
+}
 
 /// The saved value, `None` when there is none or it is not one offered.
 fn read_value(path: &Path, options: &[u16]) -> Option<u16> {
@@ -122,6 +132,34 @@ impl DaemonSettingsFiles {
         }
     }
 
+    /// The chosen approval level: the default when none was chosen, and
+    /// [`ApprovalLevel::AskMe`] when what was saved cannot be read.
+    #[must_use]
+    pub fn approval_level(&self) -> ApprovalLevel {
+        let path = self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE);
+        match read_state_file_if_present(&path) {
+            Ok(None) => ApprovalLevel::default(),
+            Ok(Some(raw)) => ApprovalLevel::ALL
+                .into_iter()
+                .find(|level| level_name(*level).as_bytes() == raw.trim_ascii())
+                .unwrap_or(ApprovalLevel::AskMe),
+            Err(err) => {
+                tracing::warn!(kind = err.kind(), "could not read the approval level");
+                ApprovalLevel::AskMe
+            }
+        }
+    }
+
+    /// # Errors
+    ///
+    /// The file could not be replaced safely.
+    pub fn save_approval_level(&self, level: ApprovalLevel) -> Result<(), StatePersistError> {
+        write_private_file(
+            &self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE),
+            format!("{}\n", level_name(level)).as_bytes(),
+        )
+    }
+
     /// Writes the one value that changed, at once.
     ///
     /// # Errors
@@ -136,5 +174,23 @@ impl DaemonSettingsFiles {
             &self.ui_state_path.with_file_name(name),
             format!("{value}\n").as_bytes(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_that_cannot_be_read_asks_the_person() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("termoth-level-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let files = DaemonSettingsFiles::beside(dir.join("ui.json"));
+        assert_eq!(files.approval_level(), ApprovalLevel::RiskyOnly);
+        std::fs::write(dir.join(APPROVAL_LEVEL_FILE), "everything")?;
+        let unreadable = files.approval_level();
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(unreadable, ApprovalLevel::AskMe);
+        Ok(())
     }
 }

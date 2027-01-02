@@ -2,6 +2,7 @@
 
 mod pack;
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -96,6 +97,8 @@ enum AsksAction {
     /// List pending asks ordered P0..P3 (default when no subcommand is given).
     List,
     /// Approve a pending CAS approval request by ID and exact 64-hex SHA-256 digest.
+    ///
+    /// Refused at the "Ask me" level, and from the terminal that asked.
     Approve {
         /// Target approval ID (e.g. `1` or `approval-1`).
         #[arg(value_parser = parse_approval_id)]
@@ -475,9 +478,24 @@ async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
     let endpoint = resolve_endpoint(args.socket.as_deref())?;
     let client = DaemonClient::connect(&endpoint).await?;
     let events = client.list_hook_events(Some(args.limit)).await?;
+    let decided: HashMap<u64, String> = client
+        .approval_decisions(args.limit)
+        .await?
+        .into_iter()
+        .map(|record| (record.hook_event_id, record.decider.label()))
+        .collect();
 
     if args.json {
-        let rows: Vec<HookEventJson> = events.into_iter().map(HookEventJson::from).collect();
+        let rows: Vec<HookEventJson> = events
+            .into_iter()
+            .map(|ev| {
+                let decided_by = decided.get(&ev.hook_event_id).cloned();
+                HookEventJson {
+                    decided_by,
+                    ..HookEventJson::from(ev)
+                }
+            })
+            .collect();
         print_json(&rows)?;
     } else if events.is_empty() {
         println!("no hook events");
@@ -492,6 +510,11 @@ async fn run_hooks(args: HooksArgs) -> Result<(), DaemonError> {
                 .map(sanitize_terminal_text)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".to_owned());
+            // Beside the outcome it belongs to, so the columns stay as they were.
+            let outcome = match decided.get(&ev.hook_event_id) {
+                Some(by) => format!("{outcome} ({by})"),
+                None => outcome,
+            };
             println!(
                 "{}\t{pane}\t{}\t{}\t{outcome}\t{}",
                 ev.created_at_ms,
@@ -967,6 +990,7 @@ struct HookEventJson {
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
     created_at_ms: u64,
+    decided_by: Option<String>,
 }
 
 impl From<HookEventSummary> for HookEventJson {
@@ -981,6 +1005,7 @@ impl From<HookEventSummary> for HookEventJson {
             exit_code: ev.exit_code,
             duration_ms: ev.duration_ms,
             created_at_ms: ev.created_at_ms,
+            decided_by: None,
         }
     }
 }

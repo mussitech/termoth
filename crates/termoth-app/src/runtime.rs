@@ -21,13 +21,14 @@ use termoth_daemon::{
     detached_daemon_command, sanitize_ipc_error_message,
 };
 use termoth_protocol::{
-    AgentReport, ApprovalDecision, ApprovalId, ApprovalRequest, HookEventCursor, HookEventNotice,
-    HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton,
-    MouseInput, MthopBusState, MthopForgetRequest, MthopForgetResult, MthopPeerLocation,
-    MthopPeerSummary, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
-    MthopSessionAccount, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait,
-    PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
+    AgentReport, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalLevel,
+    ApprovalRequest, HookEventCursor, HookEventNotice, HookHistory, HookHistoryEntry,
+    HookHistoryQuery, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MTHOP_FORGET_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MouseButton, MouseInput, MthopBusState,
+    MthopForgetRequest, MthopForgetResult, MthopPeerLocation, MthopPeerSummary, MthopQuota,
+    MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, MthopSessionAccount, PaneId,
+    PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait, PendingAskSummary, ScrollTo,
+    SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
 use termoth_ui::SplitAxis;
@@ -533,6 +534,8 @@ pub enum DaemonUiEvent {
     /// Persisted hook history returned by `termothd`: all of it, or what is new.
     HookHistorySnapshot {
         update: HookHistoryUpdate,
+        /// Who decided the approvals among the events.
+        decisions: Vec<ApprovalDecisionRecord>,
         connection_generation: u64,
     },
     /// The hook history could not be listed. The next poll tries again.
@@ -746,6 +749,7 @@ impl fmt::Debug for DaemonUiEvent {
             Self::HookHistorySnapshot {
                 update,
                 connection_generation,
+                ..
             } => f
                 .debug_struct("HookHistorySnapshot")
                 .field("update", update)
@@ -1438,6 +1442,38 @@ impl DaemonBridge {
         self.settings.saved()
     }
 
+    /// How much Termoth approves on its own, as chosen here. The default and the values offered
+    /// are [`ApprovalLevel::default`] and [`ApprovalLevel::ALL`].
+    #[must_use]
+    pub fn approval_level(&self) -> ApprovalLevel {
+        self.settings.approval_level()
+    }
+
+    /// The level the daemon confirmed, `None` while it has confirmed none.
+    #[must_use]
+    pub fn approval_level_in_force(&self) -> Option<ApprovalLevel> {
+        self.settings.level_in_force()
+    }
+
+    /// Saves the approval level and tells the daemon, now or on the next connection. `false` when
+    /// it could not be saved. Asks already waiting keep waiting.
+    pub fn choose_approval_level(&self, level: ApprovalLevel) -> bool {
+        if !self.settings.choose_level(level) {
+            return false;
+        }
+        let client = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone();
+        if let Some(client) = client {
+            let link = Arc::clone(&self.settings);
+            self.rt.spawn(async move { link.send_level(&client).await });
+        }
+        true
+    }
+
     /// Saves one setting and tells the daemon, now or on the next connection. `false` when it
     /// could not be saved.
     pub fn choose_daemon_setting(&self, command: DaemonSettingsCommand) -> bool {
@@ -1607,6 +1643,7 @@ impl DaemonBridge {
 
             // Before the client is installed, so ahead of any request that opens a terminal.
             settings.send_saved(&client).await;
+            settings.send_level(&client).await;
 
             let install_outcome = {
                 let mut guard = state
@@ -1766,6 +1803,7 @@ impl DaemonBridge {
 
             // Anything chosen while the client was being installed.
             settings.send_changed(&client).await;
+            settings.send_level(&client).await;
 
             if event_tx
                 .send(DaemonUiEvent::Connected {
@@ -2622,7 +2660,7 @@ impl DaemonBridge {
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
         let redactor = self.redactor.clone();
         self.rt.spawn(async move {
-            let rpc_res = run_rpc(client.resolve_approval(
+            let rpc_res = run_rpc(client.resolve_approval_as_person(
                 approval_id,
                 expected_payload_sha256,
                 decision,
@@ -3234,10 +3272,12 @@ async fn fetch_and_emit_hooks(
         connection_generation,
     };
     match read_hook_history(client, limit.unwrap_or(max), &mut feed.cursor).await {
-        Ok(update) => {
+        Ok(mut update) => {
+            let decisions = read_decisions(client, update.events_mut().len()).await;
             let event = if let Ok(update) = feed.redact(update).await {
                 DaemonUiEvent::HookHistorySnapshot {
                     update,
+                    decisions,
                     connection_generation,
                 }
             } else {
@@ -3252,6 +3292,21 @@ async fn fetch_and_emit_hooks(
             !is_disconnect_error(&err) && event_tx.send(failed).await.is_ok()
         }
     }
+}
+
+/// Who decided the newest `events` approvals. Empty when it cannot be read: the history is shown
+/// without it.
+async fn read_decisions(client: &DaemonClient, events: usize) -> Vec<ApprovalDecisionRecord> {
+    let limit = u32::try_from(events).unwrap_or(u32::MAX);
+    if limit == 0 {
+        return Vec::new();
+    }
+    run_rpc(client.approval_decisions(limit))
+        .await
+        .unwrap_or_else(|err| {
+            log_control_plane_rpc_error("list_approval_decisions", &err);
+            Vec::new()
+        })
 }
 
 /// What the control-plane worker keeps between reads of the hook history.

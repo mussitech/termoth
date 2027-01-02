@@ -3,7 +3,7 @@
 use std::sync::Mutex as StdMutex;
 
 use termoth_daemon::DaemonClient;
-use termoth_protocol::DaemonSettings;
+use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
 use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::state_persist::lock;
@@ -16,6 +16,8 @@ pub(crate) struct SettingsLink {
     changed: StdMutex<DaemonSettings>,
     /// Whether the daemon last told takes them; `None` before any was.
     takes: StdMutex<Option<bool>>,
+    /// The approval level the daemon last confirmed.
+    level_in_force: StdMutex<Option<ApprovalLevel>>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
 }
@@ -48,6 +50,54 @@ impl SettingsLink {
         changed.history_bytes = wire.history_bytes.or(changed.history_bytes);
         changed.approval_wait_ms = wire.approval_wait_ms.or(changed.approval_wait_ms);
         true
+    }
+
+    /// The level chosen here. With nowhere to save one, the strictest.
+    pub(crate) fn approval_level(&self) -> ApprovalLevel {
+        self.files
+            .as_ref()
+            .map_or(ApprovalLevel::AskMe, DaemonSettingsFiles::approval_level)
+    }
+
+    pub(crate) fn level_in_force(&self) -> Option<ApprovalLevel> {
+        *lock(&self.level_in_force)
+    }
+
+    /// Saves the level for [`Self::send_level`]. `false` when it could not be saved.
+    pub(crate) fn choose_level(&self, level: ApprovalLevel) -> bool {
+        let Some(files) = &self.files else {
+            return false;
+        };
+        // shortcut: a few bytes written on the UI thread, move off it if a slow disk shows.
+        let saved = files.save_approval_level(level);
+        if let Err(err) = &saved {
+            tracing::warn!(kind = err.kind(), "failed to save the approval level");
+        }
+        saved.is_ok()
+    }
+
+    /// Tells the daemon the saved level. Until it confirms one, it keeps what it had, and a
+    /// daemon that was never told asks the person.
+    pub(crate) async fn send_level(&self, client: &DaemonClient) {
+        let _order = self.order.lock().await;
+        let level = self.approval_level();
+        let sent = tokio::time::timeout(
+            crate::runtime::RPC_TIMEOUT,
+            client.set_approval_level(level),
+        )
+        .await;
+        *lock(&self.level_in_force) = match sent {
+            Ok(Ok(true)) => Some(level),
+            Ok(Ok(false)) => None,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "approval level not taken by the daemon");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("approval level not answered in time");
+                None
+            }
+        };
     }
 
     pub(crate) fn taken(&self) -> Option<bool> {

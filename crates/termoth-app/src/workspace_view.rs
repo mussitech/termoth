@@ -3057,6 +3057,8 @@ impl WorkspaceView {
                 &self.control_plane.hook_events,
                 self.control_plane.hook_instance,
             );
+            self.hook_inspector
+                .set_decisions(&self.control_plane.hook_deciders);
             self.sync_hook_pane_labels();
         }
     }
@@ -4771,6 +4773,7 @@ impl WorkspaceView {
             }
             DaemonUiEvent::HookHistorySnapshot {
                 update,
+                decisions,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -4788,6 +4791,7 @@ impl WorkspaceView {
                     self.daemon.reload_hook_events(Some(limit));
                     return;
                 }
+                self.control_plane.apply_decisions(decisions);
                 if self.control_plane.apply_hook_history(update) {
                     self.refresh_hook_inspector_rows();
                 }

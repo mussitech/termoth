@@ -15,7 +15,9 @@ use gpui::{
     ListOffset, ListState, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Size,
     StatefulInteractiveElement, Styled, div, ease_out_quint, list, px,
 };
-use termoth_protocol::{ApprovalRiskLevel, HookDetailKind, HookHistoryEntry, PaneId};
+use termoth_protocol::{
+    ApprovalDecider, ApprovalRiskLevel, HookDetailKind, HookHistoryEntry, PaneId,
+};
 use termoth_ui::TermothTheme;
 
 use crate::chrome::{
@@ -391,6 +393,8 @@ impl InspectorFocus {
 #[derive(Debug)]
 pub struct HookInspectorState {
     rows: Rc<Vec<Rc<InspectorRow>>>,
+    /// Who decided each approval, by event id.
+    deciders: Rc<HashMap<u64, ApprovalDecider>>,
     visible: Rc<Vec<usize>>,
     /// Titles of the open panes that the rows name.
     pane_labels: Rc<HashMap<PaneId, SharedString>>,
@@ -411,6 +415,7 @@ impl Default for HookInspectorState {
     fn default() -> Self {
         Self {
             rows: Rc::default(),
+            deciders: Rc::default(),
             visible: Rc::default(),
             pane_labels: Rc::default(),
             named_panes: BTreeSet::new(),
@@ -522,6 +527,13 @@ impl HookInspectorState {
         let kept = |id: &u64| self.rows.iter().any(|row| row.id == *id);
         self.selected = self.selected.filter(kept);
         self.expanded = self.expanded.filter(kept);
+    }
+
+    /// Takes who decided the approvals, as read with the history.
+    pub fn set_decisions(&mut self, decisions: &HashMap<u64, ApprovalDecider>) {
+        if *self.deciders != *decisions {
+            self.deciders = Rc::new(decisions.clone());
+        }
     }
 
     /// Takes the current pane titles, which the text filter also searches.
@@ -1172,6 +1184,7 @@ fn render_kept_text(theme: &TermothTheme, row: &InspectorRow) -> gpui::Div {
 fn render_detail(
     theme: &TermothTheme,
     row: &InspectorRow,
+    decided_by: Option<ApprovalDecider>,
     pane: &PaneRef,
     scroll: &ScrollHandle,
     max_height: f32,
@@ -1186,6 +1199,10 @@ fn render_detail(
             "Stored decision: {}. This is what Termoth recorded, not proof that the agent received it.",
             decision.label()
         ),
+    };
+    let decision = match decided_by {
+        Some(by) => format!("{decision} Decided by: {}.", by.label()),
+        None => decision,
     };
     let exit = row
         .exit_code
@@ -1340,6 +1357,7 @@ fn render_table(
 ) -> AnyElement {
     let state = model.state;
     let rows = Rc::clone(&state.rows);
+    let deciders = Rc::clone(&state.deciders);
     let visible = Rc::clone(&state.visible);
     let labels = Rc::clone(&state.pane_labels);
     let instance = state.instance;
@@ -1469,6 +1487,7 @@ fn render_table(
             item = item.child(render_detail(
                 theme,
                 row,
+                deciders.get(&row.id).copied(),
                 &pane,
                 &detail_scroll,
                 detail_height,
