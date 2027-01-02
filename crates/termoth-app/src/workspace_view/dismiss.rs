@@ -121,7 +121,11 @@ impl WorkspaceView {
             None => (self.sanitize(&ask.title), None),
         };
         let question = if quoted {
-            sanitize_display_text_opt(self.redactor.as_ref(), &ask.detail, MAX_PROTOCOL_TEXT_BYTES)
+            sanitize_display_text_opt(
+                self.redactor.as_deref(),
+                &ask.detail,
+                MAX_PROTOCOL_TEXT_BYTES,
+            )
         } else {
             String::new()
         };

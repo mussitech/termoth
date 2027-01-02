@@ -1,0 +1,264 @@
+//! What is the same for every window of the process, and quiet: one [`AppModel`] entity, whatever
+//! the number of windows.
+//!
+//! A window updates the model. The model never updates a window: it emits [`ModelEvent`] and the
+//! windows that subscribe follow in the same turn, so no model or window is updated while it
+//! already is.
+
+use std::cell::Cell;
+use std::fmt;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use termoth_redact::Redactor;
+use termoth_ui::layout::{ProjectId, TabId};
+
+use self::daemon_settings::DaemonSettingsState;
+use crate::ask_before_closing::AskBeforeClosing;
+use crate::chrome::panel_resize::PanelWidths;
+use crate::chrome::peer_actions::ForgetAge;
+use crate::new_terminals::NewTerminalChoice;
+use crate::reduced_motion::MotionChoice;
+use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path};
+use crate::terminal_font::TerminalFontChoice;
+
+mod daemon_settings;
+#[cfg(test)]
+mod tests;
+
+/// The ids of workspaces and tabs, from one counter for the app, so that no two windows give out
+/// the same one.
+#[derive(Debug, Default)]
+pub struct Ids {
+    project: Cell<u64>,
+    tab: Cell<u64>,
+}
+
+impl Ids {
+    fn next(counter: &Cell<u64>) -> u64 {
+        let next = counter.get().saturating_add(1);
+        counter.set(next);
+        next
+    }
+
+    pub fn project(&self) -> ProjectId {
+        ProjectId(Self::next(&self.project))
+    }
+
+    pub fn tab(&self) -> TabId {
+        TabId(Self::next(&self.tab))
+    }
+}
+
+macro_rules! choices {
+    ($($field:ident: $kind:ty,)*) => {
+        /// The choices every window shows.
+        #[derive(Debug, Clone, Default, PartialEq)]
+        pub struct Choices {
+            $(pub $field: $kind,)*
+        }
+
+        impl Choices {
+            /// Takes from `mine` what a window changed since it was `synced`, and no more: what
+            /// it merely has not heard of yet never replaces a later choice.
+            fn take_changes(&mut self, mine: &Self, synced: &Self) -> bool {
+                let mut changed = false;
+                $(
+                    if mine.$field != synced.$field && self.$field != mine.$field {
+                        self.$field.clone_from(&mine.$field);
+                        changed = true;
+                    }
+                )*
+                changed
+            }
+        }
+    };
+}
+
+choices! {
+    panels: PanelWidths,
+    forget_age: ForgetAge,
+    reduced_motion: Option<MotionChoice>,
+    system_motion: Option<bool>,
+    ask_before_closing: Option<AskBeforeClosing>,
+    terminal_font: TerminalFontChoice,
+    new_terminals: NewTerminalChoice,
+    paste_warning: Option<bool>,
+    copy_on_select: Option<bool>,
+    clipboard_write: Option<bool>,
+    notify: bool,
+}
+
+impl From<&PersistedUiState> for Choices {
+    fn from(saved: &PersistedUiState) -> Self {
+        Self {
+            panels: saved.panels,
+            forget_age: saved.forget_age,
+            reduced_motion: saved.reduced_motion,
+            system_motion: None,
+            ask_before_closing: saved.ask_before_closing,
+            terminal_font: saved.terminal_font.clone(),
+            new_terminals: saved.new_terminals.clone(),
+            paste_warning: saved.paste_warning,
+            copy_on_select: saved.copy_on_select,
+            clipboard_write: saved.clipboard_write,
+            notify: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelEvent {
+    /// [`AppModel::choices`] changed.
+    Choices,
+}
+
+pub struct AppModel {
+    saver: Option<Rc<UiStateSaver>>,
+    /// The layout as read when the app started.
+    opened: PersistedUiState,
+    choices: Choices,
+    /// Whether a window has told what it shows.
+    joined: bool,
+    redactor: Option<Rc<Redactor>>,
+    ids: Rc<Ids>,
+    daemon: DaemonSettingsState,
+}
+
+impl EventEmitter<ModelEvent> for AppModel {}
+
+impl fmt::Debug for AppModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppModel").finish_non_exhaustive()
+    }
+}
+
+struct AppModelGlobal(Entity<AppModel>);
+
+impl Global for AppModelGlobal {}
+
+impl AppModel {
+    /// The one model of the process, made for its first window.
+    pub fn shared(cx: &mut App) -> Entity<Self> {
+        if let Some(global) = cx.try_global::<AppModelGlobal>() {
+            return global.0.clone();
+        }
+        let path = match default_ui_state_path() {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::debug!(error = %err, "UI state directory unavailable; running ephemeral");
+                None
+            }
+        };
+        let model = cx.new(|_| Self::new(path));
+        cx.set_global(AppModelGlobal(model.clone()));
+        model
+    }
+
+    /// `path` is the layout file; `None` keeps nothing.
+    fn new(path: Option<PathBuf>) -> Self {
+        let daemon = DaemonSettingsState::new(path.as_deref());
+        let (opened, saver) =
+            path.map_or_else(|| (PersistedUiState::default(), None), UiStateSaver::open);
+        let choices = saver.as_ref().map_or_else(
+            || Choices::from(&opened),
+            |saver| Choices::from(&saver.with_choices(&opened)),
+        );
+        let redactor = match Redactor::new() {
+            Ok(redactor) => Some(Rc::new(redactor)),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to initialize UI secret redactor; chrome display text will fail closed"
+                );
+                None
+            }
+        };
+        Self {
+            saver: saver.map(Rc::new),
+            opened,
+            choices,
+            joined: false,
+            redactor,
+            ids: Rc::default(),
+            daemon,
+        }
+    }
+
+    #[must_use]
+    pub fn saver(&self) -> Option<Rc<UiStateSaver>> {
+        self.saver.clone()
+    }
+
+    #[must_use]
+    pub fn opened(&self) -> &PersistedUiState {
+        &self.opened
+    }
+
+    #[must_use]
+    pub fn choices(&self) -> &Choices {
+        &self.choices
+    }
+
+    #[must_use]
+    pub fn redactor(&self) -> Option<Rc<Redactor>> {
+        self.redactor.clone()
+    }
+
+    #[must_use]
+    pub fn ids(&self) -> Rc<Ids> {
+        Rc::clone(&self.ids)
+    }
+
+    /// For a new window: what it must show. The first one is taken as it is, as only a window
+    /// knows what the system and its own files say.
+    pub fn join(&mut self, shown: &Choices) -> Choices {
+        if !self.joined {
+            self.joined = true;
+            self.choices.clone_from(shown);
+        }
+        self.choices.clone()
+    }
+
+    /// Takes what a window changed and tells every window. The window has saved it already, so
+    /// nothing is written here.
+    pub fn publish(&mut self, mine: &Choices, synced: &Choices, cx: &mut Context<Self>) {
+        if self.choices.take_changes(mine, synced) {
+            cx.emit(ModelEvent::Choices);
+        }
+    }
+}
+
+/// A window's hold on the model.
+#[derive(Debug)]
+pub struct AppLink {
+    pub model: Entity<AppModel>,
+    /// The choices the window last showed or told.
+    synced: Choices,
+}
+
+impl AppLink {
+    #[must_use]
+    pub fn new(model: Entity<AppModel>, shown: Choices) -> Self {
+        Self {
+            model,
+            synced: shown,
+        }
+    }
+
+    /// Tells the other windows what this one changed; `mine` is what it shows now.
+    pub fn publish(&mut self, mine: Choices, cx: &mut App) {
+        if mine == self.synced {
+            return;
+        }
+        self.model
+            .update(cx, |model, cx| model.publish(&mine, &self.synced, cx));
+        self.synced = mine;
+    }
+
+    /// The window now shows `mine`, taken from the model.
+    pub fn took(&mut self, mine: Choices) {
+        self.synced = mine;
+    }
+}

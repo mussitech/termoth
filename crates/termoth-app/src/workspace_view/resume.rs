@@ -532,7 +532,7 @@ impl WorkspaceView {
     /// For a window that follows: asks for the turn and then for the terminals. The answer comes
     /// to [`Self::follow_file`], so with the turn nothing is opened after what both say.
     fn ask_for_turn(&mut self) {
-        self.resume.take_claim(self.ui_state_saver.as_ref());
+        self.resume.take_claim(self.ui_state_saver.as_deref());
         self.daemon.list_panes();
     }
 
@@ -543,7 +543,7 @@ impl WorkspaceView {
             return;
         }
         let has_turn = self.resume.claim.is_some();
-        let latest = self.ui_state_saver.as_ref().map(UiStateSaver::latest);
+        let latest = self.ui_state_saver.as_deref().map(UiStateSaver::latest);
         let file = match latest.transpose() {
             Ok(latest) => latest,
             Err(err) => {
@@ -622,13 +622,13 @@ impl WorkspaceView {
     pub(super) fn save_before_quit(&mut self) {
         self.record_highlighted_font();
         if self.resume.save_due.get() {
-            self.resume.take_claim(self.ui_state_saver.as_ref());
+            self.resume.take_claim(self.ui_state_saver.as_deref());
             // No time to ask which are live: only the ones closed here are known to be gone. The
             // next start drops the others.
             self.follow_file(|_| true);
             self.save_if_due();
         }
-        if let Some(saver) = self.ui_state_saver.as_ref() {
+        if let Some(saver) = self.ui_state_saver.as_deref() {
             saver.finish();
         }
     }
@@ -713,7 +713,7 @@ impl WorkspaceView {
         if self.resume.tag_missing() {
             self.autosave_layout();
             // One write for all, and the shells wait for it where nothing else does.
-            self.resume.tags_written = self.ui_state_saver.as_ref().map(UiStateSaver::hurry);
+            self.resume.tags_written = self.ui_state_saver.as_deref().map(UiStateSaver::hurry);
         }
         let Some(pending) = self.resume.pending.get(index) else {
             return;
@@ -817,7 +817,7 @@ impl WorkspaceView {
                 .insert(pane_id, HiddenShell { size, cwd, ours });
             self.autosave_layout();
             // A daemon that keeps no tags has only this to tell whose it is after a crash.
-            if let Some(saver) = self.ui_state_saver.as_ref() {
+            if let Some(saver) = self.ui_state_saver.as_deref() {
                 saver.hurry();
             }
         } else if asked.is_some() {

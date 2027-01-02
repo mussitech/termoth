@@ -1451,6 +1451,17 @@ impl DaemonBridge {
     /// to pump on GPUI's foreground executor.
     #[must_use]
     pub fn start(rt: TokioHandle) -> (Self, async_channel::Receiver<DaemonUiEvent>) {
+        let files = default_ui_state_path()
+            .ok()
+            .map(DaemonSettingsFiles::beside);
+        Self::start_with(rt, Arc::new(SettingsLink::new(files)))
+    }
+
+    /// [`Self::start`] over the app's settings link.
+    pub(crate) fn start_with(
+        rt: TokioHandle,
+        settings: Arc<SettingsLink>,
+    ) -> (Self, async_channel::Receiver<DaemonUiEvent>) {
         let (event_tx, event_rx) = async_channel::bounded(UI_EVENT_QUEUE_CAPACITY);
         let redactor = match Redactor::new() {
             Ok(redactor) => Some(Arc::new(redactor)),
@@ -1468,11 +1479,7 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
             reading_agent_reports: Arc::default(),
-            settings: Arc::new(SettingsLink::new(
-                default_ui_state_path()
-                    .ok()
-                    .map(DaemonSettingsFiles::beside),
-            )),
+            settings,
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
