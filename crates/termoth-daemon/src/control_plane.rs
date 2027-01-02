@@ -3288,7 +3288,7 @@ mod tests {
         let DaemonMessage::ApprovalSubmissionOutcome { outcome, .. } = reply else {
             return Err(format!("unexpected reply: {reply:?}").into());
         };
-        assert_ne!(outcome, ApprovalOutcome::Approved);
+        assert_eq!(outcome, ApprovalOutcome::Denied);
         Ok(())
     }
 
