@@ -4,14 +4,11 @@
 use std::collections::BTreeMap;
 
 use gpui::{App, Context};
-use termoth_protocol::{
-    MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSource, PendingAskSummary,
-};
+use termoth_protocol::{PaneId, PendingAskSource, PendingAskSummary};
 
 use super::WorkspaceView;
 use crate::chrome::agents::{AgentPageCounts, AgentsPage};
-use crate::control_plane_state::{SurfaceMode, agent_question_parties};
-use crate::mthop_notice::{Asked, Why};
+use crate::control_plane_state::SurfaceMode;
 
 /// Drafts set aside while the box writes to another terminal. Each goes back only to its own.
 #[derive(Default)]
@@ -119,44 +116,15 @@ impl WorkspaceView {
             .iter()
             .filter(|ask| ask.source != PendingAskSource::MthopMessage && ask.pane_id == Some(pane))
             .count();
-        let here = MthopPeerLocation::InPane(pane);
-        let sessions: Vec<_> = plane
-            .mthop_peers
-            .iter()
-            .zip(&plane.mthop_places)
-            .filter(|(_, place)| place.location == here)
-            .map(|(peer, _)| peer)
-            .collect();
         let asked_here: Vec<PendingAskSummary> = plane
             .pending_asks
             .iter()
-            .filter(|ask| {
-                agent_question_parties(ask, &plane.mthop_peers).is_some_and(|(_, asked)| {
-                    let mut named = plane.mthop_peers.iter().filter(|peer| peer.name == asked);
-                    // Two names that read the same could be either.
-                    named.next().is_some()
-                        && named.next().is_none()
-                        && sessions.iter().any(|peer| peer.name == asked)
-                })
-            })
+            .filter(|ask| self.asked_pane(ask, cx) == Some(pane))
             .cloned()
             .collect();
-        // shortcut: says of a session what `asked_state` in `mthop_notice.rs` says; share it
-        // when that file is free to change.
-        let stuck_here = shared.mthop_questions.needing(&asked_here, |ask| {
-            let status = agent_question_parties(ask, &plane.mthop_peers)
-                .and_then(|(_, asked)| sessions.iter().find(|peer| peer.name == asked))
-                .map(|peer| peer.status);
-            match status {
-                None => Asked::Unknown,
-                Some(MthopPeerStatus::Offline) => Asked::Cannot(Why::Closed),
-                Some(MthopPeerStatus::Limited) => Asked::Cannot(Why::LimitReached),
-                Some(_) if sessions.len() == 1 && shared.pane_waiting(pane).is_some() => {
-                    Asked::Cannot(Why::WaitingForYou)
-                }
-                Some(_) => Asked::CanAnswer,
-            }
-        });
+        let stuck_here = shared
+            .mthop_questions
+            .needing(&asked_here, |ask| self.asked_state(ask, cx));
         AgentPageCounts {
             asks_here,
             stuck_here,

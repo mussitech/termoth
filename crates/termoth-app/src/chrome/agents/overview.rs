@@ -17,21 +17,17 @@ use crate::chrome::settings::row::card;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{chrome_hairline, format_primary_shortcut, session_badge_with_status, srgb};
 
-pub(super) const fn status_word(state: CursorState) -> &'static str {
-    match state {
-        CursorState::Working => "Working",
-        CursorState::NeedsYou => "Needs you",
-        CursorState::Stuck => "Stuck",
-        CursorState::Idle => "Idle",
+/// The word a terminal's row and page say of it, and its colour. A wait for the person wins and
+/// reads as in the sidebar, so that `Stuck` is left for a failure with nothing waiting.
+pub(super) fn status(theme: &TermothTheme, session: &AgentSessionItem) -> (&'static str, Hsla) {
+    if let Some(word) = session.waiting {
+        return (word, theme.colors.cursor);
     }
-}
-
-pub(super) fn status_color(theme: &TermothTheme, state: CursorState) -> Hsla {
-    match state {
-        CursorState::Working => theme.colors.luz,
-        CursorState::NeedsYou => theme.colors.cursor,
-        CursorState::Stuck => theme.colors.erro,
-        CursorState::Idle => theme.colors.apagado,
+    match session.cursor_state {
+        CursorState::Working => ("Working", theme.colors.luz),
+        CursorState::NeedsYou => ("Needs you", theme.colors.cursor),
+        CursorState::Stuck => ("Stuck", theme.colors.erro),
+        CursorState::Idle => ("Idle", theme.colors.apagado),
     }
 }
 
@@ -141,7 +137,7 @@ fn terminal_row(
         meta.push_str(" · ");
         meta.push_str(&session.cwd_basename);
     }
-    let word_color = status_color(theme, session.cursor_state);
+    let (word, word_color) = status(theme, session);
     let on_show = Rc::clone(&actions.on_show_terminal);
     let on_jump = Rc::clone(&actions.on_jump_to_pane);
     let hover_bg = srgb(0x23, 0x25, 0x28);
@@ -215,13 +211,13 @@ fn terminal_row(
     .children((!tiny).then(|| {
         // A fixed width: a new word moves nothing.
         div()
-            .w(px(72.0))
+            .w(px(96.0))
             .flex_shrink_0()
             .font(ui_font(FontWeight::NORMAL, false))
             .text_size(px(12.0))
             .line_height(px(17.0))
             .text_color(word_color)
-            .child(status_word(session.cursor_state))
+            .child(word)
     }))
     .child(
         pressed(

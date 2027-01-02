@@ -6670,6 +6670,9 @@ impl WorkspaceView {
                         badge: self.pane_badge(pane_id, cx),
                         cursor_state: pane_status_to_cursor_state(status),
                         workspace: SharedString::from(shared.sanitize(&project.name)),
+                        waiting: shared
+                            .pane_waiting(pane_id)
+                            .map(crate::attention::Waiting::label),
                         has_hook_capability: self.pane_has_hook_capability(pane_id, cx),
                         is_active_pane: active_pane == Some(pane_id),
                         is_timeline_filtered: timeline_filter_pane == Some(pane_id),

@@ -356,7 +356,7 @@ impl WorkspaceView {
     }
 
     /// The pane that the session asked runs in, in whichever window it is.
-    fn asked_pane(&self, ask: &PendingAskSummary, cx: &App) -> Option<PaneId> {
+    pub(super) fn asked_pane(&self, ask: &PendingAskSummary, cx: &App) -> Option<PaneId> {
         let index = self.asked_peer(ask, cx)?;
         match self
             .shared
@@ -376,7 +376,7 @@ impl WorkspaceView {
     }
 
     /// Whether the session asked can answer, as far as this window knows.
-    fn asked_state(&self, ask: &PendingAskSummary, cx: &App) -> Asked {
+    pub(super) fn asked_state(&self, ask: &PendingAskSummary, cx: &App) -> Asked {
         let shared = self.shared.read(cx);
         let Some(peer) = self
             .asked_peer(ask, cx)

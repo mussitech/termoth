@@ -40,6 +40,8 @@ pub struct AgentSessionItem {
     pub workspace: SharedString,
     pub badge: SessionBadgeKind,
     pub cursor_state: CursorState,
+    /// Why it waits for the person, in the words of its sidebar row.
+    pub waiting: Option<&'static str>,
     pub has_hook_capability: bool,
     pub is_active_pane: bool,
     pub is_timeline_filtered: bool,
@@ -54,6 +56,7 @@ impl fmt::Debug for AgentSessionItem {
             .field("workspace_len", &self.workspace.len())
             .field("badge", &self.badge)
             .field("cursor_state", &self.cursor_state)
+            .field("waiting", &self.waiting)
             .field("has_hook_capability", &self.has_hook_capability)
             .field("is_active_pane", &self.is_active_pane)
             .field("is_timeline_filtered", &self.is_timeline_filtered)

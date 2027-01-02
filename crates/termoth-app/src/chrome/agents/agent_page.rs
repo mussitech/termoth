@@ -11,7 +11,7 @@ use termoth_ui::{TermothTheme, icon, icon_svg, ui_font};
 
 use super::activity::timeline_card;
 use super::approvals::{gold_dot, of_page, waiting};
-use super::overview::{hub_card, status_color, status_word};
+use super::overview::{hub_card, status};
 use super::widgets::{button, caption, caption_text, note, note_text, pressed};
 use super::{
     AgentSessionItem, AgentViewActions, AgentViewModel, AgentsPage, NARROW_PX, plural_noun,
@@ -43,6 +43,7 @@ fn identity(
     compact: bool,
     actions: &AgentViewActions,
 ) -> Div {
+    let (word, word_color) = status(theme, session);
     let (title_size, title_line) = if compact { (21.0, 26.0) } else { (26.0, 32.0) };
     let (lead_size, lead_line) = if compact { (12.5, 17.0) } else { (14.0, 20.0) };
     let mut lead = session.badge.label().to_ascii_lowercase();
@@ -120,12 +121,7 @@ fn identity(
                         .child(SharedString::from(lead)),
                 )
                 // The status is never the part that is cut.
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(status_color(theme, session.cursor_state))
-                        .child(status_word(session.cursor_state)),
-                ),
+                .child(div().flex_shrink_0().text_color(word_color).child(word)),
         )
 }
 

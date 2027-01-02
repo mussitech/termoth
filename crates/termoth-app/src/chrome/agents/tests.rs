@@ -149,6 +149,7 @@ fn agent_view_models_redact_all_free_text_in_debug_output() {
         workspace: "".into(),
         badge: SessionBadgeKind::Claude,
         cursor_state: CursorState::Working,
+        waiting: None,
         has_hook_capability: true,
         is_active_pane: true,
         is_timeline_filtered: false,
