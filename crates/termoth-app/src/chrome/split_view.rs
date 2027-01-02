@@ -28,7 +28,7 @@ use crate::chrome::{
 pub type SplitResizeCallback = UiCallback2<Vec<SplitBranch>, f32>;
 
 /// Pane renderer callback injected into [`render_split_node`].
-pub type PaneRenderer<'a> = &'a dyn Fn(PaneId, bool, &mut Window, &mut App) -> AnyElement;
+pub type PaneRenderer<'a> = &'a dyn Fn(PaneId, bool, PaneSpan, &mut Window, &mut App) -> AnyElement;
 
 /// Per-pane header metadata used to render the `26px` split pane usability bar.
 #[derive(Debug, Clone)]
@@ -82,6 +82,16 @@ impl Render for EmptyDragGhost {
     }
 }
 
+/// Where a pane is across its tab.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneSpan {
+    /// From the tab's left edge.
+    pub left: f32,
+    pub width: f32,
+    /// The pane reaches the tab's bottom edge.
+    pub at_bottom: bool,
+}
+
 /// Shared rendering context passed into [`render_split_node`].
 pub struct SplitViewContext<'a> {
     pub tab_id: TabId,
@@ -125,17 +135,40 @@ pub fn render_split_node(
     if let Some(zoomed_id) = ctx.zoomed_pane
         && node.contains_pane(zoomed_id)
     {
-        return render_pane_leaf(zoomed_id, true, ctx.width, ctx, window, cx);
+        return render_pane_leaf(
+            zoomed_id,
+            true,
+            PaneSpan {
+                left: 0.0,
+                width: ctx.width,
+                at_bottom: true,
+            },
+            ctx,
+            window,
+            cx,
+        );
     }
 
     let mut path = Vec::new();
-    render_split_node_recursive(node, &mut path, 0, ctx.width, ctx, window, cx)
+    render_split_node_recursive(
+        node,
+        &mut path,
+        0,
+        PaneSpan {
+            left: 0.0,
+            width: ctx.width,
+            at_bottom: true,
+        },
+        ctx,
+        window,
+        cx,
+    )
 }
 
 fn render_pane_leaf(
     pane_id: PaneId,
     is_focused: bool,
-    width: f32,
+    span: PaneSpan,
     ctx: &SplitViewContext<'_>,
     window: &mut Window,
     cx: &mut App,
@@ -147,7 +180,7 @@ fn render_pane_leaf(
         info.is_some_and(|info| info.agent.is_some()),
     ) != PaneBar::None;
     let is_tiled_multi = ctx.pane_count >= 2 && ctx.zoomed_pane.is_none();
-    let canvas_el = (ctx.render_pane)(pane_id, is_focused, window, cx);
+    let canvas_el = (ctx.render_pane)(pane_id, is_focused, span, window, cx);
 
     if !show_header {
         return div()
@@ -161,7 +194,7 @@ fn render_pane_leaf(
 
     let theme = ctx.theme;
     let tab_id = ctx.tab_id;
-    let header_bar = render_pane_header_bar(pane_id, is_focused, width, ctx);
+    let header_bar = render_pane_header_bar(pane_id, is_focused, span.width, ctx);
     let drop_highlight = theme.colors.luz;
     let on_swap = Rc::clone(&ctx.pane_actions.on_swap_panes);
     let on_finish_drag = Rc::clone(&ctx.pane_actions.on_finish_drag);
@@ -555,7 +588,7 @@ fn render_split_node_recursive(
     node: &SplitNode,
     path: &mut Vec<SplitBranch>,
     depth: usize,
-    width: f32,
+    span: PaneSpan,
     ctx: &SplitViewContext<'_>,
     window: &mut Window,
     cx: &mut App,
@@ -570,7 +603,7 @@ fn render_split_node_recursive(
     match node {
         SplitNode::Leaf(pane_id) => {
             let is_focused = *pane_id == ctx.active_pane;
-            render_pane_leaf(*pane_id, is_focused, width, ctx, window, cx)
+            render_pane_leaf(*pane_id, is_focused, span, ctx, window, cx)
         }
         SplitNode::Split {
             axis,
@@ -584,24 +617,40 @@ fn render_split_node_recursive(
                 0.5
             };
             let second_ratio = 1.0 - clamped_ratio;
-            let (first_width, second_width) = match axis {
+            let (first_span, second_span) = match axis {
                 SplitAxis::Horizontal => {
-                    let shared = width - f32::from(ctx.theme.geometry.split_divider_visual);
-                    (shared * clamped_ratio, shared * second_ratio)
+                    let divider = f32::from(ctx.theme.geometry.split_divider_visual);
+                    let shared = span.width - divider;
+                    let first = PaneSpan {
+                        width: shared * clamped_ratio,
+                        ..span
+                    };
+                    let second = PaneSpan {
+                        left: span.left + first.width + divider,
+                        width: shared * second_ratio,
+                        ..span
+                    };
+                    (first, second)
                 }
-                SplitAxis::Vertical => (width, width),
+                SplitAxis::Vertical => (
+                    PaneSpan {
+                        at_bottom: false,
+                        ..span
+                    },
+                    span,
+                ),
             };
             let current_path = path.clone();
             let path_key = format_split_path(&current_path);
 
             path.push(SplitBranch::First);
             let first_elem =
-                render_split_node_recursive(first, path, depth + 1, first_width, ctx, window, cx);
+                render_split_node_recursive(first, path, depth + 1, first_span, ctx, window, cx);
             path.pop();
 
             path.push(SplitBranch::Second);
             let second_elem =
-                render_split_node_recursive(second, path, depth + 1, second_width, ctx, window, cx);
+                render_split_node_recursive(second, path, depth + 1, second_span, ctx, window, cx);
             path.pop();
 
             let first_box = div()

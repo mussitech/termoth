@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
     AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
-    DAEMON_INFO_MIN_MINOR, DaemonMessage, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand,
+    DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
+    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome, FindStep,
     HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
     LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
     MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
@@ -532,6 +533,32 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
     }
 
+    /// Sets the values given; the daemon keeps the absent ones. `false` from a daemon too old to
+    /// take them.
+    pub async fn set_daemon_settings(&self, settings: DaemonSettings) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(false);
+        }
+        match self
+            .request(ClientMessage::SetDaemonSettings(settings))
+            .await?
+        {
+            DaemonMessage::Ack => Ok(true),
+            other => Err(unexpected_reply("Ack", &other)),
+        }
+    }
+
+    /// What was set on the daemon. `None` from a daemon too old to keep settings.
+    pub async fn daemon_settings(&self) -> Result<Option<DaemonSettings>, DaemonError> {
+        if self.daemon_minor().await? < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::GetDaemonSettings).await? {
+            DaemonMessage::DaemonSettings(settings) => Ok(Some(settings)),
+            other => Err(unexpected_reply("DaemonSettings", &other)),
+        }
+    }
+
     /// What each pane's program says it is doing. `None` from a daemon too old to say.
     pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
         if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
@@ -575,6 +602,39 @@ impl DaemonClient {
         self.send_fire_and_forget(ClientMessage::ScrollPane { pane_id, to })
             .await?;
         Ok(true)
+    }
+
+    /// Whether the daemon is known to take [`Self::find_in_pane`].
+    #[must_use]
+    pub fn takes_find(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= FIND_MIN_MINOR)
+    }
+
+    /// Searches the history of an attached pane and scrolls to the selected match; an empty query
+    /// closes the search. Resolves once the history is read. `None` from a daemon too old to
+    /// search.
+    pub async fn find_in_pane(
+        &self,
+        pane_id: PaneId,
+        query: String,
+        case_sensitive: bool,
+        step: FindStep,
+    ) -> Result<Option<FindOutcome>, DaemonError> {
+        if self.daemon_minor().await? < FIND_MIN_MINOR {
+            return Ok(None);
+        }
+        let msg = ClientMessage::FindInPane {
+            pane_id,
+            query,
+            case_sensitive,
+            step,
+        };
+        match self.request(msg).await? {
+            DaemonMessage::FindResult { outcome, .. } => Ok(Some(outcome)),
+            other => Err(unexpected_reply("FindResult", &other)),
+        }
     }
 
     /// Acknowledges presentation of frame `seq` for `pane_id`, releasing credit for the next
@@ -1013,7 +1073,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopQuestionsDismissed { .. }
         | DaemonMessage::PaneTags { .. }
         | DaemonMessage::AgentReports { .. }
-        | DaemonMessage::MthopSessionAccounts { .. } => None,
+        | DaemonMessage::MthopSessionAccounts { .. }
+        | DaemonMessage::FindResult { .. }
+        | DaemonMessage::DaemonSettings(_) => None,
     }
 }
 
@@ -1055,6 +1117,8 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::PaneTags { .. } => "PaneTags",
         DaemonMessage::AgentReports { .. } => "AgentReports",
         DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
+        DaemonMessage::FindResult { .. } => "FindResult",
+        DaemonMessage::DaemonSettings(_) => "DaemonSettings",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

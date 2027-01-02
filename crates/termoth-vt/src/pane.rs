@@ -16,10 +16,11 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use termoth_vt_sys::{
     GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE, GHOSTTY_CELL_CONTENT_BG_COLOR_RGB,
-    GHOSTTY_CELL_DATA_COLOR_PALETTE, GHOSTTY_CELL_DATA_COLOR_RGB, GHOSTTY_CELL_DATA_CONTENT_TAG,
-    GHOSTTY_CELL_DATA_HAS_HYPERLINK, GHOSTTY_CELL_DATA_HAS_STYLING,
+    GHOSTTY_CELL_DATA_CODEPOINT, GHOSTTY_CELL_DATA_COLOR_PALETTE, GHOSTTY_CELL_DATA_COLOR_RGB,
+    GHOSTTY_CELL_DATA_CONTENT_TAG, GHOSTTY_CELL_DATA_HAS_HYPERLINK, GHOSTTY_CELL_DATA_HAS_STYLING,
     GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, GHOSTTY_CELL_DATA_WIDE, GHOSTTY_CELL_SEMANTIC_INPUT,
     GHOSTTY_CELL_SEMANTIC_OUTPUT, GHOSTTY_CELL_SEMANTIC_PROMPT, GHOSTTY_CELL_WIDE_SPACER_HEAD,
     GHOSTTY_CELL_WIDE_SPACER_TAIL, GHOSTTY_CELL_WIDE_WIDE, GHOSTTY_CURSOR_STYLE_BAR,
@@ -105,6 +106,20 @@ const MOUSE_TRACKING_OFF: &[u8] = b"\x1b[?9;1000;1002;1003l";
 const MAX_CELL_UTF8_BYTES: usize = 4096;
 const MAX_CELL_GRAPHEME_CODEPOINTS: usize = 1024;
 const MAX_HYPERLINK_URI_BYTES: usize = 16 * 1024;
+/// What the rows of one frame may weigh once encoded: the 16 MiB IPC frame limit less 32 KiB for
+/// what is around them. Images are no part of it: the daemon gives them what the rows leave. Each
+/// row gets an equal share, so rows coalesced from several frames
+/// still add up to less. The largest screen (1024x512, one run of one 4-byte character per cell,
+/// every colour set) takes 16,726,016 bytes of it.
+const FRAME_ROWS_BYTES: usize = 16 * 1024 * 1024 - 32 * 1024;
+/// What combining marks and link addresses may add to one frame, within `FRAME_ROWS_BYTES`, so
+/// that images keep room beside them. A row of a tall screen may still use enough of its share for
+/// one address of the longest kind.
+const FRAME_EXTRA_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bounds of the encoded size of a run without its text and link, and of what a run of one
+/// cluster or wide character adds after the frame.
+const RUN_WIRE_BYTES: usize = 30;
+const MARK_WIRE_BYTES: usize = 6;
 const SCRATCH_SHRINK_THRESHOLD: usize = 1024;
 const SCRATCH_BASE_CAPACITY: usize = 256;
 const CP_SCRATCH_SHRINK_THRESHOLD: usize = 256;
@@ -274,6 +289,10 @@ impl Drop for OwnedImageIter {
 /// `row_cells` -> `row_iter` -> `image_iter` -> `render_state` -> `formatter` ->
 /// `terminal` -> `effect_sink` -> `allocator`.
 pub struct GhosttyPane {
+    /// Before the terminal and the allocator: it holds a tracked reference.
+    pub(crate) search: Option<crate::find::Search>,
+    /// Changes whenever the rows are laid out again.
+    pub(crate) layout: u64,
     row_cells: OwnedRowCells,
     row_iter: OwnedRowIter,
     image_iter: OwnedImageIter,
@@ -397,6 +416,8 @@ impl GhosttyPane {
         let image_iter = OwnedImageIter(raw_image_iter);
 
         Ok(Self {
+            search: None,
+            layout: 0,
             row_cells,
             row_iter,
             image_iter,
@@ -586,6 +607,8 @@ impl GhosttyPane {
             }
         };
 
+        let find = self.find_mark()?;
+
         // Explicitly consume dirty flags after all dirty rows and images have been copied out.
         // SAFETY: `self.render_state.0` is live.
         check_result(
@@ -625,6 +648,7 @@ impl GhosttyPane {
             kitty,
             scroll: Some(scroll),
             exit_codes,
+            find,
         })
     }
 
@@ -665,11 +689,14 @@ impl GhosttyPane {
         Ok(value)
     }
 
+    /// The address of a cell's link, borrowed from `scratch` so that cells of one run share one
+    /// allocation.
     fn read_viewport_hyperlink(
-        &mut self,
+        terminal: GhosttyTerminal,
+        scratch: &mut Vec<u8>,
         col: u16,
         viewport_y: i32,
-    ) -> Result<Option<String>, VtError> {
+    ) -> Result<Option<Cow<'_, str>>, VtError> {
         let Ok(row_u32) = u32::try_from(viewport_y) else {
             return Ok(None);
         };
@@ -680,13 +707,12 @@ impl GhosttyPane {
             },
         };
         let mut grid_ref = GhosttyGridRef::default();
-        // SAFETY: `self.terminal.0` is live; `grid_ref` is scoped strictly to this method.
-        let ref_res =
-            unsafe { ghostty_terminal_grid_ref(self.terminal.0, point, &raw mut grid_ref) };
+        // SAFETY: the caller passes its live terminal; `grid_ref` is scoped to this function.
+        let ref_res = unsafe { ghostty_terminal_grid_ref(terminal, point, &raw mut grid_ref) };
         if ref_res != GHOSTTY_SUCCESS {
             return Ok(None);
         }
-        read_grid_ref_hyperlink(&grid_ref, &mut self.hyperlink_scratch)
+        read_grid_ref_hyperlink(&grid_ref, scratch)
     }
 
     fn extract_dirty_row(&mut self, palette: &[GhosttyColorRgb; 256]) -> Result<DirtyRow, VtError> {
@@ -770,6 +796,9 @@ impl GhosttyPane {
 
         let mut runs: Vec<CellRun> = Vec::new();
         let mut col: u16 = 0;
+        // No row keeps more address bytes than its share, so none are copied past it.
+        let link_share = FRAME_ROWS_BYTES / usize::from(self.grid_size.rows.max(1));
+        let mut link_bytes = 0;
 
         // SAFETY: `cells_handle` was populated for the current row above.
         while unsafe { ghostty_render_state_row_cells_next(cells_handle) } {
@@ -885,21 +914,27 @@ impl GhosttyPane {
                 }
             };
 
-            let hyperlink = if has_hyperlink {
-                self.read_viewport_hyperlink(current_col, viewport_y)?
+            let hyperlink = if has_hyperlink && link_bytes <= link_share {
+                Self::read_viewport_hyperlink(
+                    self.terminal.0,
+                    &mut self.hyperlink_scratch,
+                    current_col,
+                    viewport_y,
+                )?
             } else {
                 None
             };
 
             let semantic = map_semantic_kind(semantic_raw);
 
-            let text_slice = read_cell_utf8(cells_handle, &mut self.utf8_scratch)?;
+            let text_slice = read_cell_utf8(cells_handle, raw_cell, &mut self.utf8_scratch)?;
             let cell_str = if text_slice.is_empty() {
                 " "
             } else {
                 text_slice
             };
 
+            let run_count = runs.len();
             append_cell_to_runs(
                 &mut runs,
                 CellAppend {
@@ -907,15 +942,22 @@ impl GhosttyPane {
                     span,
                     text: cell_str,
                     style,
-                    hyperlink,
+                    hyperlink: hyperlink.as_deref(),
                     semantic,
                     selected,
                 },
             );
+            if runs.len() > run_count {
+                link_bytes += runs
+                    .last()
+                    .and_then(|run| run.hyperlink.as_ref())
+                    .map_or(0, String::len);
+            }
         }
 
         shrink_scratch_if_oversized(&mut self.utf8_scratch);
         shrink_scratch_if_oversized(&mut self.hyperlink_scratch);
+        fit_row(&mut runs, self.grid_size.rows);
 
         Ok(DirtyRow {
             viewport_y,
@@ -1044,6 +1086,9 @@ impl VtEngine for GhosttyPane {
             let _ = self.effect_sink.drain_effects();
             return Err(err);
         }
+        if (prev_size.cols, prev_size.rows) != (size.cols, size.rows) {
+            self.layout += 1;
+        }
         let effects = self.effect_sink.drain_effects();
         // A reflow can leave a scrolled viewport on the last rows.
         self.follow_if_at_bottom()?;
@@ -1053,6 +1098,8 @@ impl VtEngine for GhosttyPane {
     fn reset(&mut self) -> Result<(), VtError> {
         // SAFETY: `self.terminal.0` is live.
         unsafe { ghostty_terminal_reset(self.terminal.0) };
+        self.layout += 1;
+        self.search = None;
         self.effect_sink.clear_state_for_reset();
         let _ = self.effect_sink.drain_effects();
         self.kitty_bridge.reset();
@@ -1341,7 +1388,7 @@ impl VtEngine for GhosttyPane {
                         span,
                         text: effective,
                         style,
-                        hyperlink,
+                        hyperlink: hyperlink.as_deref(),
                         semantic: map_semantic_kind(semantic_raw),
                         selected: false,
                     },
@@ -1737,7 +1784,7 @@ struct CellAppend<'a> {
     span: u16,
     text: &'a str,
     style: CellStyle,
-    hyperlink: Option<String>,
+    hyperlink: Option<&'a str>,
     semantic: SemanticKind,
     selected: bool,
 }
@@ -1756,7 +1803,7 @@ fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
         && last.cells == cells
         && last.start_col.saturating_add(last.cell_span) == cell.col
         && last.style == cell.style
-        && last.hyperlink == cell.hyperlink
+        && last.hyperlink.as_deref() == cell.hyperlink
         && last.semantic == cell.semantic
         && last.selected == cell.selected
     {
@@ -1770,11 +1817,62 @@ fn append_cell_to_runs(runs: &mut Vec<CellRun>, cell: CellAppend<'_>) {
         cell_span: cell.span,
         text: cell.text.to_owned(),
         style: cell.style,
-        hyperlink: cell.hyperlink,
+        hyperlink: cell.hyperlink.map(str::to_owned),
         semantic: cell.semantic,
         selected: cell.selected,
         cells,
     });
+}
+
+/// Keeps a row within its share of the frame limit. Text, colours and styles always stay; past the
+/// share, a cell loses its combining marks, then a run its link address.
+fn fit_row(runs: &mut [CellRun], rows: u16) {
+    let rows = usize::from(rows.max(1));
+    let base: usize = runs
+        .iter()
+        .map(|run| {
+            let text = match (run.cells, run.text.chars().next()) {
+                (RunCells::Cluster, Some(first)) => first.len_utf8() + MARK_WIRE_BYTES,
+                (RunCells::Wide, _) => run.text.len() + MARK_WIRE_BYTES,
+                _ => run.text.len(),
+            };
+            RUN_WIRE_BYTES + text
+        })
+        .sum();
+    let mut spare = (FRAME_ROWS_BYTES / rows)
+        .saturating_sub(base)
+        .min((FRAME_EXTRA_BYTES / rows).max(MAX_HYPERLINK_URI_BYTES + 3));
+
+    for run in runs.iter_mut() {
+        if run.cells != RunCells::Cluster {
+            continue;
+        }
+        let Some(first) = run.text.chars().next() else {
+            continue;
+        };
+        let marks = run.text.len() - first.len_utf8();
+        if let Some(left) = spare.checked_sub(marks) {
+            spare = left;
+        } else {
+            run.text.truncate(first.len_utf8());
+            run.cells = if run.cell_span == 1 {
+                RunCells::Narrow
+            } else {
+                RunCells::Wide
+            };
+        }
+    }
+    for run in runs.iter_mut() {
+        let Some(link) = &run.hyperlink else {
+            continue;
+        };
+        // Up to three bytes tell the length of an address.
+        if let Some(left) = spare.checked_sub(link.len() + 3) {
+            spare = left;
+        } else {
+            run.hyperlink = None;
+        }
+    }
 }
 
 unsafe fn read_optional_cell_rgb(
@@ -1795,8 +1893,11 @@ unsafe fn read_optional_cell_rgb(
     }
 }
 
+/// The text of the positioned cell. A cell with more than `MAX_CELL_UTF8_BYTES` of it keeps its
+/// first character only, so that no output can hold back a frame.
 fn read_cell_utf8(
     cells: GhosttyRenderStateRowCells,
+    raw_cell: GhosttyCell,
     scratch: &mut Vec<u8>,
 ) -> Result<&str, VtError> {
     if scratch.len() < 32 {
@@ -1817,9 +1918,20 @@ fn read_cell_utf8(
     };
     if res == GHOSTTY_OUT_OF_SPACE {
         if buf.len > MAX_CELL_UTF8_BYTES {
-            return Err(VtError::LimitExceeded {
-                context: "row_cells_get(GRAPHEMES_UTF8)",
-            });
+            let mut codepoint: u32 = 0;
+            // SAFETY: `raw_cell` is a valid packed `GhosttyCell` and `CODEPOINT` writes a `u32`.
+            check_result(
+                unsafe {
+                    ghostty_cell_get(
+                        raw_cell,
+                        GHOSTTY_CELL_DATA_CODEPOINT,
+                        (&raw mut codepoint).cast::<c_void>(),
+                    )
+                },
+                "cell_get(CODEPOINT)",
+            )?;
+            let first = char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER);
+            return Ok(first.encode_utf8(scratch));
         }
         scratch.resize(buf.len, 0);
         buf.ptr = scratch.as_mut_ptr();
@@ -1846,10 +1958,10 @@ fn read_cell_utf8(
     })
 }
 
-fn read_grid_ref_hyperlink(
+fn read_grid_ref_hyperlink<'a>(
     grid_ref: &GhosttyGridRef,
-    scratch: &mut Vec<u8>,
-) -> Result<Option<String>, VtError> {
+    scratch: &'a mut Vec<u8>,
+) -> Result<Option<Cow<'a, str>>, VtError> {
     let mut needed: usize = 0;
     // SAFETY: `grid_ref` is valid for this query; NULL buffer with 0 len queries required size.
     let res =
@@ -1884,12 +1996,10 @@ fn read_grid_ref_hyperlink(
         "grid_ref_hyperlink_uri",
     )?;
     let bytes = &scratch[..written.min(scratch.len())];
-    let uri = String::from_utf8_lossy(bytes).into_owned();
-    shrink_scratch_if_oversized(scratch);
-    Ok(Some(uri))
+    Ok(Some(String::from_utf8_lossy(bytes)))
 }
 
-fn read_grid_ref_grapheme_string(
+pub(crate) fn read_grid_ref_grapheme_string(
     grid_ref: &GhosttyGridRef,
     cp_buf: &mut Vec<u32>,
 ) -> Result<String, VtError> {

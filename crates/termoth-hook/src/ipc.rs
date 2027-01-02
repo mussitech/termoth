@@ -1,10 +1,13 @@
 use std::fmt;
 use std::time::Duration;
 
-use termoth_daemon::{DaemonError, IpcEndpoint, connect_endpoint, read_framed, write_framed};
+use termoth_daemon::{
+    DaemonError, IpcEndpoint, IpcStream, connect_endpoint, read_framed, write_framed,
+};
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DaemonMessage, Envelope,
-    ExactCommand, HookDetail, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
+    ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DAEMON_SETTINGS_MIN_MINOR,
+    DaemonMessage, Envelope, ExactCommand, HookDetail, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS,
+    SubmitApprovalRequest,
 };
 
 /// Upper bound on unsolicited broadcast frames (`req_id == 0`) skipped while awaiting a correlated
@@ -57,6 +60,95 @@ pub enum HookIpcError {
     TooManyUnsolicitedFrames,
 }
 
+/// One owner-only connection and the requests made on it, one at a time.
+pub(crate) struct Exchange {
+    stream: IpcStream,
+    last_request_id: u64,
+    unsolicited_seen: usize,
+}
+
+impl Exchange {
+    async fn connect(endpoint: &IpcEndpoint) -> Result<Self, HookIpcError> {
+        Ok(Self {
+            stream: connect_endpoint(endpoint).await?,
+            last_request_id: 0,
+            unsolicited_seen: 0,
+        })
+    }
+
+    /// Sends `request` and returns its reply. A caller that gives up part way must drop the
+    /// connection: a frame may be half read.
+    async fn ask(&mut self, request: ClientRequest) -> Result<DaemonMessage, HookIpcError> {
+        self.last_request_id += 1;
+        let request_id = self.last_request_id;
+        let lane = request.message.default_lane();
+        let envelope = Envelope::new(request_id, request);
+        write_framed(&mut self.stream, lane, &envelope).await?;
+
+        loop {
+            let Some((_lane, env)) = read_framed::<_, DaemonMessage>(&mut self.stream).await?
+            else {
+                return Err(HookIpcError::Disconnected);
+            };
+
+            if env.req_id == 0 {
+                self.unsolicited_seen += 1;
+                if self.unsolicited_seen > MAX_UNSOLICITED_FRAMES {
+                    return Err(HookIpcError::TooManyUnsolicitedFrames);
+                }
+                continue;
+            }
+
+            if env.req_id != request_id {
+                return Err(HookIpcError::MismatchedRequestId {
+                    expected: request_id,
+                    actual: env.req_id,
+                });
+            }
+
+            return Ok(env.payload);
+        }
+    }
+
+    async fn settings_wait(&mut self) -> Result<Option<u64>, HookIpcError> {
+        let DaemonMessage::Pong { proto_minor, .. } = self.ask(bare(ClientMessage::Ping)).await?
+        else {
+            return Err(HookIpcError::UnexpectedReply);
+        };
+        if proto_minor < DAEMON_SETTINGS_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.ask(bare(ClientMessage::GetDaemonSettings)).await? {
+            DaemonMessage::DaemonSettings(settings) => Ok(settings.approval_wait_ms),
+            _ => Err(HookIpcError::UnexpectedReply),
+        }
+    }
+}
+
+fn bare(message: ClientMessage) -> ClientRequest {
+    ClientRequest {
+        message,
+        hook_detail: None,
+        exact: None,
+    }
+}
+
+/// Asks the daemon, within `limit`, how long it was set to wait for an approval. The connection
+/// comes back for the approval, so that it takes no second place at the daemon. `None` when the
+/// daemon did not answer, and the connection is then dropped.
+pub(crate) async fn ask_approval_wait(
+    endpoint: &IpcEndpoint,
+    limit: Duration,
+) -> Option<(Exchange, Option<u64>)> {
+    tokio::time::timeout(limit, async {
+        let mut exchange = Exchange::connect(endpoint).await.ok()?;
+        let wait = exchange.settings_wait().await.ok()?;
+        Some((exchange, wait))
+    })
+    .await
+    .ok()?
+}
+
 /// Submits a redacted [`SubmitApprovalRequest`] to `termothd` over the owner-only local IPC
 /// endpoint (Unix domain socket `0600` in `0700` dir or Windows owner-only DACL named pipe) and
 /// waits strictly up to `request.timeout_ms` for the correlated [`ApprovalSubmissionResult`].
@@ -66,68 +158,48 @@ pub async fn submit_approval(
     hook_detail: Option<HookDetail>,
     exact: Option<ExactCommand>,
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
+    submit_approval_on(None, endpoint, request, hook_detail, exact).await
+}
+
+/// [`submit_approval`], on `open` when there is a connection already.
+pub(crate) async fn submit_approval_on(
+    open: Option<Exchange>,
+    endpoint: &IpcEndpoint,
+    request: SubmitApprovalRequest,
+    hook_detail: Option<HookDetail>,
+    exact: Option<ExactCommand>,
+) -> Result<ApprovalSubmissionResult, HookIpcError> {
     let clamped_ms = request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
 
-    let mut stream = tokio::time::timeout_at(deadline, connect_endpoint(endpoint))
-        .await
-        .map_err(|_| HookIpcError::TimedOut)??;
-
-    let request_id: u64 = 1;
-    let msg = ClientMessage::SubmitApproval(request);
-    let lane = msg.default_lane();
-    let envelope = Envelope::new(
-        request_id,
-        ClientRequest {
-            message: msg,
-            hook_detail,
-            exact,
-        },
-    );
-
-    tokio::time::timeout_at(deadline, write_framed(&mut stream, lane, &envelope))
-        .await
-        .map_err(|_| HookIpcError::TimedOut)??;
-
-    let mut unsolicited_seen: usize = 0;
-    loop {
-        let maybe_frame =
-            tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream))
-                .await
-                .map_err(|_| HookIpcError::TimedOut)??;
-
-        let Some((_lane, env)) = maybe_frame else {
-            return Err(HookIpcError::Disconnected);
+    let reply = tokio::time::timeout_at(deadline, async {
+        let mut exchange = match open {
+            Some(exchange) => exchange,
+            None => Exchange::connect(endpoint).await?,
         };
+        exchange
+            .ask(ClientRequest {
+                message: ClientMessage::SubmitApproval(request),
+                hook_detail,
+                exact,
+            })
+            .await
+    })
+    .await
+    .map_err(|_| HookIpcError::TimedOut)??;
 
-        if env.req_id == 0 {
-            unsolicited_seen += 1;
-            if unsolicited_seen > MAX_UNSOLICITED_FRAMES {
-                return Err(HookIpcError::TooManyUnsolicitedFrames);
-            }
-            continue;
-        }
-
-        if env.req_id != request_id {
-            return Err(HookIpcError::MismatchedRequestId {
-                expected: request_id,
-                actual: env.req_id,
-            });
-        }
-
-        return match env.payload {
-            DaemonMessage::ApprovalSubmissionOutcome {
-                approval_id,
-                outcome,
-                reason,
-            } => Ok(ApprovalSubmissionResult {
-                approval_id,
-                outcome,
-                reason,
-            }),
-            DaemonMessage::Error { code, .. } => Err(HookIpcError::Remote { code }),
-            _ => Err(HookIpcError::UnexpectedReply),
-        };
+    match reply {
+        DaemonMessage::ApprovalSubmissionOutcome {
+            approval_id,
+            outcome,
+            reason,
+        } => Ok(ApprovalSubmissionResult {
+            approval_id,
+            outcome,
+            reason,
+        }),
+        DaemonMessage::Error { code, .. } => Err(HookIpcError::Remote { code }),
+        _ => Err(HookIpcError::UnexpectedReply),
     }
 }
 

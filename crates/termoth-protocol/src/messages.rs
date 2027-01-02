@@ -2,7 +2,9 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExactCommand, HookHistory, HookHistoryQuery, Lane};
+use crate::{
+    DaemonSettings, ExactCommand, FindOutcome, FindStep, HookHistory, HookHistoryQuery, Lane,
+};
 
 /// Maximum byte length for short protocol identifier/tag strings (agent kinds, hook events, IDs, peer names).
 ///
@@ -1250,6 +1252,23 @@ pub enum ClientMessage {
     /// [`DaemonMessage::MthopSessionAccounts`]. Send only when the daemon's `Pong` reports at
     /// least [`MTHOP_SESSION_ACCOUNTS_MIN_MINOR`].
     ListMthopSessionAccounts,
+    /// Searches the whole history of a pane this client is attached to, and scrolls to the selected
+    /// match. Answered with [`DaemonMessage::FindResult`] once the history is read. An empty query
+    /// closes the search. Send only when the daemon's `Pong` reports at least
+    /// [`crate::FIND_MIN_MINOR`].
+    FindInPane {
+        pane_id: PaneId,
+        query: String,
+        case_sensitive: bool,
+        step: FindStep,
+    },
+    /// Sets the settings it carries, leaving the absent ones as they are; answered with
+    /// [`DaemonMessage::Ack`]. Send only when the daemon's `Pong` reports at least
+    /// [`crate::DAEMON_SETTINGS_MIN_MINOR`].
+    SetDaemonSettings(DaemonSettings),
+    /// Asks what was set, answered with [`DaemonMessage::DaemonSettings`]. Same minor as
+    /// [`ClientMessage::SetDaemonSettings`].
+    GetDaemonSettings,
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1275,6 +1294,11 @@ impl fmt::Debug for ClientMessage {
                 .field("pane_id", pane_id)
                 .field("input", input)
                 .finish(),
+            Self::FindInPane { pane_id, query, .. } => f
+                .debug_struct("FindInPane")
+                .field("pane_id", pane_id)
+                .field("query_len", &query.len())
+                .finish_non_exhaustive(),
             Self::ScrollPane { pane_id, to } => f
                 .debug_struct("ScrollPane")
                 .field("pane_id", pane_id)
@@ -1336,6 +1360,10 @@ impl fmt::Debug for ClientMessage {
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
+            Self::SetDaemonSettings(settings) => {
+                f.debug_tuple("SetDaemonSettings").field(settings).finish()
+            }
+            Self::GetDaemonSettings => f.write_str("GetDaemonSettings"),
             Self::DismissMthopQuestions { questions } => f
                 .debug_struct("DismissMthopQuestions")
                 .field("questions_len", &questions.len())
@@ -1423,6 +1451,7 @@ impl ClientMessage {
             | Self::DetachPane { .. }
             | Self::ResizePane { .. }
             | Self::ScrollPane { .. }
+            | Self::FindInPane { .. }
             | Self::MouseInput { .. }
             | Self::ClosePane { .. }
             | Self::InputBytes { .. }
@@ -1447,6 +1476,8 @@ impl ClientMessage {
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
             | Self::ListMthopSessionAccounts
+            | Self::SetDaemonSettings(_)
+            | Self::GetDaemonSettings
             | Self::SetPaneTitle { .. } => Lane::ControlInput,
         }
     }
@@ -1598,11 +1629,22 @@ pub enum DaemonMessage {
     MthopSessionAccounts {
         sessions: Vec<MthopSessionAccount>,
     },
+    /// Reply to [`ClientMessage::FindInPane`].
+    FindResult {
+        pane_id: PaneId,
+        outcome: FindOutcome,
+    },
+    /// Reply to [`ClientMessage::GetDaemonSettings`].
+    DaemonSettings(DaemonSettings),
 }
 
 impl fmt::Debug for DaemonMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FindResult { pane_id, .. } => f
+                .debug_struct("FindResult")
+                .field("pane_id", pane_id)
+                .finish_non_exhaustive(),
             Self::PaneSpawned { pane_id } => f
                 .debug_struct("PaneSpawned")
                 .field("pane_id", pane_id)
@@ -1762,6 +1804,9 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("MthopSessionsForgotten")
                 .field("results_len", &results.len())
                 .finish(),
+            Self::DaemonSettings(settings) => {
+                f.debug_tuple("DaemonSettings").field(settings).finish()
+            }
             Self::MthopSessionAccounts { sessions } => f
                 .debug_struct("MthopSessionAccounts")
                 .field("sessions_len", &sessions.len())
@@ -1815,7 +1860,9 @@ impl DaemonMessage {
             | Self::MthopQuestionsDismissed { .. }
             | Self::PaneTags { .. }
             | Self::AgentReports { .. }
+            | Self::DaemonSettings(_)
             | Self::MthopSessionAccounts { .. }
+            | Self::FindResult { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

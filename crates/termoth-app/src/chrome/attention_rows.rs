@@ -1,15 +1,13 @@
 //! The rows of Settings' `General` for how Termoth gets the person's attention.
 
-use std::rc::Rc;
-
 use gpui::{
-    Div, InteractiveElement, MouseButton, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    Div, InteractiveElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, div,
 };
 use termoth_ui::TermothTheme;
 
 use crate::chrome::UiCallback;
-use crate::chrome::segmented::{segment, segmented_track};
+use crate::chrome::segmented::segmented_choices;
 use crate::chrome::settings_sheet::{settings_row, settings_row_with_problem};
 use crate::reduced_motion::MotionChoice;
 use crate::system::Permission;
@@ -45,23 +43,6 @@ pub struct AttentionModel {
     pub motion_row: ScrollHandle,
 }
 
-fn choice(
-    theme: &TermothTheme,
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    command: AttentionCommand,
-    on_command: &UiCallback<AttentionCommand>,
-) -> impl gpui::IntoElement {
-    let on_command = Rc::clone(on_command);
-    segment(theme, SharedString::from(id), label, active)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_command(command, window, cx);
-        })
-}
-
 pub(crate) fn notify_row(
     theme: &TermothTheme,
     model: &AttentionModel,
@@ -84,23 +65,19 @@ pub(crate) fn notify_row(
     } else {
         refused
     };
-    let track = segmented_track(theme, model.focus == Some(AttentionControl::Notify))
-        .child(choice(
-            theme,
-            "settings-notify-off",
-            "Off",
-            !model.notify,
-            AttentionCommand::Notify(false),
-            on_command,
-        ))
-        .child(choice(
-            theme,
-            "settings-notify-on",
-            "On",
-            model.notify,
-            AttentionCommand::Notify(true),
-            on_command,
-        ));
+    let track = segmented_choices(
+        theme,
+        model.focus == Some(AttentionControl::Notify),
+        "settings-notify",
+        [(false, "Off"), (true, "On")].map(|(on, label)| {
+            (
+                label.into(),
+                on == model.notify,
+                AttentionCommand::Notify(on),
+            )
+        }),
+        on_command,
+    );
     let row = settings_row_with_problem(
         theme,
         "Notify when an agent needs you",
@@ -132,23 +109,23 @@ pub(crate) fn motion_row(
         (_, Some(_)) => "Chosen here, whatever the system says.",
         (_, None) => "Disables smooth transitions and spring drawer motion.",
     };
-    let track = MotionChoice::options(model.system_motion).iter().fold(
-        segmented_track(theme, model.focus == Some(AttentionControl::Motion)),
-        |track, &option| {
-            let (id, label) = match option {
-                MotionChoice::System => ("settings-motion-system", "System"),
-                MotionChoice::On => ("settings-motion-on", "On"),
-                MotionChoice::Off => ("settings-motion-off", "Off"),
+    let choices = MotionChoice::options(model.system_motion)
+        .iter()
+        .map(|&option| {
+            let label = match option {
+                MotionChoice::System => "System",
+                MotionChoice::On => "On",
+                MotionChoice::Off => "Off",
             };
-            track.child(choice(
-                theme,
-                id,
-                label,
-                option == shown,
-                AttentionCommand::Motion(option),
-                on_command,
-            ))
-        },
+            let command = AttentionCommand::Motion(option);
+            (label.into(), option == shown, command)
+        });
+    let track = segmented_choices(
+        theme,
+        model.focus == Some(AttentionControl::Motion),
+        "settings-motion",
+        choices,
+        on_command,
     );
     let row = settings_row(
         theme,

@@ -1,8 +1,11 @@
 mod agent_bar;
+mod daemon_settings;
 mod deny_field;
 mod dismiss;
+mod find;
 mod held_keys;
 mod local_files;
+mod mthop_notice;
 mod new_terminals;
 mod quota;
 mod resume;
@@ -50,13 +53,13 @@ use termoth_ui::{
 
 use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
+use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
 use self::notifications::Notifications;
 use self::reduced_motion::Motion;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
-use crate::agent_panes::{PaneBar, pane_bar};
 use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -82,10 +85,11 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
+use crate::chrome::daemon_rows::DaemonUnsaved;
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
-use crate::chrome::find_bar::{FindBarActions, FindState, render_find_bar};
+use crate::chrome::find_bar::{FindPlace, FindState, render_find_bar};
 use crate::chrome::footer::{
     DaemonConnectionState, FooterActions, FooterModel, FooterState, FooterTelemetry,
     format_footer_cwd, render_footer,
@@ -116,7 +120,8 @@ use crate::chrome::sidebar::{
     SidebarTabDragMove, SidebarTabItem, SidebarWorkspaceDragMove, render_sidebar,
 };
 use crate::chrome::split_view::{
-    PaneHeaderInfo, SplitPaneActions, SplitResizeCallback, SplitViewContext, render_split_node,
+    PaneHeaderInfo, PaneSpan, SplitPaneActions, SplitResizeCallback, SplitViewContext,
+    render_split_node,
 };
 use crate::chrome::steady_press::count_presses;
 use crate::chrome::terminal_font_rows::FontCommand;
@@ -134,6 +139,7 @@ use crate::control_plane_state::{
     MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
     agent_question_parties, is_ask_resolvable,
 };
+use crate::daemon_settings::DaemonSettingsChoice;
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -184,6 +190,7 @@ const PEER_FORGOTTEN_HELD_RECHECK: Duration = Duration::from_millis(500);
 
 /// What a tooltip says about one question between agents, redacted.
 struct QuestionText {
+    asker: SharedString,
     asked: SharedString,
     first_line: SharedString,
 }
@@ -542,6 +549,7 @@ pub struct WorkspaceView {
     truncated_ask_ids: HashSet<String>,
     /// By ask id, made once per refresh: redacting on every draw is too slow.
     question_texts: HashMap<String, QuestionText>,
+    mthop_notice: MthopNotice,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
     agent_view_expanded_ask_id: Option<String>,
@@ -626,6 +634,7 @@ pub struct WorkspaceView {
     was_fullscreen: bool,
     palette: PaletteState,
     find_bar: FindState,
+    find_search: find::FindSearch,
     inline_rename: Option<InlineRenameState>,
     context_menu: Option<ContextMenuState>,
     live_drag: Option<LiveDragState>,
@@ -636,6 +645,8 @@ pub struct WorkspaceView {
     section_motion: HashMap<ProjectId, SectionMotion>,
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
+    daemon_settings: DaemonSettingsChoice,
+    daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
     home_dir: Option<String>,
     last_reported_sizes: HashMap<PaneId, TerminalSize>,
@@ -731,6 +742,7 @@ impl WorkspaceView {
             } else {
                 this.end_panel_drag(window, cx);
             }
+            this.unsee_mthop_notice(window);
             cx.notify();
         });
 
@@ -911,6 +923,7 @@ impl WorkspaceView {
             }
         });
 
+        let daemon_settings = daemon.saved_daemon_settings().unwrap_or_default();
         Self {
             focus_handle,
             workspace: WorkspaceTree::new(),
@@ -934,6 +947,7 @@ impl WorkspaceView {
             asks_hub_action_guard_until: None,
             truncated_ask_ids: HashSet::new(),
             question_texts: HashMap::new(),
+            mthop_notice: MthopNotice::default(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
             agent_view_expanded_ask_id: None,
@@ -989,6 +1003,8 @@ impl WorkspaceView {
             notifications: Notifications::new(),
             terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
             new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
+            daemon_settings,
+            daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
             settings_scroll: ScrollHandle::new(),
             persisted_ui,
@@ -1002,6 +1018,7 @@ impl WorkspaceView {
             was_fullscreen: window.is_fullscreen() || window.is_simple_fullscreen(),
             palette: PaletteState::default(),
             find_bar: FindState::default(),
+            find_search: find::FindSearch::default(),
             inline_rename: None,
             context_menu: None,
             live_drag: None,
@@ -1370,8 +1387,7 @@ impl WorkspaceView {
         self.inline_rename = None;
         self.blur_agent_composer();
         if self.find_bar.open {
-            self.clear_all_canvas_searches(cx);
-            self.find_bar.close();
+            self.end_find(cx);
         }
         self.question_dismiss.close_dialog();
         if self.control_plane.asks_hub.open {
@@ -2772,6 +2788,7 @@ impl WorkspaceView {
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
         self.open_terminal_font_rows(cx);
+        self.read_daemon_settings();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -2810,6 +2827,7 @@ impl WorkspaceView {
         self.control_plane.settings_section = section;
         self.settings_scroll = ScrollHandle::new();
         self.open_terminal_font_rows(cx);
+        self.read_daemon_settings();
         self.sync_control_plane_active();
         if active_before && matches!(section, SettingsSection::Hooks) {
             self.daemon
@@ -2824,8 +2842,7 @@ impl WorkspaceView {
             return;
         }
         if matches!(mode, SurfaceMode::AgentView) && self.find_bar.open {
-            self.clear_all_canvas_searches(cx);
-            self.find_bar.close();
+            self.end_find(cx);
         }
         self.control_plane.set_surface_mode(mode);
         self.quota.close_sheet();
@@ -3949,12 +3966,6 @@ impl WorkspaceView {
                     self.reconcile_agent_composer_target();
                     self.sync_find_after_pane_switch(prev_pane, cx);
                     cx.notify();
-                } else if self.find_bar.open {
-                    let prev_summary = (self.find_bar.active_index, self.find_bar.total_matches);
-                    self.sync_find_summary_from_active_canvas(cx);
-                    if prev_summary != (self.find_bar.active_index, self.find_bar.total_matches) {
-                        cx.notify();
-                    }
                 }
                 if self.inline_rename.is_some() {
                     self.commit_inline_rename(window, cx);
@@ -4090,6 +4101,7 @@ impl WorkspaceView {
                 self.agent_view_expanded_ask_id = None;
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_connected(connection_generation);
+                self.mthop_notice.questions.reconnected();
                 // A wait that went on while disconnected has no known start.
                 self.waiting_seen_ms.clear();
                 self.agent_bar.panes.forget_reports();
@@ -4219,6 +4231,7 @@ impl WorkspaceView {
                 }
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
+                self.find_disconnected(cx);
                 if retry {
                     self.daemon.wait_for_daemon(connection_generation);
                 }
@@ -4245,7 +4258,17 @@ impl WorkspaceView {
                 self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.reset_quota();
+                self.find_disconnected(cx);
                 self.daemon.wait_for_daemon(connection_generation);
+            }
+            DaemonUiEvent::Find {
+                ticket,
+                reply,
+                connection_generation,
+            } => {
+                if self.daemon.is_accepted_generation(connection_generation) {
+                    self.find_answered(ticket, reply, cx);
+                }
             }
             DaemonUiEvent::AgentReports {
                 reports,
@@ -4357,6 +4380,7 @@ impl WorkspaceView {
                         let needs_resync = canvas.read(cx).viewport().needs_kitty_resync();
                         let stale_seq = entry.last_applied_seq.is_some_and(|prev| seq <= prev);
                         if stale_seq && !needs_resync {
+                            self.find_pane_attached(pane_id, cx);
                             if self.workspace.active_pane() == Some(pane_id)
                                 && !self.has_modal_or_inline_focus()
                                 && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
@@ -4412,16 +4436,13 @@ impl WorkspaceView {
                 {
                     self.daemon.resize_pane(pane_id, live_size, true);
                 }
-                if self.workspace.active_pane() == Some(pane_id) {
-                    if !self.has_modal_or_inline_focus()
-                        && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
-                    {
-                        self.focus_active_canvas(window, cx);
-                    }
-                    if self.find_bar.open {
-                        self.apply_find_query_to_active_canvas(cx);
-                    }
+                if self.workspace.active_pane() == Some(pane_id)
+                    && !self.has_modal_or_inline_focus()
+                    && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+                {
+                    self.focus_active_canvas(window, cx);
                 }
+                self.find_pane_attached(pane_id, cx);
             }
             DaemonUiEvent::RenderDelta {
                 pane_id,
@@ -4451,9 +4472,7 @@ impl WorkspaceView {
                     }
                 });
                 self.daemon.frame_ack(pane_id, seq);
-                if self.find_bar.open && self.workspace.active_pane() == Some(pane_id) {
-                    self.sync_find_summary_from_active_canvas(cx);
-                }
+                self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             DaemonUiEvent::KeyModeChanged {
                 pane_id,
@@ -4638,6 +4657,7 @@ impl WorkspaceView {
                     let _ = self.sync_asks_hub_deny_reason_editing();
                     self.sync_all_pane_attention(cx);
                     self.refresh_question_texts();
+                    self.observe_mthop_questions(window, cx);
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
@@ -4646,6 +4666,7 @@ impl WorkspaceView {
                 accounts,
                 can_forget,
                 bus,
+                read_ms,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -4664,8 +4685,11 @@ impl WorkspaceView {
                 // The peers settle who a question's title names.
                 self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
+                self.mthop_notice.questions.peers_read(read_ms);
                 self.control_plane.mthop_accounts = accounts;
                 self.control_plane.mthop_can_forget = can_forget;
+                // The card follows the sessions as soon as they are known.
+                self.observe_mthop_questions(window, cx);
                 self.expire_peer_notice(cx);
                 self.observe_sessions();
                 cx.notify();
@@ -5071,9 +5095,6 @@ impl WorkspaceView {
 
         if attached_any {
             self.reconcile_agent_composer_target();
-            if self.find_bar.open {
-                self.apply_find_query_to_active_canvas(cx);
-            }
             self.sync_focus(window, cx);
         }
     }
@@ -5953,114 +5974,6 @@ impl WorkspaceView {
                 self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             }
         }
-    }
-
-    fn clear_all_canvas_searches(&self, cx: &mut Context<Self>) {
-        let canvases: Vec<Entity<TerminalCanvas>> = self
-            .panes
-            .values()
-            .map(|entry| entry.canvas.clone())
-            .collect();
-        for canvas in canvases {
-            canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
-        }
-    }
-
-    fn apply_find_query_to_active_canvas(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map(|entry| entry.canvas.clone())
-        else {
-            self.find_bar.sync_summary((0, 0));
-            return;
-        };
-        let query = self.find_bar.query.clone();
-        let case_sensitive = self.find_bar.case_sensitive;
-        let summary = canvas.update(cx, |canvas, cx| {
-            canvas.set_search_query(query, case_sensitive, cx);
-            canvas.search_match_summary()
-        });
-        self.find_bar.sync_summary(summary);
-    }
-
-    fn sync_find_summary_from_active_canvas(&mut self, cx: &App) {
-        let summary = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map_or((0, 0), |entry| entry.canvas.read(cx).search_match_summary());
-        self.find_bar.sync_summary(summary);
-    }
-
-    fn sync_find_after_pane_switch(&mut self, prev_pane: Option<PaneId>, cx: &mut Context<Self>) {
-        if !self.find_bar.open {
-            return;
-        }
-        let current_pane = self.workspace.active_pane();
-        if prev_pane != current_pane
-            && let Some(old_id) = prev_pane
-            && let Some(old_canvas) = self.panes.get(&old_id).map(|e| e.canvas.clone())
-        {
-            old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
-        }
-        self.apply_find_query_to_active_canvas(cx);
-    }
-
-    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_transient_overlays(cx);
-        self.find_bar.open();
-        self.apply_find_query_to_active_canvas(cx);
-        self.sync_focus(window, cx);
-    }
-
-    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_all_canvas_searches(cx);
-        self.find_bar.close();
-        self.sync_focus(window, cx);
-    }
-
-    fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_bar.open {
-            self.close_find_bar(window, cx);
-        } else {
-            self.open_find_bar(window, cx);
-        }
-    }
-
-    fn find_next_match(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map(|entry| entry.canvas.clone())
-        else {
-            self.find_bar.sync_summary((0, 0));
-            return;
-        };
-        let summary = canvas.update(cx, |canvas, cx| {
-            let _ = canvas.search_next(cx);
-            canvas.search_match_summary()
-        });
-        self.find_bar.sync_summary(summary);
-    }
-
-    fn find_prev_match(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .workspace
-            .active_pane()
-            .and_then(|id| self.panes.get(&id))
-            .map(|entry| entry.canvas.clone())
-        else {
-            self.find_bar.sync_summary((0, 0));
-            return;
-        };
-        let summary = canvas.update(cx, |canvas, cx| {
-            let _ = canvas.search_prev(cx);
-            canvas.search_match_summary()
-        });
-        self.find_bar.sync_summary(summary);
     }
 
     fn execute_palette_command(
@@ -6951,7 +6864,7 @@ impl WorkspaceView {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                             && self.find_bar.push_str(&text)
                         {
-                            self.apply_find_query_to_active_canvas(cx);
+                            self.find_changed(find::When::AfterPause, cx);
                             cx.notify();
                         }
                     } else {
@@ -7137,7 +7050,7 @@ impl WorkspaceView {
                 }
                 "backspace" => {
                     if self.find_bar.pop_char() {
-                        self.apply_find_query_to_active_canvas(cx);
+                        self.find_changed(find::When::AfterPause, cx);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -7147,7 +7060,7 @@ impl WorkspaceView {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                             && self.find_bar.push_str(&text)
                         {
-                            self.apply_find_query_to_active_canvas(cx);
+                            self.find_changed(find::When::AfterPause, cx);
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -7160,7 +7073,7 @@ impl WorkspaceView {
                         && !text.chars().all(is_disallowed_ui_char)
                         && self.find_bar.push_str(text)
                     {
-                        self.apply_find_query_to_active_canvas(cx);
+                        self.find_changed(find::When::AfterPause, cx);
                         cx.notify();
                     }
                     if !ks.is_modifier_key() {
@@ -7189,7 +7102,7 @@ impl WorkspaceView {
             .pending_asks
             .iter()
             .filter_map(|ask| {
-                let (_, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
+                let (asker, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
                 let line = ask.detail.lines().find(|line| !line.trim().is_empty());
                 // Redacted whole, then cut: a cut could split a secret past recognising.
                 let line = self.sanitize(line.unwrap_or_default().trim());
@@ -7200,6 +7113,7 @@ impl WorkspaceView {
                     line
                 };
                 let text = QuestionText {
+                    asker: SharedString::from(self.sanitize(asker)),
                     asked: SharedString::from(self.sanitize(asked)),
                     first_line: SharedString::from(first_line),
                 };
@@ -7727,6 +7641,7 @@ impl WorkspaceView {
             terminal_font: self.terminal_font.model(cx),
             new_terminals: self.new_terminals.model(self.terminal_font.focus),
             attention: self.notifications.model(&self.reduced_motion),
+            daemon_rows: self.daemon_rows_model(),
             surface_mode: self.control_plane.surface_mode,
             pending_asks_count: self.control_plane.actionable_ask_count(),
             hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
@@ -9229,6 +9144,8 @@ impl Render for WorkspaceView {
         };
         let footer = render_footer(&theme, &footer_model, footer_state, &footer_actions);
 
+        let find_actions = find::find_bar_actions(&view);
+
         // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
         let canvas_element = if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.sidebar_open {
@@ -9467,6 +9384,7 @@ impl Render for WorkspaceView {
             let pane_theme = theme.clone();
             let render_pane = |pane_id: PaneId,
                                is_focused: bool,
+                               span: PaneSpan,
                                _window: &mut Window,
                                cx: &mut App|
              -> AnyElement {
@@ -9478,11 +9396,37 @@ impl Render for WorkspaceView {
                         canvas.set_active_under_find(active_under_find);
                     });
                 }
-                render_pane_canvas(
+                let canvas = render_pane_canvas(
                     pane_id,
                     panes.get(&pane_id).map(|entry| entry.canvas.clone()),
                     &pane_theme,
-                )
+                );
+                if !(is_focused && self.find_bar.open) {
+                    return canvas;
+                }
+                let (chosen, height) = panes.get(&pane_id).map_or((None, px(0.0)), |entry| {
+                    entry.canvas.read(cx).chosen_match_area()
+                });
+                let place = FindPlace {
+                    left: span.left,
+                    width: span.width,
+                    height: height.as_f32(),
+                    at_bottom: span.at_bottom,
+                    chosen,
+                    over_neighbours: !self.has_overlay(),
+                    hold: self.find_search.awaits_answer(),
+                };
+                div()
+                    .relative()
+                    .size_full()
+                    .child(canvas)
+                    .child(render_find_bar(
+                        &pane_theme,
+                        &self.find_bar,
+                        &find_actions,
+                        &place,
+                    ))
+                    .into_any_element()
             };
 
             let split_ctx = SplitViewContext {
@@ -9519,78 +9463,51 @@ impl Render for WorkspaceView {
             .bg(theme.colors.noite)
             .child(canvas_element);
 
-        let active_has_pane_header = self.workspace.active_tab().is_some_and(|tab| {
-            pane_bar(
-                tab.pane_count() >= 2 || tab.zoomed_pane.is_some(),
-                self.resume_header(tab.active_pane, &[]).is_some(),
-                self.agent_kind(tab.active_pane).is_some(),
-            ) != PaneBar::None
-        });
-
-        // Opaque floating top-right `Cmd/Ctrl+F` terminal search bar (Terminal surface only).
-        if self.find_bar.open && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {
-            let find_actions = FindBarActions {
-                on_focus: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.sync_focus(window, cx);
-                        });
-                    })
-                },
-                on_toggle_case: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.find_bar.toggle_case_sensitive();
-                            this.apply_find_query_to_active_canvas(cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_prev: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.find_prev_match(cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_next: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.find_next_match(cx);
-                            this.sync_focus(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_close: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.dismiss_inline_rename_if_active(window, cx);
-                            this.close_find_bar(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
+        // With no terminal to hold it, the bar that takes the keys still shows.
+        if self.find_bar.open
+            && matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+            && self.workspace.active_pane().is_none()
+        {
+            let sidebar = if self.sidebar_open {
+                f32::from(theme.geometry.sidebar_width)
+            } else {
+                0.0
+            };
+            let place = FindPlace {
+                left: 0.0,
+                width: (window_width - sidebar).max(0.0),
+                height: 0.0,
+                at_bottom: false,
+                chosen: None,
+                over_neighbours: false,
+                hold: false,
             };
             workspace_area = workspace_area.child(render_find_bar(
                 &theme,
                 &self.find_bar,
-                active_has_pane_header,
                 &find_actions,
-            ));
+                &place,
+            ))
         }
+
+        // Last in the area, so that the terminal under it is painted by now.
+        let settle_mthop_notice = {
+            let view = view.clone();
+            let theme = theme.clone();
+            canvas(
+                |_, _, _| (),
+                move |area, (), window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.settle_mthop_notice(area, &theme, window, cx);
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        workspace_area = workspace_area.child(settle_mthop_notice);
 
         // Critically damped (omega_n = 35, zeta = 1.0, zero overshoot, ~200ms perceived glide,
         // ~270ms full settle to epsilon = 0.002 inside the 300ms resize hold) interruptible
@@ -9796,6 +9713,12 @@ impl Render for WorkspaceView {
             .child(middle_row)
             .child(footer);
 
+        // An overlay opening or closing draws again, which stops or starts the card's time.
+        // A card whose time is up leaves in this frame.
+        self.place_mthop_notice(&theme, window, cx);
+        // Before the overlays, so that each of them covers it.
+        root = root.children(self.render_mthop_notice(&theme, window, view.clone()));
+
         // Opaque floating System & Termoth Monitor modal (zero backdrop blur).
         if self.monitor_modal_open {
             let modal_model = self.build_monitor_modal_model();
@@ -9984,7 +9907,9 @@ impl Render for WorkspaceView {
                 &self.asks_hub_scroll_handle,
                 &asks_actions,
             ));
+            self.see_mthop_rows(window);
         }
+        self.wake_for_mthop_notice(cx);
 
         // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
         if self.control_plane.settings_open {
@@ -10013,6 +9938,14 @@ impl Render for WorkspaceView {
                     Rc::new(move |command, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.run_attention_command(command, cx);
+                        });
+                    })
+                },
+                on_daemon_settings_command: {
+                    let view = view.clone();
+                    Rc::new(move |command, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.run_daemon_settings_command(command, cx);
                         });
                     })
                 },

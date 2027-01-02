@@ -146,8 +146,7 @@ impl WorkspaceView {
         self.sidebar_reveal = self.sidebar_open.then_some(pane_id);
         // The keyboard goes to another pane, so the find bar cannot stay open.
         if self.find_bar.open && self.workspace.active_pane() != Some(pane_id) {
-            self.clear_all_canvas_searches(cx);
-            self.find_bar.close();
+            self.end_find(cx);
         }
         self.jump_to_pane(pane_id, trigger, window, cx);
     }

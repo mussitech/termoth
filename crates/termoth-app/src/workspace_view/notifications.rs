@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyWindowHandle, App, Context, Modifiers, ScrollHandle, Task, WeakEntity, Window, px};
 use termoth_protocol::PaneId;
 
+use super::new_terminals::stepped;
 use super::reduced_motion::Motion;
 use super::{DaemonConnectionState, JumpTrigger, WorkspaceView};
 use crate::chrome::attention_rows::{AttentionCommand, AttentionControl, AttentionModel};
@@ -358,7 +359,7 @@ impl WorkspaceView {
         }
     }
 
-    /// `Tab` from the `TERMINAL` rows through these and back, and arrows on the one focused.
+    /// `Tab` from the `TERMINAL` and `SESSIONS` rows through these and back, and arrows on the one focused.
     /// `false` leaves the key to those rows.
     pub(super) fn handle_attention_key(
         &mut self,
@@ -376,7 +377,7 @@ impl WorkspaceView {
         let Some(focus) = self.notifications.focus else {
             let enters = match (self.terminal_font.focus, mods.shift) {
                 _ if key != "tab" => return false,
-                (Some(TerminalControl::Folder), false) => AttentionControl::Notify,
+                (Some(TerminalControl::ApprovalWait), false) => AttentionControl::Notify,
                 (Some(TerminalControl::Size) | None, true) => AttentionControl::Motion,
                 _ => return false,
             };
@@ -414,16 +415,9 @@ impl WorkspaceView {
     /// Chooses the option next to the shown one, stopping at the ends.
     fn step_motion(&mut self, key: &str, cx: &mut Context<Self>) {
         let (choice, system) = (self.reduced_motion.saved.choice, self.reduced_motion.system);
-        let options = MotionChoice::options(system);
         let shown = MotionChoice::shown(choice, system);
-        let at = options.iter().position(|&o| o == shown).unwrap_or(0);
-        let next = match key {
-            "left" | "up" => at.saturating_sub(1),
-            "right" | "down" => at + 1,
-            "home" => 0,
-            _ => options.len() - 1,
-        };
-        if let Some(&next) = options.get(next).filter(|&&next| next != shown) {
+        let next = stepped(MotionChoice::options(system), shown, key);
+        if let Some(next) = next.filter(|&next| next != shown) {
             self.choose_motion(next, cx);
         }
     }

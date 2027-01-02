@@ -1,4 +1,8 @@
+use termoth_protocol::FindMatch;
+use termoth_vt::{FindLine, find_fold};
+
 use crate::cells::walk_cells;
+use crate::scroll::first_row;
 use crate::viewport::{TerminalViewport, ViewportRow};
 
 /// Maximum UTF-8 byte length accepted for an OSC 8 hyperlink URI.
@@ -376,13 +380,67 @@ impl SearchMatch {
     }
 }
 
+/// Which match is marked as the chosen one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Chosen {
+    /// One of the visible ones, moved by [`ViewportSearch::next_match`].
+    #[default]
+    Visible,
+    /// The one the daemon selected in the whole history, where the last frame has it; none
+    /// while `false`, until the daemon has answered for what is typed.
+    History(bool),
+}
+
 /// Bounded in-viewport text search state with active match navigation.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Holds the query, which is private: `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ViewportSearch {
     query: String,
     case_sensitive: bool,
+    /// One span for each row a match covers.
     matches: Vec<SearchMatch>,
+    /// Where in `matches` each match begins.
+    starts: Vec<usize>,
     active_index: Option<usize>,
+    chosen: Chosen,
+}
+
+impl std::fmt::Debug for ViewportSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewportSearch")
+            .field("query_len", &self.query.len())
+            .field("matches", &self.starts.len())
+            .field("active_index", &self.active_index)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The characters of a row as the daemon's search reads them: every column up to `cols`, without
+/// the blank left at the end of a row by a wide character that wrapped to `next`.
+fn search_cells(row: &ViewportRow, next: Option<&ViewportRow>, cols: u16) -> Vec<(u16, u16, char)> {
+    let mut out = Vec::with_capacity(usize::from(cols));
+    let mut prev_col = 0;
+    for cell in row_cells(row, cols) {
+        out.extend((prev_col..cell.col_start).map(|col| (col, col.saturating_add(1), ' ')));
+        out.push((cell.col_start, cell.col_end, cell.ch));
+        prev_col = prev_col.max(cell.col_end);
+    }
+    out.extend((prev_col..cols).map(|col| (col, col.saturating_add(1), ' ')));
+    let wide_follows = row.soft_wrapped
+        && next.is_some_and(|next| {
+            row_cells(next, cols)
+                .first()
+                .is_some_and(|cell| cell.col_start == 0 && cell.col_end > 1)
+        });
+    if wide_follows
+        && out
+            .last()
+            .is_some_and(|&(col, _, ch)| ch == ' ' && col.saturating_add(1) == cols)
+    {
+        out.pop();
+    }
+    out
 }
 
 impl ViewportSearch {
@@ -404,7 +462,8 @@ impl ViewportSearch {
         self.case_sensitive
     }
 
-    /// All matches found in the visible viewport (capped at [`MAX_SEARCH_MATCHES`]).
+    /// The spans of the matches found in the visible viewport, one for each row a match covers
+    /// (matches capped at [`MAX_SEARCH_MATCHES`]).
     #[must_use]
     pub fn matches(&self) -> &[SearchMatch] {
         &self.matches
@@ -419,14 +478,109 @@ impl ViewportSearch {
     /// Currently highlighted [`SearchMatch`], if any.
     #[must_use]
     pub fn active_match(&self) -> Option<SearchMatch> {
-        self.active_index
-            .and_then(|idx| self.matches.get(idx).copied())
+        self.active_index.and_then(|idx| self.first_span(idx))
+    }
+
+    fn first_span(&self, index: usize) -> Option<SearchMatch> {
+        self.matches.get(*self.starts.get(index)?).copied()
+    }
+
+    /// Marks the daemon's selected match instead of one of the visible ones.
+    pub fn follow_history(&mut self, selected: bool) {
+        self.chosen = Chosen::History(selected);
+    }
+
+    /// Goes back to marking one of the visible matches.
+    pub fn follow_visible(&mut self) {
+        self.chosen = Chosen::Visible;
+    }
+
+    /// The spans to draw over `viewport`, and whether each is of the chosen match.
+    #[must_use]
+    pub fn highlights(&self, viewport: &TerminalViewport) -> Vec<(SearchMatch, bool)> {
+        match self.chosen {
+            Chosen::Visible => {
+                let active = self.active_index.map(|index| {
+                    let end = self.starts.get(index + 1).copied();
+                    self.starts.get(index).copied().unwrap_or(0)..end.unwrap_or(self.matches.len())
+                });
+                self.matches
+                    .iter()
+                    .enumerate()
+                    .map(|(at, span)| (*span, active.as_ref().is_some_and(|a| a.contains(&at))))
+                    .collect()
+            }
+            Chosen::History(selected) => {
+                let chosen = viewport
+                    .find_mark()
+                    .filter(|_| selected)
+                    .map_or_else(Vec::new, |hit| self.spans_of(hit, viewport));
+                let covered = |span: &SearchMatch| {
+                    chosen.iter().any(|c| {
+                        c.row == span.row
+                            && c.col_start < span.col_end
+                            && span.col_start < c.col_end
+                    })
+                };
+                self.matches
+                    .iter()
+                    .filter(|span| !covered(span))
+                    .map(|span| (*span, false))
+                    .chain(chosen.iter().map(|span| (*span, true)))
+                    .collect()
+            }
+        }
+    }
+
+    /// The visible part of `hit`. Empty when the text there is no longer part of the query: a
+    /// program drew over it.
+    fn spans_of(&self, hit: FindMatch, viewport: &TerminalViewport) -> Vec<SearchMatch> {
+        let Some(position) = viewport.scroll() else {
+            return Vec::new();
+        };
+        let (cols, rows) = (viewport.cols(), viewport.grid_rows());
+        let top = first_row(position, viewport.rows());
+        let mut spans = Vec::new();
+        let mut text = String::new();
+        for (screen, row) in (0..viewport.rows()).zip(rows) {
+            let at = top.saturating_add(u32::from(screen));
+            if at < hit.row || at > hit.end_row {
+                continue;
+            }
+            let col_start = if at == hit.row { hit.col } else { 0 };
+            let col_end = if at == hit.end_row {
+                hit.end_col.min(cols)
+            } else {
+                cols
+            };
+            let next = rows.get(usize::from(screen) + 1);
+            text.extend(
+                search_cells(row, next, cols)
+                    .into_iter()
+                    .filter(|&(col, ..)| col >= col_start && col < col_end)
+                    .map(|(.., ch)| ch),
+            );
+            spans.push(SearchMatch {
+                row: screen,
+                col_start,
+                col_end,
+            });
+        }
+        let text = find_fold(&text, self.case_sensitive);
+        let needle = find_fold(&self.query, self.case_sensitive);
+        let whole = hit.row >= top && hit.end_row < top.saturating_add(u32::from(viewport.rows()));
+        let same = if whole {
+            text.contains(&needle)
+        } else {
+            needle.contains(&text)
+        };
+        if same { spans } else { Vec::new() }
     }
 
     /// Returns `(active_1_based, total_matches)` for compact UI counters (`(0, 0)` when empty).
     #[must_use]
     pub fn match_summary(&self) -> (usize, usize) {
-        let total = self.matches.len();
+        let total = self.starts.len();
         if total == 0 {
             return (0, 0);
         }
@@ -447,33 +601,39 @@ impl ViewportSearch {
         self.query = bounded;
         self.case_sensitive = case_sensitive;
         if self.query.is_empty() {
-            self.matches.clear();
-            self.active_index = None;
+            self.clear_matches();
+            self.chosen = Chosen::Visible;
         }
     }
 
     /// Clears the active query and all matches.
     pub fn clear(&mut self) {
         self.query.clear();
+        self.clear_matches();
+        self.chosen = Chosen::Visible;
+    }
+
+    fn clear_matches(&mut self) {
         self.matches.clear();
+        self.starts.clear();
         self.active_index = None;
     }
 
     /// Advances to the next match (wrapping around) and returns it.
     pub fn next_match(&mut self) -> Option<SearchMatch> {
-        let len = self.matches.len();
+        let len = self.starts.len();
         if len == 0 {
             self.active_index = None;
             return None;
         }
         let next = self.active_index.map_or(0, |idx| (idx + 1) % len);
         self.active_index = Some(next);
-        self.matches.get(next).copied()
+        self.first_span(next)
     }
 
     /// Moves to the previous match (wrapping around) and returns it.
     pub fn prev_match(&mut self) -> Option<SearchMatch> {
-        let len = self.matches.len();
+        let len = self.starts.len();
         if len == 0 {
             self.active_index = None;
             return None;
@@ -482,107 +642,62 @@ impl ViewportSearch {
             .active_index
             .map_or(len - 1, |idx| if idx == 0 { len - 1 } else { idx - 1 });
         self.active_index = Some(prev);
-        self.matches.get(prev).copied()
+        self.first_span(prev)
     }
 
     /// Recomputes all visible viewport matches for the current query, strictly capped
-    /// at [`MAX_SEARCH_MATCHES`].
+    /// at [`MAX_SEARCH_MATCHES`]. A match goes over soft-wrapped rows, as in the daemon's search.
     pub fn recompute(&mut self, viewport: &TerminalViewport) {
         self.matches.clear();
-        if self.query.is_empty() {
-            self.active_index = None;
-            return;
-        }
-
-        let needle = if self.case_sensitive {
-            self.query.clone()
-        } else {
-            self.query.to_lowercase()
-        };
+        self.starts.clear();
+        let needle = find_fold(&self.query, self.case_sensitive);
         if needle.is_empty() {
             self.active_index = None;
             return;
         }
 
         let cols = viewport.cols();
-        for (row_idx, row) in viewport.grid_rows().iter().enumerate() {
-            if self.matches.len() >= MAX_SEARCH_MATCHES {
+        let rows = viewport.grid_rows();
+        let mut line = FindLine::new(self.case_sensitive);
+        for (row_idx, row) in rows.iter().enumerate() {
+            if self.starts.len() >= MAX_SEARCH_MATCHES {
                 break;
             }
             let Ok(row_u16) = u16::try_from(row_idx) else {
                 break;
             };
-            self.collect_row_matches(row, row_u16, cols, &needle);
+            let next = rows.get(row_idx + 1);
+            for (col_start, col_end, ch) in search_cells(row, next, cols) {
+                line.push(ch, (row_u16, col_start, col_end));
+            }
+            if row.soft_wrapped && next.is_some() {
+                continue;
+            }
+            self.collect_line_matches(&line, cols, &needle);
+            line.clear();
         }
 
-        if self.matches.is_empty() {
+        if self.starts.is_empty() {
             self.active_index = None;
         } else {
             self.active_index = Some(
                 self.active_index
-                    .map_or(0, |idx| idx.min(self.matches.len() - 1)),
+                    .map_or(0, |idx| idx.min(self.starts.len() - 1)),
             );
         }
     }
 
-    fn collect_row_matches(&mut self, row: &ViewportRow, row_u16: u16, cols: u16, needle: &str) {
-        let mut haystack = String::new();
-        let mut offsets: Vec<(usize, u16, u16)> = Vec::new();
-        let mut prev_col: u16 = 0;
-
-        for cell in row_cells(row, cols) {
-            if cell.col_start > prev_col {
-                for gap_col in prev_col..cell.col_start {
-                    offsets.push((haystack.len(), gap_col, gap_col.saturating_add(1)));
-                    haystack.push(' ');
-                }
-            }
-            if self.case_sensitive {
-                offsets.push((haystack.len(), cell.col_start, cell.col_end));
-                haystack.push(cell.ch);
-            } else {
-                for lc in cell.ch.to_lowercase() {
-                    offsets.push((haystack.len(), cell.col_start, cell.col_end));
-                    haystack.push(lc);
-                }
-            }
-            prev_col = prev_col.max(cell.col_end);
-        }
-
-        if haystack.is_empty() || offsets.is_empty() {
-            return;
-        }
-
-        let mut search_from: usize = 0;
-        while self.matches.len() < MAX_SEARCH_MATCHES {
-            let Some(tail) = haystack.get(search_from..) else {
-                break;
-            };
-            let Some(rel_pos) = tail.find(needle) else {
-                break;
-            };
-            let match_start = search_from.saturating_add(rel_pos);
-            let match_end = match_start.saturating_add(needle.len());
-
-            let start_pos = offsets.partition_point(|(byte_off, _, _)| *byte_off < match_start);
-            let end_pos = offsets.partition_point(|(byte_off, _, _)| *byte_off < match_end);
-
-            if let (Some(&(_, col_start, _)), Some(&(_, _, col_end))) = (
-                offsets.get(start_pos),
-                end_pos.checked_sub(1).and_then(|idx| offsets.get(idx)),
-            ) && col_end > col_start
-            {
-                self.matches.push(SearchMatch {
-                    row: row_u16,
-                    col_start,
-                    col_end,
-                });
-            }
-
-            if match_end <= search_from {
+    fn collect_line_matches(&mut self, line: &FindLine<(u16, u16, u16)>, cols: u16, needle: &str) {
+        for ((row, col, _), (end_row, _, end_col)) in line.matches(needle) {
+            if self.starts.len() >= MAX_SEARCH_MATCHES {
                 break;
             }
-            search_from = match_end;
+            self.starts.push(self.matches.len());
+            self.matches.extend((row..=end_row).map(|at| SearchMatch {
+                row: at,
+                col_start: if at == row { col } else { 0 },
+                col_end: if at == end_row { end_col } else { cols },
+            }));
         }
     }
 }

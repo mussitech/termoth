@@ -1,6 +1,8 @@
 mod dismiss;
+mod find;
 
 pub use dismiss::{DismissRun, DismissStop, DismissSupportAnswer};
+pub use find::{FindReply, FindRequest};
 
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,8 +43,11 @@ use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate, PeerPlace,
     ResolutionFeedbackKind,
 };
+use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::exact_view::{ExactReply, ExactTarget};
-use crate::state_persist::LayoutWrite;
+use crate::settings_link::SettingsLink;
+use crate::state_persist::{LayoutWrite, default_ui_state_path};
+use crate::workspace_view::unix_now_ms;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
 const FAST_INPUT_QUEUE_CAPACITY: usize = 512;
@@ -72,7 +77,7 @@ const WAIT_MAX_DELAY: Duration = Duration::from_secs(4);
 /// Looks in a row at a daemon that answers but cannot be used before waiting stops.
 const WAIT_UNUSABLE_LIMIT: u32 = 3;
 const EMBEDDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// The daemon runs programs to forget sessions, which can take most of a minute.
 const FORGET_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -396,6 +401,12 @@ pub enum DaemonUiEvent {
     },
     /// Active IPC connection closed.
     Disconnected { connection_generation: u64 },
+    /// Reply to [`DaemonBridge::find_in_pane`].
+    Find {
+        ticket: u64,
+        reply: FindReply,
+        connection_generation: u64,
+    },
     /// Response to an explicit `list_panes` refresh.
     PaneList {
         panes: Vec<PaneSummary>,
@@ -490,6 +501,8 @@ pub enum DaemonUiEvent {
         can_forget: bool,
         /// Asked only when `peers` is empty; `None` from an older daemon.
         bus: Option<MthopBusState>,
+        /// The moment before the peers were read.
+        read_ms: u64,
         connection_generation: u64,
     },
     /// The answer to [`DaemonBridge::forget_mthop_sessions`].
@@ -577,6 +590,11 @@ impl fmt::Debug for DaemonUiEvent {
             } => f
                 .debug_struct("Disconnected")
                 .field("connection_generation", connection_generation)
+                .finish(),
+            Self::Find { ticket, reply, .. } => f
+                .debug_struct("Find")
+                .field("ticket", ticket)
+                .field("reply", reply)
                 .finish(),
             Self::AgentReports { reports, .. } => f
                 .debug_struct("AgentReports")
@@ -1068,6 +1086,14 @@ impl ControlPlaneRefreshMask {
         !(self.asks || self.peers || self.timeline || self.hooks)
     }
 
+    /// Whether a refresh of `self` reads every list that one of `other` does.
+    const fn covers(self, other: Self) -> bool {
+        (self.asks || !other.asks)
+            && (self.peers || !other.peers)
+            && (self.timeline || !other.timeline)
+            && (self.hooks || !other.hooks)
+    }
+
     fn merge(&mut self, other: Self) {
         self.asks |= other.asks;
         self.peers |= other.peers;
@@ -1139,22 +1165,6 @@ impl ControlPlaneRefreshState {
                 ControlPlaneRefreshMask::ALL
             } else {
                 ControlPlaneRefreshMask::INITIAL_IDLE
-            };
-            inner.pending.merge(mask);
-        }
-        self.notify.notify_one();
-    }
-
-    fn request_periodic_poll(&self) {
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mask = if inner.active {
-                ControlPlaneRefreshMask::ALL
-            } else {
-                ControlPlaneRefreshMask::ASKS_ONLY
             };
             inner.pending.merge(mask);
         }
@@ -1260,6 +1270,43 @@ impl ControlPlaneRefreshState {
     }
 }
 
+/// When the periodic read is due. Only a refresh that reads all it asks for moves the deadline,
+/// so that a stream of other requests cannot put it off.
+struct PeriodicRead {
+    read_at: tokio::time::Instant,
+}
+
+impl PeriodicRead {
+    const fn mask(active: bool) -> ControlPlaneRefreshMask {
+        if active {
+            ControlPlaneRefreshMask::ALL
+        } else {
+            ControlPlaneRefreshMask::ASKS_ONLY
+        }
+    }
+
+    fn deadline(&self, active: bool) -> tokio::time::Instant {
+        self.read_at
+            + if active {
+                CONTROL_PLANE_ACTIVE_POLL_INTERVAL
+            } else {
+                CONTROL_PLANE_IDLE_POLL_INTERVAL
+            }
+    }
+
+    fn add_if_due(&self, req: &mut ControlPlaneRefreshRequest, now: tokio::time::Instant) {
+        if now >= self.deadline(req.active) {
+            req.mask.merge(Self::mask(req.active));
+        }
+    }
+
+    fn refreshed(&mut self, req: &ControlPlaneRefreshRequest, now: tokio::time::Instant) {
+        if req.mask.covers(Self::mask(req.active)) {
+            self.read_at = now;
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConnectionState {
     generation: u64,
@@ -1269,6 +1316,8 @@ struct ConnectionState {
     daemon_stopped: bool,
     client: Option<Arc<DaemonClient>>,
     input_tx: Option<mpsc::Sender<InputCommand>>,
+    /// Started by the first search of the connection.
+    find_tx: Option<mpsc::UnboundedSender<FindRequest>>,
     /// The place in the lane of each release still to come, taken with its press.
     releases: Vec<(MouseButton, mpsc::OwnedPermit<InputCommand>)>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
@@ -1288,6 +1337,7 @@ struct ConnectionState {
 fn clear_active_connection(guard: &mut ConnectionState) {
     guard.client = None;
     guard.input_tx = None;
+    guard.find_tx = None;
     guard.releases.clear();
     guard.pending_acks = None;
     guard.pending_resizes = None;
@@ -1319,6 +1369,7 @@ pub struct DaemonBridge {
     redactor: Option<Arc<Redactor>>,
     /// A [`Self::read_agent_reports`] has not answered yet.
     reading_agent_reports: Arc<AtomicBool>,
+    settings: Arc<SettingsLink>,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -1357,6 +1408,11 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
             reading_agent_reports: Arc::default(),
+            settings: Arc::new(SettingsLink::new(
+                default_ui_state_path()
+                    .ok()
+                    .map(DaemonSettingsFiles::beside),
+            )),
         };
         bridge.connect(ConnectMode::Start);
         (bridge, event_rx)
@@ -1372,6 +1428,39 @@ impl DaemonBridge {
             .embedded_task
             .as_ref()
             .is_some_and(|task| !task.is_finished())
+    }
+
+    /// The daemon settings in force, `None` when there is nowhere to save them.
+    #[must_use]
+    pub fn saved_daemon_settings(&self) -> Option<DaemonSettingsChoice> {
+        self.settings.saved()
+    }
+
+    /// Saves one setting and tells the daemon, now or on the next connection. `false` when it
+    /// could not be saved.
+    pub fn choose_daemon_setting(&self, command: DaemonSettingsCommand) -> bool {
+        // Held before the client is looked for: a connection made in between sends it.
+        if !self.settings.choose(command) {
+            return false;
+        }
+        let client = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client
+            .clone();
+        if let Some(client) = client {
+            let link = Arc::clone(&self.settings);
+            self.rt
+                .spawn(async move { link.send_changed(&client).await });
+        }
+        true
+    }
+
+    /// Whether the daemon takes the settings; `None` while no daemon has said.
+    #[must_use]
+    pub fn daemon_takes_settings(&self) -> Option<bool> {
+        self.settings.taken()
     }
 
     /// Initiates a fresh daemon connection attempt (or reconnects after a disconnect).
@@ -1418,6 +1507,7 @@ impl DaemonBridge {
         let state = Arc::clone(&self.state);
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
         let redactor = self.redactor.clone();
+        let settings = Arc::clone(&self.settings);
 
         let mut guard = self
             .state
@@ -1512,6 +1602,9 @@ impl DaemonBridge {
                 Superseded(Option<EmbeddedHandles>),
                 Installed(Option<EmbeddedHandles>),
             }
+
+            // Before the client is installed, so ahead of any request that opens a terminal.
+            settings.send_saved(&client).await;
 
             let install_outcome = {
                 let mut guard = state
@@ -1668,6 +1761,9 @@ impl DaemonBridge {
                 }
                 std::mem::take(&mut guard.daemon_stopped)
             };
+
+            // Anything chosen while the client was being installed.
+            settings.send_changed(&client).await;
 
             if event_tx
                 .send(DaemonUiEvent::Connected {
@@ -3055,6 +3151,7 @@ async fn fetch_and_emit_peers(
     if !enabled {
         return true;
     }
+    let read_ms = unix_now_ms();
     match run_rpc(read_peers(client, proto_minor)).await {
         Ok(PeersRead {
             peers,
@@ -3077,6 +3174,7 @@ async fn fetch_and_emit_peers(
                     accounts,
                     can_forget,
                     bus,
+                    read_ms,
                     connection_generation,
                 })
                 .await
@@ -3381,11 +3479,16 @@ async fn run_control_plane_worker(
     // Immediately hydrate control-plane snapshots right after `Connected` is delivered.
     refresh_state.request_initial_hydration();
     let mut last_refresh_at: Option<tokio::time::Instant> = None;
+    let mut periodic = PeriodicRead {
+        read_at: tokio::time::Instant::now(),
+    };
     // This worker serves one connection.
     let mut proto_minor = None;
 
     loop {
         let mut req = refresh_state.take_pending();
+        // Checked here too: requests may leave no moment to wait in.
+        periodic.add_if_due(&mut req, tokio::time::Instant::now());
         if !req.mask.is_empty() {
             if let Some(last) = last_refresh_at {
                 let min_next = last + CONTROL_PLANE_REFRESH_MIN_INTERVAL;
@@ -3418,19 +3521,14 @@ async fn run_control_plane_worker(
             {
                 return;
             }
-            last_refresh_at = Some(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            last_refresh_at = Some(now);
+            periodic.refreshed(&req, now);
             continue;
         }
 
-        let poll_interval = if req.active {
-            CONTROL_PLANE_ACTIVE_POLL_INTERVAL
-        } else {
-            CONTROL_PLANE_IDLE_POLL_INTERVAL
-        };
         tokio::select! {
-            () = tokio::time::sleep(poll_interval) => {
-                refresh_state.request_periodic_poll();
-            }
+            () = tokio::time::sleep_until(periodic.deadline(req.active)) => {}
             () = refresh_state.notify.notified() => {}
         }
     }
@@ -4145,6 +4243,7 @@ mod tests {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor: None,
             reading_agent_reports: Arc::default(),
+            settings: Arc::default(),
         };
         let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
 
@@ -4497,7 +4596,7 @@ mod tests {
         assert_eq!(safe_remote_error_code("custom_unexpected_code"), "unknown");
 
         // Initial hydration merges pending explicit requests instead of wiping them, and idle
-        // periodic poll avoids concurrent double mthop refreshes.
+        // periodic read avoids concurrent double mthop refreshes.
         let refresh = ControlPlaneRefreshState::default();
         refresh.request_hook_events(Some(50), false);
         refresh.request_initial_hydration();
@@ -4507,8 +4606,28 @@ mod tests {
         assert!(hydrated.mask.timeline);
         assert!(hydrated.mask.hooks);
 
-        refresh.request_periodic_poll();
-        let idle_poll = refresh.take_pending();
-        assert_eq!(idle_poll.mask, ControlPlaneRefreshMask::ASKS_ONLY);
+        assert_eq!(
+            PeriodicRead::mask(false),
+            ControlPlaneRefreshMask::ASKS_ONLY
+        );
+    }
+
+    #[test]
+    fn other_requests_do_not_put_off_the_periodic_read() {
+        let start = tokio::time::Instant::now();
+        let mut periodic = PeriodicRead { read_at: start };
+        let refresh = ControlPlaneRefreshState::default();
+        let mut read_after = Vec::new();
+        for seconds in (5..=45).step_by(5) {
+            let now = start + Duration::from_secs(seconds);
+            refresh.request_for_hook_notice();
+            let mut req = refresh.take_pending();
+            periodic.add_if_due(&mut req, now);
+            if req.mask.asks {
+                read_after.push(seconds);
+            }
+            periodic.refreshed(&req, now);
+        }
+        assert_eq!(read_after, [15, 30, 45]);
     }
 }
