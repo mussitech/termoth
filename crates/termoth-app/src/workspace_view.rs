@@ -1,4 +1,5 @@
 mod agent_bar;
+mod agents_keys;
 mod all_windows;
 mod app_activate;
 mod app_link;
@@ -20,6 +21,7 @@ mod notice_panel;
 mod notices;
 mod paste;
 mod path_drop;
+mod peer_results;
 mod quota;
 mod resume;
 mod settings_keys;
@@ -96,14 +98,14 @@ use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
 use crate::app_model::{AppLink, AppModel, Ids, ModelEvent, ShowsChoices as _, WindowKey};
 use crate::chrome::accordion::SectionMotion;
-use crate::chrome::agent_view::{
+use crate::chrome::agents::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
-    AgentViewModel, AskedQuestion, ComposerInputOutcome, ComposerPasteError,
-    MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PEER_FILTER_MIN_PEERS, PeerAction,
-    PeerCursorView, PeerLink, PeerListArea, append_composer_input, append_composer_paste,
-    clickable_peer_keys, effective_peer_filter, filter_inline_approvals, group_peers,
-    offers_account_resume, offline_group_shown, peer_action, render_agent_view,
-    resume_refusal_text, sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
+    AgentViewModel, AgentsPage, AskedQuestion, ComposerInputOutcome, ComposerPasteError,
+    MAX_COMPOSER_DRAFT_BYTES, MTHOP_INSTALL_COMMAND, PeerAction, PeerCursorView, PeerLink,
+    PeerListArea, append_composer_input, append_composer_paste, clickable_peer_keys,
+    effective_peer_filter, filter_inline_approvals, group_peers, offers_account_resume,
+    offline_group_shown, peer_action, render_agent_view, resume_refusal_text,
+    sanitize_composer_input, step_peer_cursor, validate_composer_send_target,
 };
 use crate::chrome::ask_decision::card_text;
 use crate::chrome::asks_hub::{
@@ -733,6 +735,8 @@ impl WorkspaceView {
                 asks_hub_action_guard_until: None,
                 agent_roster_scroll_handle: ScrollHandle::default(),
                 agent_stream_scroll_handle: ScrollHandle::default(),
+                agents_page: AgentsPage::default(),
+                agents_page_from: None,
                 agent_view_expanded_ask_id: None,
                 exact_view: ExactViewState::default(),
                 expanded_timeline_events: BTreeSet::new(),
@@ -913,7 +917,6 @@ impl WorkspaceView {
     fn reset_peer_list_state(&mut self) {
         self.win.agent_peer_filter_focused = false;
         self.win.agent_peer_cursor = None;
-        self.win.peer_notice = None;
     }
 
     fn leave_agent_view_surface(&mut self, cx: &mut App) {
@@ -2266,14 +2269,6 @@ impl WorkspaceView {
         }
     }
 
-    fn toggle_timeline_filter_pane(&mut self, pane_id: PaneId, cx: &mut App) {
-        if self.win.control_plane.timeline_filter_pane == Some(pane_id) {
-            self.set_timeline_filter(None, cx);
-        } else {
-            self.set_timeline_filter(Some(pane_id), cx);
-        }
-    }
-
     fn toggle_timeline_event_expanded(&mut self, event_id: &str, cx: &App) {
         if event_id.is_empty() {
             return;
@@ -2349,15 +2344,15 @@ impl WorkspaceView {
     fn focus_agent_peer_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blur_agent_composer();
         if !self.has_modal_or_inline_focus() {
+            self.show_agents_page(AgentsPage::Peers, cx);
             self.win.agent_peer_filter_focused = true;
             window.focus(&self.win.focus_handle, cx);
         }
     }
 
-    /// Whether typing goes to the peer filter, which is only on screen for a long list.
-    fn agent_peer_filter_captures_keys(&self, cx: &App) -> bool {
+    /// Whether typing goes to the peer filter.
+    fn agent_peer_filter_captures_keys(&self) -> bool {
         self.win.agent_peer_filter_focused
-            && self.shared.read(cx).control_plane.mthop_peers.len() > PEER_FILTER_MIN_PEERS
     }
 
     fn paste_into_agent_composer(&mut self, cx: &App) -> bool {
@@ -2619,6 +2614,7 @@ impl WorkspaceView {
             self.clear_agent_composer();
             self.reset_peer_list_state();
             self.win.agent_view_expanded_ask_id = None;
+            self.win.agents_page_from = None;
             if !self.is_approval_surface_visible() {
                 self.win.asks_hub_action_guard_until = None;
             }
@@ -3198,7 +3194,7 @@ impl WorkspaceView {
     /// footer, which stays until dismissed.
     fn say_about_resume(&mut self, text: impl Into<SharedString>, cx: &App) {
         let text = text.into();
-        if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
+        if self.peers_on_screen() {
             self.win.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
             self.shared.read(cx).daemon.list_mthop_peers();
@@ -3312,8 +3308,7 @@ impl WorkspaceView {
                 cx.background_executor().timer(wait).await;
                 let fade = this.update_in(cx, |view, window, cx| {
                     let held =
-                        matches!(view.win.control_plane.surface_mode, SurfaceMode::AgentView)
-                            && view.win.peer_list_area.holds_pointer(window);
+                        view.peers_on_screen() && view.win.peer_list_area.holds_pointer(window);
                     (!held).then(|| {
                         view.win.peer_forget.fading = true;
                         cx.notify();
@@ -3352,7 +3347,12 @@ impl WorkspaceView {
                 .timer(PEER_CLOSED_NOTICE_LINGER)
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.win.peer_notice = None;
+                // Off the list it is read in the footer, until its `×`.
+                if view.peers_on_screen() {
+                    view.win.peer_notice = None;
+                } else if let Some(notice) = view.win.peer_notice.as_mut() {
+                    notice.expiry = None;
+                }
                 cx.notify();
             });
         }));
@@ -3367,7 +3367,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         let peers = self.agent_peer_items(cx);
-        let filter = effective_peer_filter(peers.len(), &self.win.agent_peer_filter.query);
+        let filter = effective_peer_filter(&self.win.agent_peer_filter.query);
         let offline_shown = offline_group_shown(self.win.agent_offline_peers_expanded, filter);
         let keys = clickable_peer_keys(&group_peers(&peers, filter), offline_shown);
         match key {
@@ -5917,7 +5917,10 @@ impl WorkspaceView {
                     return;
                 }
                 "v" => {
-                    self.toggle_surface_mode(window, cx);
+                    // A held chord would flip the screen back and forth.
+                    if !event.is_held {
+                        self.toggle_surface_mode(window, cx);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -6038,7 +6041,7 @@ impl WorkspaceView {
                         if self.win.agent_composer_focused && self.paste_into_agent_composer(cx) {
                             cx.notify();
                         }
-                        if self.agent_peer_filter_captures_keys(cx)
+                        if self.agent_peer_filter_captures_keys()
                             && let Some(text) =
                                 cx.read_from_clipboard().and_then(|item| item.text())
                             && self.win.agent_peer_filter.push_str(&text)
@@ -6065,8 +6068,15 @@ impl WorkspaceView {
             }
         }
 
+        if in_agent_view && self.handle_agents_page_key(&event.keystroke, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // The peer list keys work from the filter too, never from the composer.
         if in_agent_view
+            && self.win.agents_page == AgentsPage::Peers
             && !self.win.agent_composer_focused
             && !mods.modified()
             && matches!(key, "up" | "down" | "right" | "enter" | "escape")
@@ -6078,7 +6088,7 @@ impl WorkspaceView {
         }
 
         // The Agent View peer filter captures typing only while focused.
-        if in_agent_view && self.agent_peer_filter_captures_keys(cx) {
+        if in_agent_view && self.agent_peer_filter_captures_keys() {
             match key {
                 "escape" => {
                     if self.win.agent_peer_filter.query.is_empty() {
@@ -6725,6 +6735,9 @@ impl WorkspaceView {
             && !self.win.agent_composer_draft.trim().is_empty();
 
         AgentViewModel {
+            page: self.win.agents_page,
+            page_from: self.win.agents_page_from,
+            approval_level: shared.daemon.approval_level_in_force(),
             total_panes: sessions.len(),
             total_peers: peers.len(),
             mthop_bus: shared.control_plane.mthop_bus,
@@ -6734,17 +6747,14 @@ impl WorkspaceView {
                 .control_plane
                 .total_pending_asks()
                 .saturating_sub(shared.control_plane.actionable_ask_count()),
+            questions_need_you: self.questions_needing_you(cx),
             blocking_asks_count: shared.control_plane.blocking_ask_count(),
             now_ms: unix_now_ms(),
             peer_filter: SharedString::from(self.win.agent_peer_filter.query.clone()),
             peer_filter_focused: self.win.agent_peer_filter_focused,
             offline_expanded: self.win.agent_offline_peers_expanded,
             peer_cursor: self.win.agent_peer_cursor,
-            peer_notice: self
-                .win
-                .peer_notice
-                .as_ref()
-                .map(|notice| notice.text.clone()),
+            peer_notice: self.peer_list_notice(),
             resuming: shared.peer_resume.map(|pending| pending.key),
             can_forget: shared.control_plane.mthop_can_forget,
             forget_age: self.win.forget_age.age,
@@ -6947,7 +6957,7 @@ impl WorkspaceView {
                 || self.win.workspace_close.is_some()
                 || self.win.quota.sheet_open()
                 || self.notices_open(),
-            notices: self.win.notices.list(),
+            notices: self.footer_notices(),
         }
     }
 
@@ -7454,15 +7464,6 @@ impl WorkspaceView {
                     });
                 })
             },
-            on_return_to_terminal: {
-                let view = view.clone();
-                Rc::new(move |window, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.set_surface_mode(SurfaceMode::Terminal, window, cx);
-                        cx.notify();
-                    });
-                })
-            },
             on_set_timeline_filter: {
                 let view = view.clone();
                 Rc::new(move |pane_id, _, cx| {
@@ -7473,12 +7474,31 @@ impl WorkspaceView {
                     });
                 })
             },
-            on_toggle_pane_filter: {
+            on_show_page: {
+                let view = view.clone();
+                Rc::new(move |page, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.blur_agent_composer();
+                        this.show_agents_page(page, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_show_approval_level: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.blur_agent_composer();
+                        this.show_approval_level(window, cx);
+                    });
+                })
+            },
+            on_show_terminal_activity: {
                 let view = view.clone();
                 Rc::new(move |pane_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.toggle_timeline_filter_pane(pane_id, cx);
+                        this.show_terminal_activity(pane_id, cx);
                         cx.notify();
                     });
                 })
@@ -7604,6 +7624,15 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.win.peer_forget.report = None;
                         this.win.peer_forget.leaving = None;
+                        cx.notify();
+                    });
+                })
+            },
+            on_dismiss_peer_notice: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.win.peer_notice = None;
                         cx.notify();
                     });
                 })
@@ -8394,6 +8423,7 @@ impl Render for WorkspaceView {
                 width: px(agent_content_w),
                 height: px(agent_content_h),
             };
+            self.let_go_of_hidden_filter(agent_content_w, cx);
             let agent_model = self.build_agent_view_model(cx);
             let roster_border = PanelBorder {
                 panel: Panel::AgentRoster,

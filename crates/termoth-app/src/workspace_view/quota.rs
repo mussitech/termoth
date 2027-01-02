@@ -14,7 +14,7 @@ use super::{
     ASKS_HUB_REORDER_ACTION_GUARD, DaemonConnectionState, NOT_CONNECTED_NOTICE, PendingResume,
     WorkspaceView, scroll_by_key, unix_now_ms,
 };
-use crate::chrome::agent_view::{PeerCursorView, PeerLink, offers_account_resume};
+use crate::chrome::agents::{PeerCursorView, PeerLink, offers_account_resume};
 use crate::chrome::quota::{
     QuotaAnswer, QuotaFocus, QuotaSheetActions, QuotaSheetView, ResumeChoice,
     accounts_to_resume_on, group_accounts, render_quota_sheet,
@@ -424,7 +424,14 @@ impl WorkspaceView {
                     choice.notice = Some(reason);
                 }
             }
-            Err(reason) => self.say_about_resume(reason, cx),
+            Err(reason) => {
+                // Named: the notice is read away from the row.
+                let mut peers = self.agent_peer_items(cx).into_iter();
+                match peers.find(|peer| peer.key == pending.key) {
+                    Some(peer) => self.say_about_resume(format!("{}: {reason}", peer.name), cx),
+                    None => self.say_about_resume(reason, cx),
+                }
+            }
         }
     }
 

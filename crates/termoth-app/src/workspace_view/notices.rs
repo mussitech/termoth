@@ -85,6 +85,8 @@ impl FooterNotices {
             NoticeSlot::ResumeSlow => self.resume_slow = false,
             NoticeSlot::Kept => self.kept = None,
             NoticeSlot::Clipboard => self.clipboard = None,
+            // Not held here: `dismiss_footer_notice`.
+            NoticeSlot::PeerResume | NoticeSlot::PeerForget => {}
         }
     }
 

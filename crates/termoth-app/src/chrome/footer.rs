@@ -38,6 +38,9 @@ pub enum NoticeSlot {
     ResumeSlow,
     Kept,
     Clipboard,
+    /// What a resume or a forget of the peer list answered, while the list is not on screen.
+    PeerResume,
+    PeerForget,
 }
 
 /// One thing the footer says until its `\u{d7}`.

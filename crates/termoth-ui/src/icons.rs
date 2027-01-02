@@ -33,6 +33,12 @@ icons! {
     CHECK_BOLD => "check-bold",
     MINUS => "minus",
     PLUS => "plus",
+    OVERVIEW => "overview",
+    ACTIVITY => "activity",
+    PEERS => "peers",
+    REFRESH => "refresh",
+    GAUGE => "gauge",
+    INBOX => "inbox",
 }
 
 /// An icon of [`icon`], `size` pixels square, drawn in `color`.

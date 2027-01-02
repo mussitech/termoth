@@ -34,7 +34,7 @@ use super::{
 use crate::agent_panes::agent_of;
 use crate::app_model::{ModelEvent, WindowKey};
 use crate::chrome::UNKNOWN_EXIT;
-use crate::chrome::agent_view::resume_refusal_text;
+use crate::chrome::agents::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
 use crate::runtime::{ResumedPane, SpawnPurpose, same_daemon};
 use crate::session_memory::{Offer, RememberedSession, SessionMemory, offer};
