@@ -150,11 +150,13 @@ An expanded approval card (Pending Asks and Agent View) shows, above the redacte
 
 ### Tool input by field
 
-Inspect shows a hook approval whose text is the tool's input as a JSON object by its fields, under `SHOWN BY FIELD`. Each field name is a caption at the left edge over a hairline; its value starts right of a rule, so that no line or wrapped row of a value reads as a name or a label. A text value is drawn as text: its real line breaks (each ends in a dim `↵`) and its indentation up to `32` spaces are kept, and hidden characters and longer runs are marked as in the block above. Any other value is its JSON as sent, labeled `JSON`. No field is left out, repeated names included. A text field named `plan` comes first, and a line says so when that changed the order. Nothing is rendered as Markdown.
+Inspect shows a hook approval whose text is the tool's input as a JSON object by its fields. A header above the scrolling area, there in both views, holds `SHOWN BY FIELD` or `TEXT AS RECEIVED`, the switch, and the number and names of all fields in the order shown (`3 fields: plan, allowedPrompts, …`). A name is cut at `32` characters with `…`, one that is not plain letters, digits, `_`, `-` or `.` is quoted, and past `32` names the rest are counted (`+N more not listed here`).
 
-- `Show exact text` shows the text as received; `Show fields` goes back. The choice lasts while the card stays open.
-- The exact text alone is shown, as before, when it is not a JSON object, was cut, or the approval has an exact command.
-- A line of notices before the object stays above the fields.
+- In the area, each field name is a caption at the left edge over a hairline, on one line; its value starts right of a rule, so that no line or wrapped row of a value reads as a name or a label. A text value is drawn as text: its real line breaks and its indentation up to `32` spaces are kept, without `↵`, and hidden characters and longer runs are marked as in the block above. A value of only blanks is marked. Any other value is its JSON as sent, labeled `JSON`. No field is left out, repeated names included. Nothing is rendered as Markdown, and no ligatures are drawn.
+- For the plan tool (`ExitPlanMode`) alone, the text field `plan` comes first, and the header says so when that changed the order.
+- `Show text as received` shows the text as the app received it, already redacted; `Show fields` goes back. The choice lasts while the card stays open. The area has one height in both views, so that no button moves.
+- The text as received alone is shown when it is not a JSON object, was cut, or the approval has an exact command. Without an exact command, one that reads as JSON is led by `Not readable by field: text as received below`.
+- The hook's line of notices before the object (`[in:`, `[not shown:`, `[conflicting:`) stays above the fields. The hook escapes these openers in all text it did not write.
 
 ### Terminal links
 

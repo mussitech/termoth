@@ -18,10 +18,10 @@ use crate::chrome::ask_decision::{
     BAR_HEAD_PX, OPEN_REASON_LINES, render_decision_bar, render_exact_state,
     render_preview_with_notice, render_reason,
 };
-use crate::chrome::card_preview::{is_question_title, render_exact_preview};
+use crate::chrome::card_preview::{is_plan_title, is_question_title, render_exact_preview};
 use crate::chrome::exact_command::{render_exact_command_block, short_window};
 use crate::chrome::steady_press::steady_press;
-use crate::chrome::tool_input::ToolInput;
+use crate::chrome::tool_input::{Opened, ToolInput};
 use crate::chrome::{
     UiAction, UiCallback, caption_font, chrome_hairline, format_primary_shortcut, keycap_badge,
     mono_metric_font, overlay_hairline, srgb, ui_body_font, ui_label_font,
@@ -749,7 +749,7 @@ pub(crate) fn render_cas_inspect_box(
     item: &AsksHubAskItem,
     id_prefix: &str,
     max_h_px: f32,
-) -> Stateful<Div> {
+) -> ToolInput {
     let (cap_font, _, _) = caption_font(theme);
     let (metric_font, _, _) = mono_metric_font(theme);
     let item_key = ask_item_key(item);
@@ -845,18 +845,7 @@ pub(crate) fn render_cas_inspect_box(
         inspect_box = inspect_box.child(header_row);
     }
 
-    // Fields only for what is whole and is not a command: a command stays as it was sent.
-    let by_field = item.source == PendingAskSource::HookApproval
-        && !is_truncated
-        && !matches!(item.exact, Some(ExactContent::Ready(_)));
-    inspect_box = inspect_box.child(ToolInput::new(
-        theme,
-        SharedString::from(format!("{id_prefix}-input-{item_key}")),
-        SharedString::from(payload_text.to_owned()),
-        by_field,
-    ));
-
-    if is_truncated {
+    let foot = is_truncated.then(|| {
         let truncation_notice = match (truncation.truncated_by_lines, item.resolvable) {
             (true, true) => SharedString::from(format!(
                 "Showing {} of {} lines — payload truncated; inspect via `termoth asks list` before approving",
@@ -871,26 +860,39 @@ pub(crate) fn render_cas_inspect_box(
             ),
             (false, false) => SharedString::from("Payload truncated at protocol size limit"),
         };
-        inspect_box = inspect_box.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .mt(px(2.0))
-                .px(px(6.0))
-                .py(px(5.0))
-                .rounded(px(4.0))
-                .bg(warn_accent.alpha(0.12))
-                .border_1()
-                .border_color(warn_accent.alpha(0.42))
-                .font(cap_font)
-                .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_color(warn_accent)
-                .child(truncation_notice),
-        );
-    }
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .mt(px(2.0))
+            .px(px(6.0))
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .bg(warn_accent.alpha(0.12))
+            .border_1()
+            .border_color(warn_accent.alpha(0.42))
+            .font(cap_font)
+            .text_size(px(11.0))
+            .line_height(px(15.0))
+            .text_color(warn_accent)
+            .child(truncation_notice)
+    });
 
-    inspect_box
+    // A command stays as it was sent: fields are only for an approval without an exact one.
+    let opened = Opened {
+        text: SharedString::from(payload_text.to_owned()),
+        structured: item.source == PendingAskSource::HookApproval
+            && !matches!(item.exact, Some(ExactContent::Ready(_))),
+        whole: !is_truncated,
+        plan_tool: is_plan_title(&item.title),
+    };
+    ToolInput::new(
+        theme,
+        SharedString::from(format!("{id_prefix}-input-{item_key}")),
+        opened,
+        inspect_box,
+        foot,
+        max_h_px,
+    )
 }
 
 /// Shared zero-CLS CAS action button cluster (`Resolving…` vs `Approve`/`Inspect`/`Deny`, or

@@ -6,18 +6,17 @@
 
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, FontFeatures,
-    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId,
-    ParentElement, Pixels, ScrollHandle, SharedString, Style, Styled, StyledText, Window, div,
-    point, px, relative, size, uniform_list,
+    AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, GlobalElementId,
+    HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels,
+    ScrollHandle, SharedString, Style, Styled, StyledText, Window, div, point, px, relative, size,
+    uniform_list,
 };
 use termoth_ui::TermothTheme;
 
-use crate::chrome::{caption_font, chrome_hairline, mono_metric_font};
+use crate::chrome::{caption_font, chrome_hairline, mono_metric_font, without_ligatures};
 use crate::exact_view::{
     DisplayRow, ExactContent, ExactLines, ExactSurface, OutOfView, Paging, SegmentKind, SpanKind,
     rows_on_screen,
@@ -53,13 +52,9 @@ pub(crate) fn render_exact_command_block(
     id: SharedString,
     list: &ScrollHandle,
 ) -> AnyElement {
-    let (mut font, font_size, line_height) = mono_metric_font(theme);
+    let (font, font_size, line_height) = mono_metric_font(theme);
     // A ligature would draw `!=` and its like as signs that are not in the command.
-    font.features = FontFeatures(Arc::new(vec![
-        ("calt".to_owned(), 0),
-        ("liga".to_owned(), 0),
-        ("tnum".to_owned(), 1),
-    ]));
+    let font = without_ligatures(font);
     let style = BlockStyle {
         font,
         font_size,

@@ -1,132 +1,67 @@
 //! The text of an opened card. A tool input that is a JSON object is shown by its fields; the text
-//! as received stays one click away, and is all there is for anything else.
+//! as received stays one click away, and is all there is for anything else. What the input holds is
+//! said above the scrolling area, so that nothing under a long value goes unnoticed.
 //!
 //! A value is drawn in a ruled box of its own, so that none of its lines reads as a field name.
 
-use std::fmt;
+mod parse;
+
 use std::rc::Rc;
 
 use gpui::{
     App, Div, Font, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, px,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Window,
+    div, px,
 };
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use serde_json::value::RawValue;
 use termoth_ui::TermothTheme;
 
+use self::parse::{Field, Fields, looks_like_json, parse};
 use crate::chrome::asks_hub::MAX_INSPECT_LINES;
 use crate::chrome::exact_command::span_highlight;
-use crate::chrome::{caption_font, chrome_hairline, mono_metric_font};
-use crate::exact_view::{Segment, SegmentKind, SpanKind, drawn_indented};
-
-/// Deeper indentation than this is counted, like any other long run of spaces.
-const KEPT_INDENT: usize = 32;
-const PLAN_FIELD: &str = "plan";
-
-struct Field {
-    name: Segment,
-    value: Segment,
-    /// The value is a text; otherwise it is shown as its JSON.
-    text: bool,
-}
-
-struct Fields {
-    /// The line of notices the daemon put before the object.
-    notice: Option<Segment>,
-    list: Vec<Field>,
-    plan_moved: bool,
-}
-
-/// Every entry of an object in the order written, repeated names included.
-struct Entries(Vec<(String, Box<RawValue>)>);
-
-impl<'de> Deserialize<'de> for Entries {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EntriesVisitor;
-        impl<'de> Visitor<'de> for EntriesVisitor {
-            type Value = Entries;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    entries.push(entry);
-                }
-                Ok(Entries(entries))
-            }
-        }
-        deserializer.deserialize_map(EntriesVisitor)
-    }
-}
-
-fn shown(text: &str) -> Segment {
-    drawn_indented(SegmentKind::Word(None), text, KEPT_INDENT)
-}
-
-/// `None` when `text` is not one whole JSON object with something in it.
-fn parse(text: &str) -> Option<Fields> {
-    let (notice, body) = match text.split_once('\n') {
-        Some((first, rest)) if first.starts_with('[') && first.ends_with(']') => {
-            (Some(first), rest)
-        }
-        _ => (None, text),
-    };
-    let Entries(mut entries) = serde_json::from_str(body).ok()?;
-    if entries.is_empty() {
-        return None;
-    }
-    let plan = entries
-        .iter()
-        .position(|(name, value)| name == PLAN_FIELD && value.get().starts_with('"'));
-    let plan_moved = plan.is_some_and(|at| at > 0);
-    if let Some(head) = plan.and_then(|at| entries.get_mut(..=at)) {
-        head.rotate_right(1);
-    }
-    let list = entries
-        .into_iter()
-        .map(|(name, raw)| {
-            let text = raw.get().starts_with('"');
-            let value = if text {
-                shown(&serde_json::from_str::<String>(raw.get()).ok()?)
-            } else {
-                shown(raw.get())
-            };
-            Some(Field {
-                // One line: a name must not draw lines of its own.
-                name: shown(&name.replace('\n', "\u{2039}U+000A\u{203a}")),
-                value,
-                text,
-            })
-        })
-        .collect::<Option<_>>()?;
-    Some(Fields {
-        notice: notice.map(shown),
-        list,
-        plan_moved,
-    })
-}
+use crate::chrome::{caption_font, chrome_hairline, mono_metric_font, without_ligatures};
+use crate::exact_view::{Segment, SpanKind};
 
 /// Kept while the card stays open, so that the text is parsed once.
 struct Parsed {
-    source: SharedString,
-    by_field: bool,
+    opened: Opened,
     fields: Option<Rc<Fields>>,
+    /// Reads as JSON, and is not shown by field.
+    unreadable: bool,
     exact: bool,
 }
 
 impl Parsed {
-    fn new(source: SharedString, by_field: bool) -> Self {
-        let fields = by_field.then(|| parse(&source)).flatten().map(Rc::new);
+    fn new(opened: Opened) -> Self {
+        let Opened {
+            text,
+            structured,
+            whole,
+            plan_tool,
+        } = &opened;
+        let fields = (*structured && *whole)
+            .then(|| parse(text, *plan_tool))
+            .flatten()
+            .map(Rc::new);
+        let unreadable = *structured && fields.is_none() && looks_like_json(text);
         Self {
-            source,
-            by_field,
+            opened,
             fields,
+            unreadable,
             exact: false,
         }
     }
+}
+
+/// The text of the card and what is known about it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Opened {
+    pub(crate) text: SharedString,
+    /// A tool input may be in it: a hook approval without an exact command.
+    pub(crate) structured: bool,
+    /// None of it was cut.
+    pub(crate) whole: bool,
+    /// The tool is the one that asks for a plan to be approved.
+    pub(crate) plan_tool: bool,
 }
 
 #[derive(Clone)]
@@ -184,7 +119,12 @@ impl Style {
             .border_t_1()
             .border_color(self.hairline)
             .pt(px(2.0))
-            .child(div().min_w(px(0.0)).child(self.marked(&field.name)))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(self.marked(&field.name)),
+            )
             .children((!field.text).then(|| div().flex_shrink_0().child("JSON")));
         div()
             .w_full()
@@ -215,11 +155,43 @@ fn exact_lines(style: &Style, source: &str) -> Vec<Div> {
         .collect()
 }
 
+/// The count and names of the fields. Each name is an element of its own, so that none reads as two.
+fn field_names(style: &Style, fields: &Fields) -> Div {
+    let (names, more) = fields.names();
+    let last = fields.list.len().saturating_sub(more + 1);
+    style
+        .caption(style.text)
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_x(px(4.0))
+        .child(div().flex_shrink_0().child(fields.count()))
+        .children(names.enumerate().map(|(at, name)| {
+            div()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .child(div().min_w(px(0.0)).child(style.marked(name)))
+                .children((at < last).then_some(","))
+        }))
+        .children((more > 0).then(|| {
+            div()
+                .text_color(style.warning)
+                .child(format!("+{more} more not listed here"))
+        }))
+}
+
 #[derive(IntoElement)]
 pub(crate) struct ToolInput {
     id: SharedString,
-    text: SharedString,
-    by_field: bool,
+    opened: Opened,
+    /// The scrolling area, holding what comes before the text.
+    frame: Stateful<Div>,
+    /// What comes after the text.
+    foot: Option<Div>,
+    /// The height of the area when the text can be shown two ways, so that switching moves nothing.
+    height: f32,
     style: Style,
 }
 
@@ -227,16 +199,21 @@ impl ToolInput {
     pub(crate) fn new(
         theme: &TermothTheme,
         id: SharedString,
-        text: SharedString,
-        by_field: bool,
+        opened: Opened,
+        frame: Stateful<Div>,
+        foot: Option<Div>,
+        height: f32,
     ) -> Self {
         let (mono, mono_size, mono_line) = mono_metric_font(theme);
         Self {
             id,
-            text,
-            by_field,
+            opened,
+            frame,
+            foot,
+            height,
             style: Style {
-                mono,
+                // A ligature would draw `->` and its like as signs that are not in the text.
+                mono: without_ligatures(mono),
                 mono_size,
                 mono_line,
                 caption: caption_font(theme).0,
@@ -255,38 +232,46 @@ impl RenderOnce for ToolInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
-            text,
-            by_field,
+            opened,
+            frame,
+            foot,
+            height,
             style,
         } = self;
-        let state =
-            window.use_keyed_state(id.clone(), cx, |_, _| Parsed::new(text.clone(), by_field));
-        let held = state.read(cx);
-        if held.source != text || held.by_field != by_field {
-            state.update(cx, |held, _| *held = Parsed::new(text, by_field));
+        let state = window.use_keyed_state(id.clone(), cx, |_, _| Parsed::new(opened.clone()));
+        if state.read(cx).opened != opened {
+            state.update(cx, |held, _| *held = Parsed::new(opened));
         }
         let held = state.read(cx);
+        let (fields, exact, unreadable) = (held.fields.clone(), held.exact, held.unreadable);
+        let source = held.opened.text.clone();
         let column = div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(4.0));
-        let Some(fields) = held.fields.clone() else {
-            return column.children(exact_lines(&style, &held.source));
+        let Some(fields) = fields else {
+            let note = unreadable.then(|| {
+                style
+                    .caption(style.warning)
+                    .child("Not readable by field: text as received below")
+            });
+            return column
+                .children(note)
+                .child(frame.children(exact_lines(&style, &source)).children(foot));
         };
-        let exact = held.exact;
-        let source = held.source.clone();
 
         let (title, action) = if exact {
-            ("EXACT TEXT", "Show fields")
+            ("TEXT AS RECEIVED", "Show fields")
         } else {
-            ("SHOWN BY FIELD", "Show exact text")
+            ("SHOWN BY FIELD", "Show text as received")
         };
         let toggle = style
             .caption(style.text)
             .id(SharedString::from(format!("{id}-toggle")))
             .flex_shrink_0()
+            .whitespace_nowrap()
             .px(px(6.0))
             .rounded(px(4.0))
             .border_1()
@@ -301,90 +286,43 @@ impl RenderOnce for ToolInput {
                 });
             })
             .child(action);
-        let column = column.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(style.caption(style.dim).min_w(px(0.0)).child(title))
-                .child(toggle),
-        );
-        if exact {
-            return column.children(exact_lines(&style, &source));
-        }
-        column
-            .children(
-                fields
-                    .notice
-                    .as_ref()
-                    .map(|notice| style.line().child(style.marked(notice))),
+        let title_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                style
+                    .caption(style.dim)
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(title),
             )
+            .child(toggle);
+        // The same in both views but for its title, so that the area below it stays in place.
+        let header = column
+            .child(title_row)
+            .child(field_names(&style, &fields))
             .children(fields.plan_moved.then(|| {
                 style
                     .caption(style.warning)
-                    .child("Plan shown first \u{b7} the exact text has another order")
-            }))
-            .children(fields.list.iter().map(|field| style.field(field)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn read(text: &str) -> Vec<(String, String, bool)> {
-        let fields = parse(text).map(|fields| fields.list).unwrap_or_default();
-        fields
-            .into_iter()
-            .map(|field| (field.name.text, field.value.text, field.text))
-            .collect()
-    }
-
-    #[test]
-    fn a_value_cannot_add_a_field_and_no_field_is_dropped() {
-        let text = r#"{"note":"ok\ncommand\nls","a\nplan":1,"note":"rm -rf /","plan":"go"}"#;
-        let field = |name: &str, value: &str, text| (name.to_owned(), value.to_owned(), text);
-        assert_eq!(
-            read(text),
-            [
-                field("plan", "go", true),
-                field("note", "ok\u{21b5}\ncommand\u{21b5}\nls", true),
-                field("a\u{2039}U+000A\u{203a}plan", "1", false),
-                field("note", "rm -rf /", true),
-            ]
-        );
-        assert!(parse(text).is_some_and(|fields| fields.plan_moved));
-    }
-
-    #[test]
-    fn what_is_not_one_whole_object_is_shown_as_received() {
-        for text in [
-            r#"{"plan":"cut"#,
-            r#"{"plan":"a"} && rm -rf build"#,
-            "[not shown: hidden characters]\nls",
-            r#"["rm","x"]"#,
-            r#"{"plan":"\ud800"}"#,
-            "{}",
-        ] {
-            assert!(parse(text).is_none(), "{text}");
-        }
-    }
-
-    #[test]
-    fn hidden_characters_are_written_out_and_indentation_is_kept() {
-        let text = "[in: /repo]\n{\"plan\":\"a\\u202eb\\u0007\\n            c\"}";
-        assert_eq!(
-            read(text),
-            [(
-                "plan".to_owned(),
-                "a\u{2039}U+202E\u{203a}b\u{2039}U+0007\u{203a}\u{21b5}\n            c".to_owned(),
-                true
-            )]
-        );
-        assert!(parse(text).is_some_and(|fields| fields.notice.is_some()));
+                    .child("Plan shown first \u{b7} the text as received has another order")
+            }));
+        let frame = frame.h(px(height));
+        let frame = if exact {
+            frame.children(exact_lines(&style, &source))
+        } else {
+            frame
+                .children(
+                    fields
+                        .notice
+                        .as_ref()
+                        .map(|notice| style.line().child(style.marked(notice))),
+                )
+                .children(fields.list.iter().map(|field| style.field(field)))
+        };
+        header.child(frame.children(foot))
     }
 }

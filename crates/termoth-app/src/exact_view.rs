@@ -474,7 +474,9 @@ impl Segment {
             if ch == Some(' ') {
                 spaces += 1;
             } else {
-                let indent = opens_line && at == spaces && spaces <= self.kept_indent;
+                // Spaces with nothing after them are not indentation.
+                let indent =
+                    ch.is_some() && opens_line && at == spaces && spaces <= self.kept_indent;
                 if spaces >= SPACE_RUN_MARK && !indent {
                     self.push(SpanKind::Text, plain.get(copied..at - spaces).unwrap_or(""));
                     self.push(SpanKind::Mark, &format!("‹space ×{spaces}›"));
@@ -510,7 +512,8 @@ fn drawn(kind: SegmentKind, text: &str) -> Segment {
 }
 
 /// [`drawn`] for text a person reads as text, such as a plan: indentation up to `kept_indent`
-/// spaces is left as it is.
+/// spaces is left as it is. Above zero, real line breaks get no `↵`, since they are lines here,
+/// and a text of nothing but blanks is marked, since it would look empty.
 pub(crate) fn drawn_indented(kind: SegmentKind, text: &str, kept_indent: usize) -> Segment {
     let mut out = Segment {
         kind,
@@ -518,6 +521,18 @@ pub(crate) fn drawn_indented(kind: SegmentKind, text: &str, kept_indent: usize) 
         spans: Vec::new(),
         kept_indent,
     };
+    let prose = kept_indent > 0;
+    if prose && !text.is_empty() && text.chars().all(char::is_whitespace) {
+        let unit = if text.bytes().all(|byte| byte == b' ') {
+            "space"
+        } else {
+            "blank"
+        };
+        let mark = format!("‹{unit} ×{}›", text.chars().count());
+        out.push(SpanKind::Mark, &mark);
+        return out;
+    }
+    let line_sign = if prose { "" } else { "↵" };
     let blank = |line: &str| line.bytes().all(|byte| byte == b' ');
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
@@ -540,12 +555,12 @@ pub(crate) fn drawn_indented(kind: SegmentKind, text: &str, kept_indent: usize) 
                 let (count, extra) = (run.len(), format!(", space ×{spaces}"));
                 let extra = if spaces == 0 { "" } else { &extra };
                 out.push(SpanKind::Mark, &format!("‹blank line ×{count}{extra}›"));
-                out.push(SpanKind::Sign, "↵");
+                out.push(SpanKind::Sign, line_sign);
                 out.push(SpanKind::Text, "\n");
             } else {
                 for line in run {
                     out.push_line(line);
-                    out.push(SpanKind::Sign, "↵");
+                    out.push(SpanKind::Sign, line_sign);
                     out.push(SpanKind::Text, "\n");
                 }
             }
@@ -556,7 +571,7 @@ pub(crate) fn drawn_indented(kind: SegmentKind, text: &str, kept_indent: usize) 
         }
         out.push_line(line);
         if lines.peek().is_some() {
-            out.push(SpanKind::Sign, "↵");
+            out.push(SpanKind::Sign, line_sign);
             out.push(SpanKind::Text, "\n");
         }
     }
