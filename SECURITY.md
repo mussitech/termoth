@@ -32,7 +32,8 @@ Termoth is designed around the following defensive boundaries:
 2. **Clipboard Isolation (OSC 52):** Terminal escape sequences requesting clipboard reads (`OSC 52` query) are denied by default to prevent untrusted remote output from reading local clipboard contents.
 3. **Owner-Only Local IPC & Framed Protocol (`termoth-protocol`):** Local daemon communication is restricted to owner-only Unix domain sockets (`0600` inside a `0700` directory) and owner-SID Windows named pipes. Frames enforce the `TMTH` magic bytes, `PROTOCOL_MAJOR` compatibility, and a strict 16 MiB payload cap (`MAX_FRAME_BYTES`) before allocation. Interactive approval resolutions require compare-and-swap verification against `expected_payload_sha256`.
 4. **Verified Native Artifacts (`termoth-vt-sys`):** Native `libghostty-vt` artifacts are verified against pinned SHA-256 digests prior to linking.
-5. **Zero Telemetry:** Termoth does not collect analytics, usage metrics, or automatic crash uploads.
+5. **Approval levels are a guardrail, not a boundary:** The daemon applies the approval level and records who decided. It tells the app from a program in a terminal by walking the parents of the connected process: one that leads to a terminal's shell may not change the level or approve as you, and an agent may not approve a request from its own terminal. This stops a mistaken agent. It does not stop a hostile program running as your user: such a program can detach from its terminal and speak the protocol as the app does, edit the saved level, type into another terminal with `termoth ctl send`, or start one with `termoth ctl spawn` that approves. The read-only list behind **Ask me only when risky** judges the command text alone, not the repository's git configuration or what a path links to.
+6. **Zero Telemetry:** Termoth does not collect analytics, usage metrics, or automatic crash uploads.
 
 ## Audit Status
 
