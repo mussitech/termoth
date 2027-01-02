@@ -427,6 +427,8 @@ mod tests {
         assert_eq!(second.turn().look(0), Look::Send);
         assert_eq!(tells(&mut first, 1), 1);
         assert_eq!(tells(&mut second, 1), 0);
+        // Another wait of the same terminal.
+        assert_eq!(tells(&mut second, 2), 1);
         drop(turn_held);
 
         let pid = first.pid;

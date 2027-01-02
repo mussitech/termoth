@@ -15,7 +15,11 @@ use crate::control_plane_state::is_ask_resolvable;
 
 /// Notifications of their own in [`RATE_WINDOW_MS`], for approvals and again for answers; later
 /// waits of each kind share one.
-const OWN_PER_WINDOW: usize = 3;
+const OWN_PER_WINDOW: usize = 9;
+/// Of those, kept for terminals not yet told in that time.
+const KEPT_FOR_NEW: usize = 3;
+/// Times one terminal is told in that time, for each kind.
+const PER_PANE: usize = 3;
 const RATE_WINDOW_MS: u64 = 60_000;
 /// After a new connection, a wait known from before has this long to show up again: what the
 /// agents say and which process is an agent arrive after the list of asks.
@@ -123,9 +127,10 @@ impl Ledger {
     }
 
     /// Takes a notification of its own for a wait of `pane`, `true`, or a part in the shared one,
-    /// `false`. `None` while the terminal has had one of this kind in the last minute, so that one
-    /// that repeats takes nothing from the others, or while nothing is left. `together` is whether
-    /// the shared one was just sent.
+    /// `false`. `None` once the terminal has had [`PER_PANE`] of this kind in the last minute, so
+    /// that one that repeats leaves the others theirs, or while nothing is left. `together` is
+    /// whether the shared one was just sent. Approvals without a terminal count as one: nothing in
+    /// an ask tells their agents apart.
     fn spend(
         &mut self,
         now: u64,
@@ -136,10 +141,16 @@ impl Ledger {
         let pane = pane.map(|pane| pane.0);
         self.spent.retain(|spent| Self::recent(spent.at, now));
         let of_kind = || self.spent.iter().filter(|spent| spent.approval == approval);
-        if of_kind().any(|spent| spent.pane == pane) {
+        let had = of_kind().filter(|spent| spent.pane == pane).count();
+        if had >= PER_PANE {
             return None;
         }
-        let own = of_kind().filter(|spent| spent.own).count() < OWN_PER_WINDOW;
+        let open = if had == 0 {
+            OWN_PER_WINDOW
+        } else {
+            OWN_PER_WINDOW - KEPT_FOR_NEW
+        };
+        let own = of_kind().filter(|spent| spent.own).count() < open;
         if !own && !together && of_kind().any(|spent| !spent.own) {
             return None;
         }
@@ -691,31 +702,34 @@ mod tests {
         for round in 0..4 {
             let now = at(&mut judge, start, round * 2_000);
             let sent = notifier.update(now, 7, 1, &again(round), &mut judge);
-            assert_eq!(shown(&sent).len(), usize::from(round == 0));
+            assert_eq!(shown(&sent).len(), usize::from(round < 3));
             let now = at(&mut judge, start, round * 2_000 + 1_000);
             notifier.update(now, 7, 1, &[], &mut judge);
         }
         // The approval has its own limit, and the other terminals the rest of the answers'.
-        let panes = [1, 2, 3, 4].map(|pane| (PaneId(pane), Some(9)));
-        let open = waits(&[approval(1, 1, "")], &panes[1..], |_| {
-            (None, String::new())
-        });
+        let panes = [2, 3, 4].map(|pane| (PaneId(pane), Some(9)));
+        let open = waits(&[approval(1, 1, "")], &panes, |_| (None, String::new()));
         let sent = notifier.update(at(&mut judge, start, 8_000), 7, 1, &open, &mut judge);
+        assert_eq!(shown(&sent).len(), 4);
+        notifier.update(at(&mut judge, start, 9_000), 7, 1, &[], &mut judge);
+        // Few are left: they are for the terminals not yet told, and a repeat shares one.
+        let panes = [2, 5, 6, 7].map(|pane| (PaneId(pane), Some(10)));
+        let open = waits(&[], &panes, |_| (None, String::new()));
+        let sent = notifier.update(at(&mut judge, start, 10_000), 7, 1, &open, &mut judge);
         assert_eq!(
             shown(&sent),
             [
-                "termoth.approval.7.1.1",
-                "termoth.wait.7.2",
-                "termoth.wait.7.3",
-                "termoth.more.7"
+                "termoth.more.7",
+                "termoth.wait.7.5",
+                "termoth.wait.7.6",
+                "termoth.wait.7.7"
             ]
         );
         // Answered and waiting again between two looks: only its start tells, and the new one
-        // replaces the old rather than racing with its removal.
-        notifier.update(at(&mut judge, start, 9_000), 7, 1, &[], &mut judge);
-        let sent = notifier.update(at(&mut judge, start, 70_000), 7, 1, &again(5), &mut judge);
+        // is told at once and replaces the old rather than racing with its removal.
+        let sent = notifier.update(at(&mut judge, start, 71_000), 7, 1, &again(5), &mut judge);
         assert_eq!(shown(&sent).len(), 1);
-        let sent = notifier.update(at(&mut judge, start, 131_000), 7, 1, &again(6), &mut judge);
+        let sent = notifier.update(at(&mut judge, start, 72_000), 7, 1, &again(6), &mut judge);
         assert_eq!((shown(&sent).len(), sent.len()), (1, 1));
     }
 
@@ -723,7 +737,7 @@ mod tests {
     fn the_shared_one_is_taken_back_only_by_its_last_sender_and_then_told_again() {
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
         let start = Instant::now();
-        let open = answering(&[1, 2, 3, 4]);
+        let open = answering(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         notifier.update(at(&mut judge, start, 0), 7, 1, &open, &mut judge);
         // Another window replaces the shared one, and later takes it back.
         judge.0.note("termoth.more.7", Some(0), 2, false);
@@ -740,13 +754,13 @@ mod tests {
         notifier.update(at(&mut judge, start, 0), 7, 1, &open, &mut judge);
         judge.0.note("termoth.more.7", Some(0), 2, false);
         let ended = notifier.update(at(&mut judge, start, 1_000), 7, 1, &[], &mut judge);
-        assert_eq!((ended.len(), shown(&ended).len()), (3, 0));
+        assert_eq!((ended.len(), shown(&ended).len()), (9, 0));
         // Nor does it go while it stands for a wait of another window.
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
         notifier.update(at(&mut judge, start, 0), 7, 1, &open, &mut judge);
         judge.0.note("termoth.wait.7.9", Some(1), 2, true);
         let ended = notifier.update(at(&mut judge, start, 1_000), 7, 1, &[], &mut judge);
-        assert_eq!(ended.len(), 3);
+        assert_eq!(ended.len(), 9);
         judge.0.forget("termoth.wait.7.9", 2);
         let ended = notifier.update(at(&mut judge, start, 2_000), 7, 1, &[], &mut judge);
         assert_eq!(ended.len(), 1);
@@ -756,17 +770,17 @@ mod tests {
     fn the_limit_covers_the_shared_one_and_a_later_wait_is_still_told() {
         let (mut notifier, mut judge) = (Notifier::default(), Alone::default());
         let start = Instant::now();
-        let first = answering(&[1, 2, 3, 4, 5]);
+        let first = answering(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let sent = notifier.update(at(&mut judge, start, 0), 7, 1, &first, &mut judge);
-        assert_eq!(shown(&sent).len(), 4);
+        assert_eq!(shown(&sent).len(), 10);
         notifier.update(at(&mut judge, start, 1_000), 7, 1, &[], &mut judge);
-        let later = answering(&[6, 7, 8, 9]);
+        let later = answering(&[12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
         assert!(
             shown(&notifier.update(at(&mut judge, start, 2_000), 7, 1, &later, &mut judge))
                 .is_empty()
         );
         let sent = notifier.update(at(&mut judge, start, 61_000), 7, 1, &later, &mut judge);
-        assert_eq!(shown(&sent).len(), 4);
+        assert_eq!(shown(&sent).len(), 10);
     }
 
     #[test]
