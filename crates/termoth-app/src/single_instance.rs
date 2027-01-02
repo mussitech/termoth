@@ -24,8 +24,8 @@ const ACTIVATED: u8 = b'K';
 const PEER_TIMEOUT: Duration = Duration::from_millis(500);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// A request for the window: answer `true` once it is in front, `false` when this process is on
-/// its way out.
+/// A request for the window: answer `true` at once when this process stays, `false` when it is on
+/// its way out. Never wait for the window to come forward: starts that queue up would give up.
 pub type ActivateRequest = oneshot::Sender<bool>;
 
 /// How long the two sides wait.
