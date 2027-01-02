@@ -77,8 +77,8 @@ pub(super) type Held = (Option<PaneId>, Option<ApprovalId>);
 pub(super) struct AtStake {
     pub(super) running: BTreeMap<PaneId, (Running, Option<String>)>,
     pub(super) approvals: BTreeSet<Held>,
-    /// The terminals whose named program may outlive them.
-    pub(super) may_stay: BTreeSet<PaneId>,
+    /// Another user's program in a terminal, by name: it may outlive the terminal.
+    pub(super) may_stay: BTreeMap<PaneId, String>,
 }
 
 impl AtStake {
@@ -94,8 +94,8 @@ impl AtStake {
             if let Some(what) = running(&facts) {
                 at_stake.running.insert(facts.pane, what);
                 let job = facts.shell.and_then(|found| found.job.as_ref());
-                if job.is_some_and(|job| job.may_stay) {
-                    at_stake.may_stay.insert(facts.pane);
+                if let Some(job) = job.filter(|job| job.may_stay) {
+                    at_stake.may_stay.insert(facts.pane, job.name.clone());
                 }
             }
         }

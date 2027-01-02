@@ -463,11 +463,18 @@ impl WorkspaceView {
                 (None, _) => "something".to_owned(),
             };
             let place = self.workspace_name_of(pane);
-            let may_stay = stake.may_stay.contains(&pane);
-            if seen.insert((name.clone(), place.clone(), may_stay)) {
-                let mut listed = listed(name, "in", place);
-                listed.note = may_stay.then(|| "Another user's: it may keep running.".into());
-                names.push(listed);
+            let stays = stake.may_stay.get(&pane);
+            let noted = stays.is_some() && stays == process.as_ref();
+            // Another user's program under an agent has its own line.
+            let other = stays
+                .filter(|_| !noted)
+                .map(|job| (self.sanitize(job), true));
+            for (name, may_stay) in std::iter::once((name, noted)).chain(other) {
+                if seen.insert((name.clone(), place.clone(), may_stay)) {
+                    let mut listed = listed(name, "in", place.clone());
+                    listed.note = may_stay.then(|| "Another user's: it may keep running.".into());
+                    names.push(listed);
+                }
             }
         }
         for &(pane, approval_id) in &stake.approvals {
