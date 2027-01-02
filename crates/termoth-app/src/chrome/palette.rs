@@ -61,10 +61,11 @@ pub enum PaletteCommand {
     NextTab,
     PreviousTab,
     LastTab,
+    ShowNotices,
 }
 
 /// Complete ordered catalog of palette commands.
-pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 39] = [
+pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 40] = [
     PaletteCommand::QuickTerminal,
     PaletteCommand::NewTab,
     PaletteCommand::NewWorkspace,
@@ -104,6 +105,7 @@ pub const ALL_PALETTE_COMMANDS: [PaletteCommand; 39] = [
     PaletteCommand::NextTab,
     PaletteCommand::PreviousTab,
     PaletteCommand::LastTab,
+    PaletteCommand::ShowNotices,
 ];
 
 impl PaletteCommand {
@@ -150,6 +152,7 @@ impl PaletteCommand {
             Self::NextTab => "Next Tab",
             Self::PreviousTab => "Previous Tab",
             Self::LastTab => "Last Tab",
+            Self::ShowNotices => "Show Notices",
         }
     }
 
@@ -179,6 +182,7 @@ impl PaletteCommand {
             Self::ToggleSidebar
             | Self::ToggleSystemMonitor
             | Self::SettingsAndTools
+            | Self::ShowNotices
             | Self::About
             | Self::BiggerText
             | Self::SmallerText
@@ -239,6 +243,7 @@ impl PaletteCommand {
             | Self::RefreshControlPlane
             | Self::RestartDaemon
             | Self::About
+            | Self::ShowNotices
             | Self::ResumeHere
             | Self::ResumeAll
             | Self::DismissResume => None,

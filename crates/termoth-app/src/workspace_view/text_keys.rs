@@ -3,6 +3,7 @@
 use gpui::{ClipboardItem, Context, Modifiers, Window};
 use termoth_protocol::{MAX_PANE_TEXT_BYTES, PaneId};
 
+use crate::chrome::footer::NoticeKind;
 use crate::state_persist::Choice;
 
 use super::{
@@ -73,8 +74,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Only the pane the person is looking at: the focused one, in the active window. The
-    /// footer says that it happened, never what was written.
+    /// Only the pane the person is looking at: the focused one, in the active window, with nothing
+    /// over it. The footer says that it happened, never what was written.
     pub(super) fn apply_clipboard_write(
         &mut self,
         pane_id: PaneId,
@@ -87,13 +88,19 @@ impl WorkspaceView {
                 self.shared.control_plane.surface_mode,
                 SurfaceMode::AgentView
             )
+            && !self.has_overlay()
             && window.is_window_active()
             && self.win.workspace.active_pane() == Some(pane_id)
         {
             let size = size_text(text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            let pane = self.pane_display_title(pane_id);
-            self.win.notices.clipboard = Some(format!("{pane} copied {size} to the clipboard."));
+            // The title is a program's to set: quoted, and never read as a second notice.
+            let pane = self
+                .pane_display_title(pane_id)
+                .replace('"', "'")
+                .replace('\u{b7}', "-");
+            let said = format!("Copied {size} to clipboard from \"{pane}\"");
+            self.win.notices.clipboard = Some((NoticeKind::Information, said));
             cx.notify();
         }
     }
@@ -116,10 +123,11 @@ impl WorkspaceView {
             Ok(Some((text, truncated))) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.win.notices.clipboard = truncated.then(|| {
-                    format!(
-                        "Copied the newest {}. Older lines were left out.",
+                    let said = format!(
+                        "Copied the newest {}. Older lines left out.",
                         size_text(MAX_PANE_TEXT_BYTES)
-                    )
+                    );
+                    (NoticeKind::Error, said)
                 });
                 cx.notify();
             }

@@ -18,7 +18,9 @@ use termoth_redact::{is_unsafe_invisible_or_control, strip_terminal_escapes_and_
 use termoth_theme::CursorState;
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font};
 
-use crate::chrome::ask_decision::{render_decision_bar, render_preview_with_notice, render_reason};
+use crate::chrome::ask_decision::{
+    OPEN_REASON_LINES, render_decision_bar, render_preview_with_notice, render_reason,
+};
 use crate::chrome::asks_hub::{
     AsksHubAskItem, AsksHubFeedback, MAX_INSPECT_LINES, ask_item_key, badge_chip, format_age,
     is_ask_escalated, render_ask_expanded, render_ask_meta_badges, render_ask_summary_preview,
@@ -2721,8 +2723,9 @@ fn render_inline_approvals_strip(
                     ),
             );
 
-        if !item.expanded && !item.reason.is_empty() {
-            content = content.child(render_reason(theme, item, 3));
+        if !item.reason.is_empty() {
+            let lines = if item.expanded { OPEN_REASON_LINES } else { 3 };
+            content = content.child(render_reason(theme, item, lines));
         }
 
         if item.expanded {
