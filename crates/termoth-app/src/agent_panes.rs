@@ -199,10 +199,12 @@ impl AgentPanes {
         self.report(pane).map(|report| report.reported)
     }
 
-    /// When the agent's wait began, by the daemon's clock, so the same in every window.
+    /// When the terminal's wait began, by the daemon's clock, so the same in every window. It only
+    /// tells one wait from another, so it counts also while the agent's start is not known.
     #[must_use]
     pub fn waiting_at(&self, pane: PaneId) -> Option<u64> {
-        self.report(pane)
+        self.reports
+            .get(&pane)
             .filter(|report| report.reported == Reported::Waiting)
             .map(|report| report.at_ms)
     }

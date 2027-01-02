@@ -1,6 +1,8 @@
 //! What the program in a terminal says about its own turn, over OSC 7501.
 //!
-//! Only its own reports count: never a title, a shell mark or the status a terminal starts with.
+//! Only its own reports make a turn: never a title, a shell mark or the status a terminal starts
+//! with. A wait also gets its start from the pane status, whatever set that, a task inside the
+//! program included.
 //! A shell mark drops nothing either, as a program may print one of its own: a client tells a
 //! report that outlived its program by when that program started.
 //! The answer is read when asked, so a client that attaches late learns when the turn began
@@ -26,6 +28,8 @@ pub(crate) struct ProgramTurn {
     /// Since when it is blocked on the person, or failed. A client tells one wait from the next
     /// by it, so a repeated report keeps it.
     waiting_ms: Option<u64>,
+    /// Since when the pane status says it needs the person.
+    needs_ms: Option<u64>,
     /// The terminal's foreground process group when that report came.
     group: Option<u32>,
 }
@@ -58,11 +62,15 @@ impl ProgramTurn {
 
     fn report(&mut self, state: ProgramStatusState, now: Instant, now_ms: u64) {
         self.heard_ms = Some(now_ms);
-        self.waiting_ms = matches!(
+        let waits = matches!(
             state,
             ProgramStatusState::Blocked | ProgramStatusState::Error
-        )
-        .then(|| self.waiting_ms.unwrap_or(now_ms));
+        );
+        self.waiting_ms = waits.then(|| self.waiting_ms.unwrap_or(now_ms));
+        // Also where it waits again before the pane status is looked at.
+        if !waits {
+            self.needs_ms = None;
+        }
         match state {
             ProgramStatusState::Working => {
                 self.since_ms = self.running_since(now).or(Some(now_ms));
@@ -80,6 +88,11 @@ impl ProgramTurn {
         }
     }
 
+    /// Takes the pane status after the effects, so that every wait has a start.
+    pub(crate) fn pane_status(&mut self, needs_you: bool, now_ms: u64) {
+        self.needs_ms = needs_you.then(|| self.needs_ms.unwrap_or(now_ms));
+    }
+
     fn running_since(&self, now: Instant) -> Option<u64> {
         self.since_ms.filter(|_| {
             self.ended
@@ -89,7 +102,7 @@ impl ProgramTurn {
 
     /// `None` when the program has not said.
     pub(crate) fn activity(&self, now: Instant) -> Option<AgentActivity> {
-        if let Some(at_ms) = self.waiting_ms {
+        if let Some(at_ms) = self.needs_ms.or(self.waiting_ms) {
             return Some(AgentActivity::Waiting { at_ms });
         }
         match self.running_since(now) {
@@ -166,5 +179,14 @@ mod tests {
 
         say(&mut turn, ProgramStatusState::Clear, "", 70, 2);
         assert_eq!(turn.activity(at(70)), None);
+
+        // Only a task says it is blocked: the pane status gives the wait its start.
+        let waiting = |secs: u64| Some(AgentActivity::Waiting { at_ms: secs * 1000 });
+        turn.pane_status(true, 80_000);
+        turn.pane_status(true, 85_000);
+        assert_eq!(turn.activity(at(85)), waiting(80));
+        turn.pane_status(false, 86_000);
+        turn.pane_status(true, 90_000);
+        assert_eq!(turn.activity(at(90)), waiting(90));
     }
 }

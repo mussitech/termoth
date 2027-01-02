@@ -1025,10 +1025,11 @@ impl PaneActor {
             return;
         }
 
+        let now_ms = now_unix_u64();
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(effects, std::time::Instant::now(), now_unix_u64(), || {
+            .observe(effects, std::time::Instant::now(), now_ms, || {
                 self.pty.foreground_group()
             });
         let mut state = PaneEffectState {
@@ -1044,6 +1045,10 @@ impl PaneActor {
             &self.store,
             &mut state,
         );
+        self.turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pane_status(self.status == PaneStatus::NeedsYou, now_ms);
 
         for reply_bytes in outcome.write_pty_replies {
             if let Some(input) = &self.input

@@ -427,20 +427,18 @@ mod tests {
         assert_eq!(second.turn().look(0), Look::Send);
         assert_eq!(tells(&mut first, 1), 1);
         assert_eq!(tells(&mut second, 1), 0);
-        // Another wait of the same terminal.
-        assert_eq!(tells(&mut second, 2), 1);
         drop(turn_held);
 
         let pid = first.pid;
-        first.turn().ledger().note("wait", Some(5), pid);
+        first.turn().ledger().note("wait", Some(5), pid, false);
         assert!(told(&mut second, 5));
         // Its own, and of another wait.
         assert!(!told(&mut first, 5));
         assert!(!told(&mut second, 6));
         // Of a window that is gone.
-        first.turn().ledger().note("wait", Some(5), u32::MAX);
+        first.turn().ledger().note("wait", Some(5), u32::MAX, false);
         assert!(!told(&mut second, 5));
-        first.turn().ledger().note("wait", Some(5), pid);
+        first.turn().ledger().note("wait", Some(5), pid, false);
         write_private_file(&dir.join("sent"), b"?")?;
         assert!(!told(&mut second, 5));
 
