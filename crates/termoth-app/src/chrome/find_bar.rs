@@ -28,6 +28,11 @@ const BORDER: f32 = 1.0;
 const FIELD_HEIGHT: f32 = 26.0;
 /// Gap between the bar and the top or bottom of its pane.
 const EDGE: f32 = 10.0;
+/// The height of the pane's `Jump to bottom`, which sits `EDGE` above the bottom, and a gap. The
+/// bar leaves it free whether or not it shows, so that it does not move when it does.
+const JUMP_ROOM: f32 = 25.0 + GAP;
+/// The least field the long placeholders fit in.
+const LONG_PLACEHOLDER_WIDTH: f32 = 130.0;
 
 /// One line: the field, the counter, `Aa`, two arrows and close, with five gaps.
 const fn line_width(field: f32, counter: f32) -> f32 {
@@ -173,7 +178,7 @@ impl Spot {
     fn top(self, pane_height: f32, height: f32) -> f32 {
         match self {
             Self::Top => EDGE,
-            Self::Bottom => pane_height - EDGE - height,
+            Self::Bottom => pane_height - EDGE - JUMP_ROOM - height,
             Self::Outside(y) => y,
         }
     }
@@ -402,6 +407,15 @@ struct Fit {
 }
 
 impl Fit {
+    /// The width the query field gets.
+    fn field_width(&self) -> f32 {
+        match self.shape {
+            Shape::Full => self.width - line_width(0.0, COUNTER_WIDTH),
+            Shape::Short => self.width - line_width(0.0, SHORT_COUNTER_WIDTH),
+            Shape::Stacked => self.width - BUTTON_WIDTH - GAP - 2.0 * (PADDING + BORDER),
+        }
+    }
+
     /// The shape and the place across the pane, at its top.
     fn new(place: &FindPlace) -> Self {
         let pane = place.width;
@@ -516,10 +530,13 @@ pub fn render_find_bar(
     let hover_bg = theme.colors.papel.alpha(0.10);
     let hover_fg = theme.colors.papel;
 
-    let placeholder = if state.screen_only {
-        "Find on screen…"
-    } else {
-        "Find in terminal…"
+    // A narrow field gets words that are not cut.
+    let long = at.field_width() >= LONG_PLACEHOLDER_WIDTH;
+    let placeholder = match (state.screen_only, long) {
+        (true, true) => "Find on screen…",
+        (true, false) => "On screen",
+        (false, true) => "Find in terminal…",
+        (false, false) => "Find…",
     };
     let query_box = render_query_box(theme, &state.query, placeholder, true)
         .flex_1()
