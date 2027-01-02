@@ -17,7 +17,7 @@ use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::daemon_restart::{
     ConfirmationText, DaemonRestartActions, ListedName, PressGuard, render_confirmation,
 };
-use crate::runtime::Apps;
+use crate::runtime::Look;
 use crate::state_persist::Choice;
 
 /// How long a close waits for the processes to be read before it asks without them.
@@ -66,6 +66,24 @@ impl CloseTarget {
     }
 }
 
+/// Why quitting leaves the terminals running, said before leaving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stays {
+    OtherApp,
+    OldDaemon,
+}
+
+impl Stays {
+    const fn sentence(self) -> &'static str {
+        match self {
+            Self::OtherApp => "Another Termoth is connected, so the terminals keep running.",
+            Self::OldDaemon => {
+                "The background daemon is from an older version, so the terminals keep running."
+            }
+        }
+    }
+}
+
 /// A terminal, and whether nothing ran in it.
 type Terminal = (PaneId, bool);
 
@@ -73,6 +91,7 @@ type Terminal = (PaneId, bool);
 pub(super) struct CloseDialog {
     target: CloseTarget,
     seen: AtStake,
+    stays: Option<Stays>,
     body: String,
     names: Vec<ListedName>,
     pub(super) confirm_focused: bool,
@@ -153,6 +172,7 @@ impl WorkspaceView {
         target: CloseTarget,
         terminals: &[Terminal],
         sample: &[PaneResourceUsage],
+        jobs: &[(PaneId, String)],
         cx: &App,
     ) -> AtStake {
         let facts = terminals.iter().map(|&(pane, untouched)| {
@@ -165,6 +185,10 @@ impl WorkspaceView {
                     .iter()
                     .find(|usage| usage.pane_id == pane)
                     .map(|usage| (usage.foreground_process.as_deref(), usage.process_count)),
+                job: jobs
+                    .iter()
+                    .find(|(of, _)| *of == pane)
+                    .map(|(_, name)| name.as_str()),
                 marks_commands: entry.is_some_and(|entry| entry.last_exit_code.is_some()),
                 line_editor: entry.is_some_and(|entry| {
                     let canvas = entry.canvas.read(cx);
@@ -198,6 +222,7 @@ impl WorkspaceView {
         if self.leaving || self.is_quit_pending() || self.refuse_while_disconnected(cx) {
             return;
         }
+        self.dismiss_inline_rename_if_active(window, cx);
         self.workspace_close = None;
         if self.ask_before_closing() == AskBeforeClosing::Never {
             self.workspace_close_check = None;
@@ -223,9 +248,9 @@ impl WorkspaceView {
         // Who else uses the daemon, and what it runs now.
         let looked = self.daemon.look_for_apps();
         let look = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            let apps = looked.await.ok().flatten();
+            let found = looked.await.unwrap_or(Look::NoAnswer);
             let _ = this.update_in(cx, |view, window, cx| {
-                view.watch_awaited_dialog(|view| view.looked_before_quit(apps, window, cx));
+                view.watch_awaited_dialog(|view| view.looked_before_quit(found, window, cx));
             });
         });
         self.workspace_close_check = Some(CloseCheck {
@@ -236,28 +261,78 @@ impl WorkspaceView {
         });
     }
 
-    fn looked_before_quit(
+    fn looked_before_quit(&mut self, found: Look, window: &mut Window, cx: &mut Context<Self>) {
+        let (daemon_pid, listed) = match found {
+            // A daemon this app hosts ends with it, whoever else is connected.
+            Look::Apps(apps) if apps.others == 0 || self.daemon.hosts_daemon() => {
+                (Some(apps.daemon_pid), apps.panes)
+            }
+            Look::Apps(_) => return self.say_terminals_stay(Stays::OtherApp, window, cx),
+            Look::TooOld => return self.say_terminals_stay(Stays::OldDaemon, window, cx),
+            // What was last listed is still read, and the daemon still decides.
+            Look::NoAnswer => self.pane_pids.clone(),
+        };
+        if self.ask_before_closing() == AskBeforeClosing::Never {
+            self.leave(true, cx);
+            return;
+        }
+        // The person was told that they stay: ending them is a new question.
+        if self
+            .workspace_close
+            .as_ref()
+            .is_some_and(|dialog| dialog.stays.is_some())
+        {
+            self.workspace_close = None;
+        }
+        let terminals = self.terminals_ending(CloseTarget::Quit, &listed);
+        self.sample_for_close(
+            CloseTarget::Quit,
+            terminals,
+            daemon_pid,
+            &listed,
+            window,
+            cx,
+        );
+    }
+
+    /// Says it once; confirmed, the quit goes to the daemon, which decides.
+    fn say_terminals_stay(&mut self, stays: Stays, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_close_check = None;
+        cx.notify();
+        if self
+            .workspace_close
+            .as_ref()
+            .is_some_and(|dialog| dialog.stays == Some(stays))
+        {
+            self.workspace_close = None;
+            self.leave(true, cx);
+            return;
+        }
+        self.show_close_dialog(
+            CloseDialog {
+                target: CloseTarget::Quit,
+                seen: AtStake::default(),
+                stays: Some(stays),
+                body: stays.sentence().to_owned(),
+                names: Vec::new(),
+                confirm_focused: false,
+                presses: PressGuard::new(Instant::now()),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_close_dialog(
         &mut self,
-        apps: Option<Apps>,
+        dialog: CloseDialog,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match apps {
-            // A daemon this app hosts ends with it, whoever else is connected.
-            Some(apps) if apps.others == 0 || self.daemon.hosts_daemon() => {
-                let terminals = self.terminals_ending(CloseTarget::Quit, &apps.panes);
-                self.sample_for_close(
-                    CloseTarget::Quit,
-                    terminals,
-                    Some(apps.daemon_pid),
-                    &apps.panes,
-                    window,
-                    cx,
-                );
-            }
-            // Another app shows these terminals, or the daemon cannot say: nothing ends.
-            _ => self.leave(false, cx),
-        }
+        self.close_transient_overlays(cx);
+        self.confirmation_scroll = ScrollHandle::new();
+        self.workspace_close = Some(dialog);
+        self.sync_focus(window, cx);
     }
 
     fn sample_for_close(
@@ -275,20 +350,30 @@ impl WorkspaceView {
             .copied()
             .map(PaneTarget::from)
             .collect();
-        let read = cx
-            .background_executor()
-            .spawn(async move { ResourceSampler::new().sample(daemon_pid, &targets).panes });
+        let read = cx.background_executor().spawn(async move {
+            let jobs: Vec<(PaneId, String)> = targets
+                .iter()
+                .filter_map(|target| {
+                    let name = termoth_pty::background_job(target.shell_pid?)?;
+                    Some((target.pane_id, name))
+                })
+                .collect();
+            let panes = ResourceSampler::new().sample(daemon_pid, &targets).panes;
+            (panes, jobs)
+        });
         let sample = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            let sample = read.await;
+            let (sample, jobs) = read.await;
             // A closed window has nothing to close.
             let _ = this.update_in(cx, |view, window, cx| {
-                view.watch_awaited_dialog(|view| view.finish_close_check(&sample, window, cx));
+                view.watch_awaited_dialog(|view| {
+                    view.finish_close_check(&sample, &jobs, window, cx)
+                });
             });
         });
         let limit = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             cx.background_executor().timer(SAMPLE_WAIT).await;
             let _ = this.update_in(cx, |view, window, cx| {
-                view.watch_awaited_dialog(|view| view.finish_close_check(&[], window, cx));
+                view.watch_awaited_dialog(|view| view.finish_close_check(&[], &[], window, cx));
             });
         });
         self.workspace_close_check = Some(CloseCheck {
@@ -303,6 +388,7 @@ impl WorkspaceView {
     fn finish_close_check(
         &mut self,
         sample: &[PaneResourceUsage],
+        jobs: &[(PaneId, String)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -310,7 +396,7 @@ impl WorkspaceView {
             return;
         };
         cx.notify();
-        let now = self.at_stake(check.target, &check.terminals, sample, cx);
+        let now = self.at_stake(check.target, &check.terminals, sample, jobs, cx);
         let ask = match self.workspace_close.as_ref() {
             Some(dialog) => now.has_more_than(&dialog.seen),
             None => self.ask_before_closing() == AskBeforeClosing::Always || !now.is_empty(),
@@ -415,20 +501,19 @@ impl WorkspaceView {
         };
         body.push_str(target.consequence());
         if !seen.approvals.is_empty() {
-            body.push_str(" Pending approvals are denied.");
+            body.push_str(" No waiting approval is approved.");
         }
         let names = self.names_at_stake(target, &seen);
-        self.close_transient_overlays(cx);
-        self.confirmation_scroll = ScrollHandle::new();
-        self.workspace_close = Some(CloseDialog {
+        let dialog = CloseDialog {
             target,
+            seen,
+            stays: None,
             body,
             names,
-            seen,
             confirm_focused: false,
             presses: PressGuard::new(Instant::now()),
-        });
-        self.sync_focus(window, cx);
+        };
+        self.show_close_dialog(dialog, window, cx);
     }
 
     /// Drops the confirmation, and the read behind it, of something that is gone.
@@ -506,7 +591,7 @@ impl WorkspaceView {
             after: None,
             confirm: dialog.target.confirm().into(),
             confirm_enabled: true,
-            destructive: true,
+            destructive: dialog.stays.is_none(),
             roomy: false,
         };
         let actions = DaemonRestartActions {

@@ -15,6 +15,8 @@ pub(super) struct PaneFacts<'a> {
     /// The foreground process and the size of the process tree, read for this decision; `None`
     /// when they could not be read.
     pub(super) sample: Option<(Option<&'a str>, usize)>,
+    /// The name of a job that runs behind the shell's prompt, where the OS tells.
+    pub(super) job: Option<&'a str>,
     /// The shell has marked the end of a command before.
     pub(super) marks_commands: bool,
     /// The terminal takes bracketed paste: a line editor waits for input.
@@ -43,6 +45,12 @@ fn running(facts: &PaneFacts<'_>) -> Option<(Running, Option<String>)> {
     }
     if facts.untouched {
         return None;
+    }
+    if let Some(job) = facts.job {
+        let name = name
+            .filter(|name| !is_shell_or_wrapper(name))
+            .unwrap_or(job);
+        return Some((Running::Program, Some(name.to_owned())));
     }
     let (Some(name), Some((_, processes @ 1..))) = (name, facts.sample) else {
         return Some((Running::Unknown, None));
@@ -94,13 +102,15 @@ impl AtStake {
     }
 
     /// Whether something is at stake that was not when the person was shown `seen`. Programs are
-    /// not told apart by name, which changes all through a build.
+    /// not told apart by name, which changes all through a build. A terminal that could not be
+    /// read this time is nothing new: nobody is asked twice for the same thing.
     pub(super) fn has_more_than(&self, seen: &Self) -> bool {
         !self.approvals.is_subset(&seen.approvals)
             || self.running.iter().any(|(pane, &(what, _))| {
-                seen.running
+                what > seen
+                    .running
                     .get(pane)
-                    .is_none_or(|&(before, _)| what > before)
+                    .map_or(Running::Unknown, |&(before, _)| before)
             })
     }
 
@@ -150,6 +160,7 @@ mod tests {
             status: Some(status),
             untouched: false,
             sample,
+            job: None,
             marks_commands: false,
             line_editor: false,
             session: false,
@@ -158,6 +169,12 @@ mod tests {
         let with_child = Some((Some("bash"), 2));
         let idle = pane(1, PaneStatus::Idle, Some((Some("zsh"), 2)));
         assert!(AtStake::of([idle], []).is_empty());
+        // A job behind the prompt is not a helper of the idle shell.
+        let job = PaneFacts {
+            job: Some("bash"),
+            ..idle
+        };
+        assert!(!AtStake::of([job], []).is_empty());
         // After `exec zsh` the end mark never comes: the new shell waits in its line editor.
         let replaced = PaneFacts {
             marks_commands: true,
@@ -199,5 +216,7 @@ mod tests {
         assert!(agent.has_more_than(&unread));
         assert!(agent.has_more_than(&program));
         assert!(!unread.has_more_than(&program));
+        // A second read that fails does not ask about the idle shells again.
+        assert!(!unread.has_more_than(&AtStake::of([idle], [])));
     }
 }

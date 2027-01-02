@@ -3298,8 +3298,13 @@ impl WorkspaceView {
         self.dismiss_on_connection_change(cx);
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
+        let quitting = self.is_quit_pending();
         let close = self.workspace_close.take();
         self.workspace_close_check = None;
+        if quitting {
+            // A quit is not lost with the connection: it asks again, or goes on without one.
+            cx.defer_in(window, Self::quit_from_window);
+        }
         if self.daemon_restart_dialog.take().is_some()
             || forget.is_some()
             || app_restart.is_some()
