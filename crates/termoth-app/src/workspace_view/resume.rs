@@ -505,11 +505,7 @@ impl WorkspaceView {
     pub(super) fn write_sessions(&self, snapshot: &mut PersistedUiState, cx: &App) {
         let shared = self.shared.read(cx);
         // The snapshot lists workspaces and tabs in the tree's order.
-        for (saved, project) in snapshot
-            .workspaces
-            .iter_mut()
-            .zip(self.win.workspace.projects())
-        {
+        for (saved, project) in snapshot.workspaces.iter_mut().zip(self.tree(cx).projects()) {
             for tab in &mut saved.tabs {
                 for &pane in &tab.pane_ids {
                     if let Some(session) = shared.resume.memory.record(PaneId(pane)) {
@@ -546,8 +542,8 @@ impl WorkspaceView {
     /// Saves the layout when the shown tab or a folder changed: neither has an event of its own.
     fn save_moved_layout(&mut self, cx: &mut App) {
         let mut hasher = DefaultHasher::new();
-        self.win.workspace.active_project_id().hash(&mut hasher);
-        for project in self.win.workspace.projects() {
+        self.tree(cx).active_project_id().hash(&mut hasher);
+        for project in self.tree(cx).projects() {
             project.active_tab.hash(&mut hasher);
             for pane in project.tabs.iter().flat_map(|tab| tab.root.pane_ids()) {
                 let cwd = self
@@ -579,12 +575,7 @@ impl WorkspaceView {
         cx: &mut App,
     ) {
         if tabs.iter().any(|tab| tab.selected)
-            && let Some(shown) = self
-                .win
-                .workspace
-                .projects()
-                .iter()
-                .find(|p| p.id == project)
+            && let Some(shown) = self.tree(cx).projects().iter().find(|p| p.id == project)
         {
             self.win
                 .resume
@@ -598,7 +589,7 @@ impl WorkspaceView {
     }
 
     /// A workspace with tabs still to appear stays when its last open tab closes.
-    fn keep_waiting_workspaces(&mut self, cx: &App) {
+    fn keep_waiting_workspaces(&mut self, cx: &mut App) {
         let waiting: HashSet<ProjectId> = self
             .shared
             .read(cx)
@@ -606,9 +597,9 @@ impl WorkspaceView {
             .waiting()
             .map(|tab| tab.project)
             .collect();
-        self.win
-            .workspace
-            .keep_when_empty(|project| waiting.contains(&project));
+        self.edit_tree(cx, |tree| {
+            tree.keep_when_empty(|project| waiting.contains(&project))
+        });
     }
 
     /// For a window that follows: asks for the turn and then for the terminals. The answer comes
@@ -666,7 +657,8 @@ impl WorkspaceView {
         cx: &mut App,
     ) {
         let mut saved = file.workspaces;
-        let projects = self.win.workspace.projects();
+        let tree = self.tree(cx);
+        let projects = tree.projects();
         let own: Vec<(&str, &Path)> = projects
             .iter()
             .map(|project| (project.name.as_str(), project.root_path.as_path()))
@@ -677,7 +669,7 @@ impl WorkspaceView {
             let Some(workspace) = at.and_then(|at| saved.get_mut(at)).map(std::mem::take) else {
                 continue;
             };
-            let in_tree = |pane| self.win.workspace.contains_pane(pane);
+            let in_tree = |pane| tree.contains_pane(pane);
             let tabs = self
                 .shared
                 .read(cx)
@@ -777,7 +769,8 @@ impl WorkspaceView {
     /// The waiting tab to open next: a half open one, then what the person is looking at.
     fn next_recall(&self, cx: &App) -> Option<usize> {
         let shared = self.shared.read(cx);
-        let projects = self.win.workspace.projects();
+        let tree = self.tree(cx);
+        let projects = tree.projects();
         let shown: usize = projects
             .iter()
             .flat_map(|project| &project.tabs)
@@ -785,7 +778,7 @@ impl WorkspaceView {
             .sum();
         let open = shown + shared.resume.shells.len();
         let room = DEFAULT_MAX_PANES.saturating_sub(PANES_LEFT_FREE + open);
-        let active = self.win.workspace.active_project_id();
+        let active = self.tree(cx).active_project_id();
         shared
             .resume
             .pending
@@ -842,8 +835,7 @@ impl WorkspaceView {
             return;
         };
         let root = self
-            .win
-            .workspace
+            .tree(cx)
             .projects()
             .iter()
             .find(|project| project.id == pending.project)
@@ -887,13 +879,13 @@ impl WorkspaceView {
             shared.resume.lists_after = Some(Instant::now());
             shared.resume.spawning.take()
         });
-        if self.win.workspace.contains_pane(pane_id) {
+        if self.tree(cx).contains_pane(pane_id) {
             // The same tag was asked for before: this terminal got its tab meanwhile.
             if let Some((serial, old)) = asked {
                 if let Some(title) = self.shared.update(cx, |shared, _| {
                     shared.resume.already_in_a_tab(serial, old, pane_id)
                 }) {
-                    let _ = self.win.workspace.rename_pane(pane_id, Some(title));
+                    let _ = self.edit_tree(cx, |tree| tree.rename_pane(pane_id, Some(title)));
                 }
                 self.shared.update(cx, |shared, _| {
                     shared.show_offers();
@@ -935,7 +927,7 @@ impl WorkspaceView {
         live: &HashMap<PaneId, PaneSummary>,
         cx: &mut App,
     ) -> BTreeSet<PaneId> {
-        let tree = &self.win.workspace;
+        let tree = &self.tree(cx);
         let free = |pane: PaneId| {
             live.get(&pane)
                 .is_some_and(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
@@ -1002,7 +994,7 @@ impl WorkspaceView {
                 continue;
             };
             let pane = PaneId(pane);
-            if self.win.workspace.contains_pane(pane) {
+            if self.tree(cx).contains_pane(pane) {
                 continue;
             }
             ids.insert(*old, pane);
@@ -1033,24 +1025,28 @@ impl WorkspaceView {
             cx,
         );
         let stood_in = self
-            .win
-            .workspace
+            .tree(cx)
             .projects()
             .iter()
             .find(|p| p.id == project)
             .map(|p| p.active_tab)
             .filter(|shown| self.win.resume.standing_in.get(&project) == Some(shown));
-        let held = Selection::held(&self.win.workspace);
-        let prev_pane = self.win.workspace.active_pane();
+        let held = Selection::held(&self.tree(cx));
+        let prev_pane = self.tree(cx).active_pane();
         let added = split_of(&pending.tab, &ids).is_some_and(|root| {
-            add_split_tab(&mut self.win.workspace, project, tab_id, title, &root).is_ok()
+            self.edit_tree(cx, |tree| {
+                add_split_tab(tree, project, tab_id, title, &root)
+            })
+            .is_ok()
         });
         if !added {
             // Nothing is closed: the next list gives each of them a tab of its own.
             pending.release();
+            for pane in ids.values() {
+                let _ = self.edit_tree(cx, |tree| tree.close_pane(*pane));
+            }
             self.shared.update(cx, |shared, _| {
                 for pane in ids.values() {
-                    let _ = self.win.workspace.close_pane(*pane);
                     shared.panes.remove(pane);
                     shared.resume.fresh.remove(pane);
                 }
@@ -1067,10 +1063,10 @@ impl WorkspaceView {
             shared.resume.placed.extend(tab.asked.values())
         });
         if let Some(custom) = tab.custom_title.clone() {
-            let _ = self.win.workspace.rename_tab(tab_id, Some(custom));
+            let _ = self.edit_tree(cx, |tree| tree.rename_tab(tab_id, Some(custom)));
         }
         if tab.pinned {
-            let _ = self.win.workspace.toggle_pin_tab(tab_id);
+            let _ = self.edit_tree(cx, |tree| tree.toggle_pin_tab(tab_id));
         }
         if let Some(position) = tab.position {
             // Saved places count the tabs still to be opened, which are not there yet.
@@ -1082,23 +1078,22 @@ impl WorkspaceView {
                 .filter(|other| other.project == project)
                 .filter(|other| other.tab.position.is_some_and(|other| other < position))
                 .count();
-            let _ =
-                self.win
-                    .workspace
-                    .reorder_tab(tab_id, project, position - missing.min(position));
+            let _ = self.edit_tree(cx, |tree| {
+                tree.reorder_tab(tab_id, project, position - missing.min(position))
+            });
         }
         if let Some(held) = held {
-            held.restore(&mut self.win.workspace);
+            self.edit_tree(cx, |tree| held.restore(tree));
         }
-        let active = self.win.workspace.active_project_id();
+        let active = self.tree(cx).active_project_id();
         if let Some(shown) = stood_in {
             if tab.selected {
                 self.win.resume.standing_in.remove(&project);
                 if active != Some(project) || self.win.presses == self.win.resume.presses {
-                    let _ = self.win.workspace.select_tab(project, tab_id);
+                    let _ = self.edit_tree(cx, |tree| tree.select_tab(project, tab_id));
                 }
                 if let Some(active) = active {
-                    let _ = self.win.workspace.select_project(active);
+                    let _ = self.edit_tree(cx, |tree| tree.select_project(active));
                 }
             } else if shown == TabId(0) {
                 // The first tab of a workspace that had none.
@@ -1107,7 +1102,7 @@ impl WorkspaceView {
         }
         for (old, &pane) in &ids {
             if let Some(title) = tab.pane_titles.get(old) {
-                let _ = self.win.workspace.rename_pane(pane, Some(title.clone()));
+                let _ = self.edit_tree(cx, |tree| tree.rename_pane(pane, Some(title.clone())));
             }
             if let Some(session) = tab.sessions.get(old) {
                 self.shared.update(cx, |shared, _| {
@@ -1122,8 +1117,7 @@ impl WorkspaceView {
         }
         self.shared.update(cx, |shared, _| shared.show_offers());
         if self
-            .win
-            .workspace
+            .tree(cx)
             .active_tab()
             .is_some_and(|tab| tab.id == tab_id)
         {
@@ -1139,9 +1133,8 @@ impl WorkspaceView {
     /// ended. For one never shown a fresh shell takes its place, once: if that one ends the same
     /// way, the place stays as ended.
     pub(super) fn replace_gone(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        let Some(project) = self
-            .win
-            .workspace
+        let tree = self.tree(cx);
+        let Some(project) = tree
             .projects()
             .iter()
             .find(|p| p.tabs.iter().any(|tab| tab.root.contains_pane(pane_id)))
@@ -1205,15 +1198,18 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.win.workspace.contains_pane(dead) {
+        if !self.tree(cx).contains_pane(dead) {
             // The person closed it meanwhile.
             self.shared.read(cx).daemon.close_pane(pane_id, false);
             return;
         }
         // A list of terminals may have been faster and given it a tab.
-        let _ = self.win.workspace.close_pane(pane_id);
-        let prev_pane = self.win.workspace.active_pane();
-        if self.win.workspace.replace_pane(dead, pane_id).is_err() {
+        let _ = self.edit_tree(cx, |tree| tree.close_pane(pane_id));
+        let prev_pane = self.tree(cx).active_pane();
+        if self
+            .edit_tree(cx, |tree| tree.replace_pane(dead, pane_id))
+            .is_err()
+        {
             self.shared.read(cx).daemon.list_panes();
             return;
         }
@@ -1242,7 +1238,7 @@ impl WorkspaceView {
             });
         }
         self.refresh_tab_metadata_for_pane(pane_id, cx);
-        self.prune_stale_overlays();
+        self.prune_stale_overlays(cx);
         self.shared
             .read(cx)
             .daemon
@@ -1307,8 +1303,7 @@ impl WorkspaceView {
 
     /// Terminals "Resume all" goes through, in the order the sidebar shows them.
     pub(super) fn resumable_panes(&self, cx: &App) -> Vec<PaneId> {
-        self.win
-            .workspace
+        self.tree(cx)
             .projects()
             .iter()
             .flat_map(|project| &project.tabs)
@@ -1356,7 +1351,7 @@ impl WorkspaceView {
                 ResumeButton::None,
             ),
             Some(Offer::Elsewhere(there))
-                if there != pane_id && self.win.workspace.contains_pane(there) =>
+                if there != pane_id && self.tree(cx).contains_pane(there) =>
             {
                 (
                     "is open in another terminal".to_owned(),
@@ -1420,10 +1415,11 @@ impl WorkspaceView {
             .daemon
             .resume_mthop_session(request, size)
         {
+            let asked = self.person_at(cx);
             self.shared.update(cx, |shared, _| {
                 shared.peer_resume = Some(PendingResume {
                     key: request.key,
-                    asked: self.person_at(),
+                    asked,
                     slot: Some(pane_id),
                 })
             });
@@ -1468,7 +1464,7 @@ impl WorkspaceView {
     pub(super) fn sync_resume_commands(&mut self, cx: &mut App) {
         self.save_moved_layout(cx);
         let resumable = self.resumable_panes(cx);
-        let active = self.win.workspace.active_pane();
+        let active = self.tree(cx).active_pane();
         self.win.palette.offer_resume_here =
             active.is_some_and(|pane| self.request_for(pane, cx).is_some());
         self.win.palette.offer_resume_all = resumable.len() >= 2;
@@ -1560,13 +1556,12 @@ impl WorkspaceView {
             ResumedPane::Listed(summary) => Some(summary.clone()),
             _ => None,
         };
-        let now = self.person_at();
+        let now = self.person_at(cx);
         let follow = resume_takes_focus(pending.asked, now, self.has_modal_or_inline_focus());
         // A list of terminals may have been faster and given it a tab. One the person has named,
         // pinned or split stays, and is gone to instead.
         let arranged = self
-            .win
-            .workspace
+            .tree(cx)
             .projects()
             .iter()
             .flat_map(|project| &project.tabs)
@@ -1580,21 +1575,24 @@ impl WorkspaceView {
         if untouched
             && !arranged
             && summary.is_some()
-            && self.win.workspace.active_pane() != Some(new_pane)
+            && self.tree(cx).active_pane() != Some(new_pane)
         {
-            let _ = self.win.workspace.close_pane(new_pane);
+            let _ = self.edit_tree(cx, |tree| tree.close_pane(new_pane));
         }
         let replaced = match summary {
             Some(summary)
-                if untouched && self.win.workspace.replace_pane(slot, new_pane).is_ok() =>
+                if untouched
+                    && self
+                        .edit_tree(cx, |tree| tree.replace_pane(slot, new_pane))
+                        .is_ok() =>
             {
                 self.forget_replaced(slot, window, cx);
                 self.shared.read(cx).daemon.close_pane(slot, false);
-                if !follow && self.win.workspace.active_pane() == Some(new_pane) {
+                if !follow && self.tree(cx).active_pane() == Some(new_pane) {
                     // What the person types next was not meant for the agent.
                     self.win.keyless_pane = Some(new_pane);
                 }
-                let keep = Selection::held(&self.win.workspace);
+                let keep = Selection::held(&self.tree(cx));
                 self.sync_panes(vec![summary], keep, false, window, cx);
                 self.shared.read(cx).daemon.list_pane_pids();
                 true
@@ -1604,7 +1602,7 @@ impl WorkspaceView {
         if !replaced {
             self.show_resumed(pending.asked, new_pane, pane, window, cx);
         }
-        if self.win.workspace.contains_pane(new_pane) {
+        if self.tree(cx).contains_pane(new_pane) {
             self.shared
                 .update(cx, |shared, _| shared.resume.memory.forget(slot));
             if let Some(session) = session {

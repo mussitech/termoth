@@ -17,8 +17,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.win.workspace.select_pane(pane_id);
-        let Some(tab_id) = self.win.workspace.active_tab().map(|tab| tab.id) else {
+        let _ = self.edit_tree(cx, |tree| tree.select_pane(pane_id));
+        let Some(tab_id) = self.tree(cx).active_tab().map(|tab| tab.id) else {
             return;
         };
         let has_selection = self

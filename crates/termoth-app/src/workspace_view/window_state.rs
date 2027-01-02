@@ -1,4 +1,4 @@
-//! What belongs to one window: its tree and focus, overlays and dialogs, drag, panels, scrolls,
+//! What belongs to one window: its focus, overlays and dialogs, drag, panels, scrolls,
 //! footer notices and its copy of the choices it shows.
 
 use std::cell::Cell;
@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use gpui::{AnyWindowHandle, FocusHandle, ScrollHandle, SharedString, Subscription, Task};
 use termoth_protocol::PaneId;
-use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
+use termoth_ui::layout::{ProjectId, TabId};
 
 use super::canvas_binding::CanvasBinding;
 use super::deny_field::DenyField;
@@ -45,7 +45,6 @@ pub(super) struct WindowState {
     pub(super) focus_handle: FocusHandle,
     /// Where a click on a notification comes, once the window is drawn.
     pub(super) handle: Option<AnyWindowHandle>,
-    pub(super) workspace: WorkspaceTree,
     /// This window's hold on the terminals it shows.
     pub(super) canvases: HashMap<PaneId, CanvasBinding>,
     pub(super) control_plane: ControlPlaneView,

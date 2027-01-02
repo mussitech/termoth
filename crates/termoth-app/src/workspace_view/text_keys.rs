@@ -89,7 +89,7 @@ impl WorkspaceView {
             && !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
             && !self.has_overlay()
             && window.is_window_active()
-            && self.win.workspace.active_pane() == Some(pane_id)
+            && self.tree(cx).active_pane() == Some(pane_id)
         {
             let size = size_text(text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -149,7 +149,7 @@ impl WorkspaceView {
     /// `Cmd+K` (`Ctrl+Shift+K`): the daemon forgets the pane's history and the screen above the
     /// cursor. A full-screen program is left as it is.
     pub(super) fn action_clear(&mut self, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.win.workspace.active_pane() else {
+        let Some(pane_id) = self.tree(cx).active_pane() else {
             return;
         };
         if !matches!(
@@ -174,8 +174,7 @@ impl WorkspaceView {
 
     pub(super) fn action_select_all(&mut self, cx: &mut Context<Self>) {
         let canvas = self
-            .win
-            .workspace
+            .tree(cx)
             .active_pane()
             .and_then(|pane_id| self.shared.read(cx).panes.get(&pane_id))
             .map(|entry| entry.canvas.clone());
