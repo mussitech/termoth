@@ -415,3 +415,10 @@ fn inline_approval_filter_excludes_read_only_and_zero_digest_asks() {
         .collect();
     assert_eq!(filtered_ids, vec!["p0-valid", "p1-valid"]);
 }
+
+#[test]
+fn no_page_fade_over_an_open_exact_command() {
+    assert!(fades_page(AgentsPage::Overview, [false].into_iter()));
+    assert!(!fades_page(AgentsPage::Overview, [false, true].into_iter()));
+    assert!(fades_page(AgentsPage::Activity, [true].into_iter()));
+}

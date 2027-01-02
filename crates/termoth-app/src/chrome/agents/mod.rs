@@ -111,6 +111,12 @@ pub fn hides_peer_filter(region: f32, peers: usize) -> bool {
     region < RAIL_BELOW_PX && peers == 0
 }
 
+/// Whether the page fades its edges. Not over an open exact command: its last line may be the
+/// dangerous one, and the block says how much of it is shown.
+fn fades_page(page: AgentsPage, mut cards_open: impl Iterator<Item = bool>) -> bool {
+    page != AgentsPage::Overview || !cards_open.any(|open| open)
+}
+
 /// Renders Agents inside the main workspace region, between the command header and the status
 /// footer.
 #[must_use]
@@ -197,7 +203,13 @@ pub fn render_agent_view(
                 .flex_1()
                 .min_h(px(0.0))
                 .child(scroll)
-                .child(scroll_fade(page_scroll, theme.colors.noite, px(0.0))),
+                .children(
+                    fades_page(
+                        model.page,
+                        model.inline_approvals.iter().map(|ask| ask.expanded),
+                    )
+                    .then(|| scroll_fade(page_scroll, theme.colors.noite, px(0.0))),
+                ),
         )
         .children(decision_bar)
         .child(composer_bar::composer_bar(theme, model, column, actions));

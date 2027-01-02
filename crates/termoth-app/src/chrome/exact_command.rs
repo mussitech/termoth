@@ -137,7 +137,7 @@ impl BlockStyle {
             .w_full()
             .flex_shrink_0()
             .font(self.caption.clone())
-            .text_size(px(10.5))
+            .text_size(px(CAPTION_PX))
             .line_height(px(STATUS_LINE_PX))
             .text_color(color)
             .child(text)
@@ -240,8 +240,28 @@ fn footer_height(window: &Window) -> f32 {
     snapped(window, GAP_PX) + snapped(window, STATUS_LINE_PX)
 }
 
+const CAPTION_PX: f32 = 10.5;
+const SECRETS_WARNING: &str = "NOT REDACTED, MAY SHOW SECRETS";
+
+/// The header over the command: one line, or two where one would cut the warning.
+fn header(lines: &ExactLines, style: &BlockStyle, width: Pixels, window: &Window) -> Vec<String> {
+    let command = format!("EXACT COMMAND · {}", lines.lines_label());
+    let one = format!("{SECRETS_WARNING} · {command}");
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(&style.font);
+    let wide: f32 = one
+        .chars()
+        .map(|ch| f32::from(text_system.layout_width(font_id, px(CAPTION_PX), ch)))
+        .sum();
+    if wide <= f32::from(width) - SIDES_PX {
+        vec![one]
+    } else {
+        vec![SECRETS_WARNING.to_owned(), command]
+    }
+}
+
 /// The frame and the lines above the command.
-fn chrome_height(lines: &ExactLines, window: &Window) -> f32 {
+fn chrome_height(lines: &ExactLines, style: &BlockStyle, width: Pixels, window: &Window) -> f32 {
     let notice = if lines.missing_notice().is_some() {
         snapped(window, 2.0 * STATUS_LINE_PX)
     } else {
@@ -249,7 +269,8 @@ fn chrome_height(lines: &ExactLines, window: &Window) -> f32 {
     };
     // A short window says what is out of view once, under the rows.
     let short = short_window(f32::from(window.viewport_size().height));
-    let status_lines = if short { 1.0 } else { 2.0 };
+    let scroll_status = if short { 0.0 } else { 1.0 };
+    let status_lines = header(lines, style, width, window).len() as f32 + scroll_status;
     frame_height(window) + notice + status_lines * snapped(window, STATUS_LINE_PX)
 }
 
@@ -282,7 +303,7 @@ fn block_height(
     let (wanted, least) = match content {
         ExactContent::Ready(lines) => {
             let rows = wrapped_rows(lines, surface, style, width, window);
-            let chrome = chrome_height(lines, window);
+            let chrome = chrome_height(lines, style, width, window);
             let footer = if rows.len() > 1 {
                 footer_height(window)
             } else {
@@ -393,7 +414,7 @@ impl Element for ExactBlock {
         };
         let rows = wrapped_rows(lines, self.surface, &style, bounds.size.width, window);
         let row_height = f32::from(style.row_height);
-        let chrome = chrome_height(lines, window);
+        let chrome = chrome_height(lines, &style, bounds.size.width, window);
         let body = f32::from(bounds.size.height) - chrome;
         // `body` is whole device pixels but for float error, which half of one absorbs.
         let slack = 0.5 / window.scale_factor();
@@ -513,10 +534,15 @@ impl Element for ExactBlock {
             }
         };
 
-        let label = format!(
-            "NOT REDACTED, MAY SHOW SECRETS · EXACT COMMAND · {}",
-            lines.lines_label()
-        );
+        let header = header(lines, &style, bounds.size.width, window)
+            .into_iter()
+            .map(|line| {
+                style
+                    .status(line.into(), style.warning)
+                    .font(style.font.clone())
+                    .h(status_height)
+                    .truncate()
+            });
         let lines = Rc::clone(lines);
         let row_style = style.clone();
         let list = uniform_list(self.id.clone(), count, move |range, _, _| {
@@ -534,12 +560,7 @@ impl Element for ExactBlock {
 
         let short = short_window(f32::from(window.viewport_size().height));
         let mut block = block
-            .child(
-                style
-                    .status(label.into(), style.dim)
-                    .h(status_height)
-                    .truncate(),
-            )
+            .children(header)
             .children((!short).then(scroll_status))
             .child(div().h(px(GAP_PX)).flex_shrink_0())
             .child(list);
