@@ -54,7 +54,7 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | Agent View | `⌘⇧V` | `Ctrl+Alt+Shift+V` |
 | Command palette | `⌘⇧P` | `Ctrl+Shift+P` |
 | Clear screen and history | `⌘K` | `Ctrl+Shift+K` |
-| Select all on screen | `⌘A` | `Ctrl+Shift+A` |
+| Select all, history included | `⌘A` | `Ctrl+Shift+A` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
 | Next tab waiting for you | `⌘⇧U` | `Ctrl+Alt+Shift+U` |
 | Hook Inspector | `⌘⇧H` | `Ctrl+Alt+Shift+H` |

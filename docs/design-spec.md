@@ -198,20 +198,20 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 
 ### Paste warning
 
-- A paste of several lines, or with control characters, asks once when the program did not ask for bracketed paste: a confirmation card (Cancel focused) with the text, hidden characters written as `[U+001B]`, at most 20 lines of 160 characters, and a count of what is left out. Nothing else asks, and text sent by automation never meets it.
+- A paste with control characters (other than tab and line breaks), or of several lines while the program did not ask for bracketed paste, asks once: a confirmation card (Cancel focused) with the text, hidden characters written as `[U+001B]`, at most 20 lines of 160 characters, and a count of what is left out. What is sent, asked or not, never holds those control characters, and without bracketed paste a `\r\n` is one Enter. Nothing else asks, and text sent by automation never meets it. Paste and drop reach the terminal also while the find bar is open; when they cannot, the footer says why.
 - `Warn before pasting several lines` (on by default) turns the whole question off.
 
 ### Selecting
 
-- Drag selects, `Option`/`Alt` drag selects a rectangle, `Shift`+click extends, and `Shift`+drag selects over a program that takes the mouse. Select all takes what is on screen.
-- Clear (`⌘K`, `Ctrl+Shift+K`) forgets the history and the screen above the cursor's line. It does nothing to a full-screen program.
-- A program may put text on the clipboard (OSC 52, at most 256 KiB), only from the focused pane of the active window. `Programs may write the clipboard` turns it off; it is on by default. No program can read the clipboard.
+- Drag selects, `Option`/`Alt` drag selects a rectangle, `Shift`+click extends, and `Shift`+drag selects over a program that takes the mouse. Select all takes the whole history and the screen (only the screen of a full-screen program): it shows on whatever is scrolled into view, and a key, a click or another selection ends it. Copying it reads the text from the daemon, at most the newest 4 MiB, and the footer says when older lines were left out.
+- Clear (`⌘K`, `Ctrl+Shift+K`) forgets the history and the screen above the cursor's line, or above the waiting prompt when the shell marks it (OSC 133). Under a scroll region only the history goes. It does nothing to a full-screen program.
+- A program may put text on the clipboard (OSC 52, at most 256 KiB), only from the focused pane of the active window, and only its latest write, a few times a second at most. The footer names the pane and the size, never the text. `Programs may write the clipboard` turns it off; it is on by default. No program can read the clipboard, and OSC 5522 is refused.
 - `Copy on select` (off by default) copies when the selection is let go.
 - A right click on a terminal whose program does not take the mouse opens its menu: Copy, Paste, Select All, Clear, Search, Split Right, Split Down, Close Pane.
 
 ### Files dropped on a terminal
 
-- Their paths are typed, quoted for the pane's shell (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`), each followed by a space. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
+- Their paths are typed, quoted for the shell in the pane's foreground (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`), else for the shell of Settings, and then a name with quotes, `$` and the like (and, outside Windows, a backslash) is left out, each followed by a space. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
 
 ## 6. Motion & Reduced Motion
 
