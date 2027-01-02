@@ -7,6 +7,7 @@ use gpui::{
     AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement, Styled,
     WeakEntity, Window, div,
 };
+use termoth_monitor::sanitize_process_name;
 use termoth_protocol::PaneId;
 use termoth_ui::SessionBadgeKind;
 
@@ -27,6 +28,15 @@ pub(super) fn target(
         })
         .child(canvas)
         .into_any_element()
+}
+
+/// Why files of a drop were not typed. The program's name is a file's name, so it is cleaned.
+pub(super) fn left_out_notice(left_out: usize, total: usize, program: Option<&str>) -> String {
+    let why = match program.and_then(sanitize_process_name) {
+        Some(name) => format!("cannot be typed safely for {name}, the program in front"),
+        None => "cannot be typed safely while the program in front is unknown".to_owned(),
+    };
+    format!("Drop left out {left_out} of {total} files: their names {why}.")
 }
 
 impl WorkspaceView {

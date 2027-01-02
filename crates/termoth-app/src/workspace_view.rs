@@ -4681,11 +4681,13 @@ impl WorkspaceView {
                     self.apply_clipboard_write(pane_id, text, window, cx);
                 }
             }
-            DaemonUiEvent::DropLeftOut { left_out, total } => {
+            DaemonUiEvent::DropLeftOut {
+                left_out,
+                total,
+                program,
+            } => {
                 self.notices.daemon_failed(DaemonNotice {
-                    text: format!(
-                        "Drop left out {left_out} of {total} files: their names cannot be typed safely here."
-                    ),
+                    text: path_drop::left_out_notice(left_out, total, program.as_deref()),
                     important: false,
                 });
                 cx.notify();

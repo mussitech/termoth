@@ -494,8 +494,13 @@ pub enum DaemonUiEvent {
         text: String,
         connection_generation: u64,
     },
-    /// Files of a drop whose names could not be typed safely.
-    DropLeftOut { left_out: usize, total: usize },
+    /// Files of a drop whose names could not be typed safely, and the program in front, if
+    /// known.
+    DropLeftOut {
+        left_out: usize,
+        total: usize,
+        program: Option<String>,
+    },
     /// Answers [`DaemonBridge::copy_pane_text`]: the text, and whether older text was left
     /// out. `Ok(None)` from a daemon too old to read it.
     PaneText {
@@ -709,7 +714,9 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("pane_id", pane_id)
                 .field("bytes", &text.len())
                 .finish(),
-            Self::DropLeftOut { left_out, total } => f
+            Self::DropLeftOut {
+                left_out, total, ..
+            } => f
                 .debug_struct("DropLeftOut")
                 .field("left_out", left_out)
                 .field("total", total)
@@ -3063,6 +3070,7 @@ async fn type_dropped(
         let _ = events.try_send(DaemonUiEvent::DropLeftOut {
             left_out,
             total: paths.len(),
+            program,
         });
     }
     let bytes = encode_paste_bytes(&line, bracketed);
