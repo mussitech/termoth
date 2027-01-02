@@ -1,5 +1,5 @@
-//! The view's side of [`crate::chrome::ask_dismiss`]. The state belongs to the window, so a
-//! result is kept when the asks list closes while a request runs.
+//! The view's side of [`crate::chrome::ask_dismiss`]. The request and its result outlive the
+//! asks list, so a result is kept when the list closes while a request runs.
 
 use std::rc::Rc;
 use std::time::Instant;

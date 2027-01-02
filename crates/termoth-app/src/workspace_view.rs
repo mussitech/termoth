@@ -4290,7 +4290,8 @@ impl WorkspaceView {
                     .daemon
                     .is_accepted_generation(connection_generation)
                 {
-                    self.recall_failed(cx);
+                    self.shared.resume.recall_failed();
+                    effects.push(WindowEffect::SpawnNextRecall);
                 }
             }
             DaemonUiEvent::PaneGone {
@@ -4333,9 +4334,7 @@ impl WorkspaceView {
                 }
                 let canvas = {
                     let Some(entry) = self.shared.panes.get_mut(&pane_id) else {
-                        if !self.win.workspace.contains_pane(pane_id) {
-                            self.shared.daemon.detach_pane(pane_id);
-                        }
+                        effects.push(WindowEffect::DetachUnplaced(pane_id));
                         return;
                     };
                     if entry.last_applied_seq.is_some_and(|prev| seq <= prev) {
@@ -4389,7 +4388,9 @@ impl WorkspaceView {
                 {
                     return;
                 }
+                let pane_id = update.pane_id;
                 self.apply_pane_status_update(update, cx);
+                effects.push(WindowEffect::PaneMetadata(pane_id));
             }
             DaemonUiEvent::PaneClosed {
                 pane_id,
@@ -4603,10 +4604,12 @@ impl WorkspaceView {
                 self.shared.mthop_questions.peers_read(read_ms);
                 self.shared.control_plane.mthop_accounts = accounts;
                 self.shared.control_plane.mthop_can_forget = can_forget;
+                if self.observe_sessions() {
+                    effects.push(WindowEffect::SessionsChanged);
+                }
                 // The card follows the sessions as soon as they are known.
                 effects.push(WindowEffect::SeeQuestions);
                 effects.push(WindowEffect::PeersRead);
-                self.observe_sessions();
             }
             DaemonUiEvent::MthopResumeSlow {
                 connection_generation,
@@ -5299,7 +5302,6 @@ impl WorkspaceView {
         if let Some(cwd) = new_cwd.as_deref() {
             self.watch_path(Path::new(cwd));
         }
-        self.refresh_tab_metadata_for_pane(pane_id);
     }
 
     fn effective_pane_status(&self, pane_id: PaneId) -> PaneStatus {

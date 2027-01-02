@@ -66,6 +66,13 @@ pub(super) enum WindowEffect {
     /// The daemon closed this terminal.
     DropPane(PaneId),
     ShowOutput(PaneId),
+    /// Output of a terminal with no runtime: one that has no place either is let go.
+    DetachUnplaced(PaneId),
+    /// What a terminal's tab shows.
+    PaneMetadata(PaneId),
+    /// Which terminal runs which session.
+    SessionsChanged,
+    SpawnNextRecall,
     FindAnswered {
         ticket: u64,
         reply: FindReply,
@@ -183,6 +190,14 @@ impl WorkspaceView {
             WindowEffect::ShowOutput(pane_id) => {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
+            WindowEffect::DetachUnplaced(pane_id) => {
+                if !self.win.workspace.contains_pane(pane_id) {
+                    self.shared.daemon.detach_pane(pane_id);
+                }
+            }
+            WindowEffect::PaneMetadata(pane_id) => self.refresh_tab_metadata_for_pane(pane_id),
+            WindowEffect::SessionsChanged => self.show_sessions(),
+            WindowEffect::SpawnNextRecall => self.spawn_next_recall(cx),
             WindowEffect::FindAnswered { ticket, reply } => self.find_answered(ticket, reply, cx),
             WindowEffect::AsksChanged { before, resolved } => {
                 if let Some(resolved) = resolved {

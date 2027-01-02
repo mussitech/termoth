@@ -411,6 +411,21 @@ impl ResumeState {
         self.relist
     }
 
+    /// A shell did not start: its tab waits for the next connection and the others go on.
+    pub(super) fn recall_failed(&mut self) {
+        if let Some((serial, _)) = self.spawning.take()
+            && let Some(index) = self
+                .pending
+                .iter()
+                .position(|pending| pending.serial == serial)
+            && let Some(pending) = self.pending.remove(index)
+        {
+            self.failed.push(pending);
+        }
+        // Only the answer may have been lost.
+        self.relist = true;
+    }
+
     pub(super) fn pane_closed(&mut self, closed: PaneId) {
         self.memory.forget(closed);
         if self.shells.remove(&closed).is_some() {
@@ -805,24 +820,6 @@ impl WorkspaceView {
         );
     }
 
-    /// A shell did not start: its tab waits for the next connection and the others go on.
-    pub(super) fn recall_failed(&mut self, cx: &mut Context<Self>) {
-        if let Some((serial, _)) = self.shared.resume.spawning.take()
-            && let Some(index) = self
-                .shared
-                .resume
-                .pending
-                .iter()
-                .position(|pending| pending.serial == serial)
-            && let Some(pending) = self.shared.resume.pending.remove(index)
-        {
-            self.shared.resume.failed.push(pending);
-        }
-        // Only the answer may have been lost.
-        self.shared.resume.relist = true;
-        self.spawn_next_recall(cx);
-    }
-
     /// Keeps an opened shell and, once its tab has them all, shows the tab.
     pub(super) fn place_recalled(
         &mut self,
@@ -1189,8 +1186,9 @@ impl WorkspaceView {
         self.shared.last_reported_sizes.remove(&pane_id);
     }
 
-    /// Learns from the latest peer list which terminal runs which session.
-    pub(super) fn observe_sessions(&mut self) {
+    /// Learns from the latest peer list which terminal runs which session. `true` when that
+    /// changed, for [`Self::show_sessions`].
+    pub(super) fn observe_sessions(&mut self) -> bool {
         let live: HashSet<PaneId> = self
             .shared
             .panes
@@ -1198,19 +1196,21 @@ impl WorkspaceView {
             .filter(|(_, entry)| !matches!(entry.status, PaneStatus::Exited { .. }))
             .map(|(pane, _)| *pane)
             .collect();
-        let changed = self.shared.resume.memory.observe(
+        self.shared.resume.memory.observe(
             &self.shared.control_plane.mthop_peers,
             &self.shared.control_plane.mthop_places,
             &live,
             Instant::now(),
-        );
-        if changed {
-            let panes: Vec<PaneId> = self.shared.panes.keys().copied().collect();
-            for pane in panes {
-                self.refresh_tab_metadata_for_pane(pane);
-            }
-            self.autosave_layout();
+        )
+    }
+
+    /// Names the tabs after the sessions as now known, and saves them.
+    pub(super) fn show_sessions(&mut self) {
+        let panes: Vec<PaneId> = self.shared.panes.keys().copied().collect();
+        for pane in panes {
+            self.refresh_tab_metadata_for_pane(pane);
         }
+        self.autosave_layout();
     }
 
     /// The session a terminal was resumed with, which names it while it runs.
