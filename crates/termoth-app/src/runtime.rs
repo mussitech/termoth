@@ -3019,6 +3019,7 @@ fn safe_remote_error_code(code: &str) -> &'static str {
         "unsupported" => "unsupported",
         "pane_not_found" => "pane_not_found",
         "pane_closed" => "pane_closed",
+        "pane_closing" => "pane_closing",
         _ => "unknown",
     }
 }
