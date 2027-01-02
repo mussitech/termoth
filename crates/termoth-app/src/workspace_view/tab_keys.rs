@@ -17,7 +17,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = match self.win.workspace.active_project() {
+        let index = match self.tree(cx).active_project() {
             Some(project) if number == LAST_TAB_KEY => project.tabs.len(),
             _ => number,
         };
@@ -58,7 +58,8 @@ impl WorkspaceView {
     }
 
     fn action_step_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.win.workspace.active_project() else {
+        let tree = self.tree(cx);
+        let Some(project) = tree.active_project() else {
             return;
         };
         let count = project.tabs.len();

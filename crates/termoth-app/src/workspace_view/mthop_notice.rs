@@ -158,7 +158,7 @@ impl WorkspaceView {
         };
         let painted = Painted {
             area,
-            pane: self.win.workspace.active_pane(),
+            pane: self.tree(cx).active_pane(),
             panes: self.visible_pane_bounds(cx).collect(),
         };
         if self.win.mthop_notice.painted.as_ref() != Some(&painted) {
@@ -255,8 +255,7 @@ impl WorkspaceView {
             return Hides::PaneHeader;
         }
         let line = self
-            .win
-            .workspace
+            .tree(cx)
             .active_pane()
             .and_then(|pane_id| self.shared.read(cx).panes.get(&pane_id))
             .and_then(|pane| pane.canvas.read(cx).cursor_line());
@@ -273,7 +272,7 @@ impl WorkspaceView {
             return None;
         }
         let area = self.win.find_bar.position.drawn_area()?;
-        let corner = match self.win.workspace.active_pane() {
+        let corner = match self.tree(cx).active_pane() {
             Some(pane_id) => {
                 let canvas = self.shared.read(cx).panes.get(&pane_id)?.canvas.read(cx);
                 canvas.painted_bounds()?.origin
@@ -293,7 +292,7 @@ impl WorkspaceView {
             .shared
             .read(cx)
             .panes
-            .get(&self.win.workspace.active_pane()?)?;
+            .get(&self.tree(cx).active_pane()?)?;
         let canvas = pane.canvas.read(cx);
         let area = canvas.chosen_match_area().0?;
         let origin = canvas.painted_bounds()?.origin;
@@ -305,7 +304,8 @@ impl WorkspaceView {
         &'a self,
         cx: &'a Context<Self>,
     ) -> impl Iterator<Item = (PaneId, Option<Bounds<Pixels>>)> + 'a {
-        let tab = self.win.workspace.active_tab();
+        let tree = self.tree(cx);
+        let tab = tree.active_tab();
         let zoomed = tab.and_then(|tab| tab.zoomed_pane);
         tab.map(|tab| tab.root.pane_ids())
             .unwrap_or_default()
@@ -357,7 +357,7 @@ impl WorkspaceView {
             .get(index)?
             .location
         {
-            MthopPeerLocation::InPane(pane_id) if self.win.workspace.contains_pane(pane_id) => {
+            MthopPeerLocation::InPane(pane_id) if self.tree(cx).contains_pane(pane_id) => {
                 Some(pane_id)
             }
             _ => None,

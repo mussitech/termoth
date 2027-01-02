@@ -107,8 +107,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let queue = self
-            .win
-            .workspace
+            .tree(cx)
             .projects()
             .iter()
             .filter(|project| project_id.is_none_or(|id| project.id == id))
@@ -122,9 +121,7 @@ impl WorkspaceView {
         // A pane Settings covers is not on screen, so it is not skipped.
         let on_screen = matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
             && !self.win.control_plane.settings_shown;
-        let current = on_screen
-            .then(|| self.win.workspace.active_pane())
-            .flatten();
+        let current = on_screen.then(|| self.tree(cx).active_pane()).flatten();
         if let Some(pane_id) = next_waiting(queue, current) {
             self.jump_to_waiting(pane_id, trigger, window, cx);
         }
@@ -140,7 +137,7 @@ impl WorkspaceView {
     ) {
         self.win.sidebar_reveal = self.win.sidebar_open.then_some(pane_id);
         // The keyboard goes to another pane, so the find bar cannot stay open.
-        if self.win.find_bar.open && self.win.workspace.active_pane() != Some(pane_id) {
+        if self.win.find_bar.open && self.tree(cx).active_pane() != Some(pane_id) {
             self.end_find(cx);
         }
         self.jump_to_pane(pane_id, trigger, window, cx);

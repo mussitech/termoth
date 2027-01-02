@@ -148,8 +148,7 @@ impl WorkspaceView {
         let chosen = match self.win.new_terminals.saved.choice.folder() {
             StartFolder::Focused => None,
             StartFolder::Workspace => self
-                .win
-                .workspace
+                .tree(cx)
                 .projects()
                 .iter()
                 .find(|candidate| Some(candidate.id) == project)

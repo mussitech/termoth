@@ -123,8 +123,7 @@ impl WorkspaceView {
     /// The terminals of a workspace.
     fn terminals_of(&self, project_id: ProjectId, cx: &App) -> Vec<Terminal> {
         let mut panes: Vec<Terminal> = self
-            .win
-            .workspace
+            .tree(cx)
             .projects()
             .iter()
             .filter(|project| project.id == project_id)
@@ -146,8 +145,7 @@ impl WorkspaceView {
         match target {
             CloseTarget::Pane(pane) | CloseTarget::Restart(pane) => vec![(pane, false)],
             CloseTarget::Tab(tab_id) => self
-                .win
-                .workspace
+                .tree(cx)
                 .projects()
                 .iter()
                 .flat_map(|project| project.tabs.iter())
@@ -158,8 +156,7 @@ impl WorkspaceView {
             CloseTarget::Workspace(project) => self.terminals_of(project, cx),
             CloseTarget::Quit => {
                 let mut all: Vec<Terminal> = self
-                    .win
-                    .workspace
+                    .tree(cx)
                     .projects()
                     .iter()
                     .flat_map(|project| self.terminals_of(project.id, cx))
@@ -451,8 +448,7 @@ impl WorkspaceView {
 
     /// The workspace of a terminal, as a person knows it.
     fn workspace_name_of(&self, pane: PaneId, cx: &App) -> Option<SharedString> {
-        self.win
-            .workspace
+        self.tree(cx)
             .projects()
             .iter()
             .find(|project| {
@@ -475,12 +471,7 @@ impl WorkspaceView {
         let mut seen = BTreeSet::new();
         let mut names = Vec::new();
         if let CloseTarget::Workspace(project) = target
-            && let Some(project) = self
-                .win
-                .workspace
-                .projects()
-                .iter()
-                .find(|p| p.id == project)
+            && let Some(project) = self.tree(cx).projects().iter().find(|p| p.id == project)
         {
             names.push(listed(shared.sanitize(&project.name), "", None));
         }
@@ -527,8 +518,7 @@ impl WorkspaceView {
     ) {
         let tabs = match target {
             CloseTarget::Workspace(project) => self
-                .win
-                .workspace
+                .tree(cx)
                 .projects()
                 .iter()
                 .find(|candidate| candidate.id == project)
@@ -559,8 +549,9 @@ impl WorkspaceView {
     }
 
     /// Drops the confirmation, and the read behind it, of something that is gone.
-    pub(super) fn prune_workspace_close(&mut self) {
-        let projects = self.win.workspace.projects();
+    pub(super) fn prune_workspace_close(&mut self, cx: &App) {
+        let tree = self.tree(cx);
+        let projects = tree.projects();
         let tabs = || projects.iter().flat_map(|project| project.tabs.iter());
         let gone = |target| match target {
             CloseTarget::Pane(pane) | CloseTarget::Restart(pane) => {

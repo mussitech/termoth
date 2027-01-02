@@ -163,21 +163,15 @@ fn take_event(
 
 /// Hands `effect` to the windows it is for.
 fn deliver(effect: WindowEffect, model: &Entity<AppModel>, windows: &[OpenWindow], cx: &mut App) {
-    let holder = |pane_id, cx: &App| {
-        windows
-            .iter()
-            .find(|open| open.view.read(cx).win.workspace.contains_pane(pane_id))
-            .map(|open| open.key)
-    };
     let mut left = Some(effect);
     for (index, open) in windows.iter().enumerate() {
         // Asked for each effect: an earlier one may have moved the pane.
         let taken = left.take_if(|effect| {
-            open.view.read(cx).wants(effect)
+            open.view.read(cx).wants(effect, cx)
                 && model
                     .read(cx)
                     .windows()
-                    .receives(open.key, effect.audience(), |pane_id| holder(pane_id, cx))
+                    .receives(open.key, effect.audience())
         });
         let Some(effect) = taken else {
             if left.is_none() {
