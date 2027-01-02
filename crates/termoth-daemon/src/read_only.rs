@@ -233,45 +233,47 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
             after_dashes = true;
             continue;
         }
-        let allowed = if after_dashes && word.starts_with('-') {
-            false
-        } else if options.counts.contains(&word) {
-            rest.next().is_some_and(|count| is_number(count))
-        } else if let Some(flags) = word.strip_prefix('-') {
-            options.words.contains(&word)
+        // After `--`, git reads `:` as pathspec magic, not as the start of a name.
+        let allowed =
+            if after_dashes && (word.starts_with('-') || reads.git && word.starts_with(':')) {
+                false
+            } else if options.counts.contains(&word) {
+                rest.next().is_some_and(|count| is_number(count))
+            } else if let Some(flags) = word.strip_prefix('-') {
+                options.words.contains(&word)
                 || !flags.is_empty() && flags.chars().all(|c| options.letters.contains(c))
                 // `head -20`, `git log -5`.
                 || !options.counts.is_empty() && is_number(flags)
-        } else if prints_objects
-            && !after_dashes
-            && !word.contains(':')
-            && (word.contains("..") || !names_a_commit(word))
-        {
-            match word.split_once("...").or_else(|| word.split_once("..")) {
-                // A range, where an end left out is `HEAD`. `..` alone is the folder above.
-                Some((from, to)) => {
-                    !(from.is_empty() && to.is_empty())
-                        && [from, to]
-                            .into_iter()
-                            .all(|end| end.is_empty() || is_commit(end, &mut reads.branches))
+            } else if prints_objects
+                && !after_dashes
+                && !word.contains(':')
+                && (word.contains("..") || !names_a_commit(word))
+            {
+                match word.split_once("...").or_else(|| word.split_once("..")) {
+                    // A range, where an end left out is `HEAD`. `..` alone is the folder above.
+                    Some((from, to)) => {
+                        !(from.is_empty() && to.is_empty())
+                            && [from, to]
+                                .into_iter()
+                                .all(|end| end.is_empty() || is_commit(end, &mut reads.branches))
+                    }
+                    None => is_commit(word, &mut reads.branches),
                 }
-                None => is_commit(word, &mut reads.branches),
-            }
-        } else {
-            match operands {
-                Operands::No => false,
-                Operands::Words => true,
-                Operands::Paths => {
-                    let list = if content && after_dashes {
-                        &mut reads.files
-                    } else {
-                        &mut reads.paths
-                    };
-                    list.push(word.to_owned());
-                    is_open_path(word, classifier)
+            } else {
+                match operands {
+                    Operands::No => false,
+                    Operands::Words => true,
+                    Operands::Paths => {
+                        let list = if content && after_dashes {
+                            &mut reads.files
+                        } else {
+                            &mut reads.paths
+                        };
+                        list.push(word.to_owned());
+                        is_open_path(word, classifier)
+                    }
                 }
-            }
-        };
+            };
         if !allowed {
             return None;
         }
@@ -478,6 +480,7 @@ mod tests {
             "git show",
             "git show --oneline HEAD",
             "git show :/fix",
+            "git diff -- :^src",
             "cat credentials.json",
             "cat config/secrets.yaml",
             "cat terraform.tfstate",

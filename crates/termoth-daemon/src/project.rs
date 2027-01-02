@@ -31,8 +31,8 @@ pub(crate) struct Checked {
 }
 
 /// The title of a file tool's request: the action and the file, by its path from the project when
-/// it is in the checkout the agent works in, then what the hook said about the rest. A title that does not hold the path
-/// as given is kept.
+/// it is in the checkout the agent works in, then what the hook said about the rest. A title that
+/// does not hold the path as given is kept.
 pub(crate) fn file_title(summary: &str, tool: &str, path: &str, inside: Option<&str>) -> String {
     let split = [format!("{tool} {path}"), format!("{tool} '{path}'")]
         .iter()
