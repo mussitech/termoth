@@ -86,7 +86,7 @@ use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
-use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _, WindowKey};
+use crate::app_model::{AppLink, AppModel, Ids, ModelEvent, ShowsChoices as _, WindowKey};
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -926,6 +926,7 @@ impl WorkspaceView {
             .shared
             .update(cx, |shared, _| shared.forget_pane(pane_id));
         self.after_pane_forgotten(pane_id, &before, cx);
+        self.tell_asks_changed(before, cx);
     }
 
     /// The window's part of a terminal that is gone; `before` is the order of the blocking asks
@@ -2701,6 +2702,9 @@ impl WorkspaceView {
             req.decision,
             reason,
         );
+        // Their buttons and deny field for this ask close while it is in flight.
+        let before = self.shared.read(cx).blocking_ask_order();
+        self.tell_asks_changed(before, cx);
     }
 
     fn jump_to_pane(
@@ -3663,6 +3667,8 @@ impl WorkspaceView {
         self.win.control_plane.connection_reset();
         self.refresh_hook_inspector_rows(cx);
         self.sync_all_pane_attention(cx);
+        let from = self.win.key;
+        self.tell_other_windows(ModelEvent::ConnectionReset { from }, cx);
         self.shared.update(cx, |shared, cx| {
             shared.reset_connection_tracking(cx);
             shared.daemon.restart_daemon();

@@ -229,6 +229,7 @@ impl WorkspaceView {
             Some(DismissStop::TooOld) => Some(MthopDismissSupport::TooOld),
             _ => None,
         };
+        let before = self.shared.read(cx).blocking_ask_order();
         self.shared.update(cx, |shared, _| {
             if support.is_some() {
                 shared.dismiss.support = Some(Ok(support));
@@ -241,6 +242,7 @@ impl WorkspaceView {
         self.win.question_dismiss.report_seen = self.win.control_plane.asks_hub.open;
         self.sync_all_pane_attention(cx);
         self.refresh_control_plane(cx);
+        self.tell_asks_changed(before, cx);
     }
 
     pub(super) fn clear_dismiss_report(&mut self) {

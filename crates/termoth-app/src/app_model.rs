@@ -118,7 +118,7 @@ impl From<&PersistedUiState> for Choices {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelEvent {
     /// [`AppModel::choices`] changed.
     Choices,
@@ -126,6 +126,14 @@ pub enum ModelEvent {
     Git,
     /// A new resource sample is in.
     Monitor,
+    /// An action in the window `from` changed the shared asks; `before` is the order of the
+    /// blocking ones until then.
+    Asks {
+        from: WindowKey,
+        before: Vec<String>,
+    },
+    /// The window `from` restarted the daemon: the connection the others show is over.
+    ConnectionReset { from: WindowKey },
 }
 
 pub struct AppModel {

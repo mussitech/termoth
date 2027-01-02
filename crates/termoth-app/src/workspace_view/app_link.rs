@@ -58,6 +58,8 @@ impl WorkspaceView {
         match event {
             ModelEvent::Choices => self.take_choices(model.read(cx).choices().clone(), cx),
             ModelEvent::Git => cx.notify(),
+            ModelEvent::Asks { from, before } => self.follow_asks(*from, before, cx),
+            ModelEvent::ConnectionReset { from } => self.follow_connection_reset(*from, cx),
             ModelEvent::Monitor => {
                 self.monitor_state = model.read(cx).monitor_state();
                 self.observe_agents(cx);

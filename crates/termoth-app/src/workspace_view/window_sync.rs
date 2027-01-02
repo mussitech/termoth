@@ -1,10 +1,12 @@
-//! What the process does once for all windows about the shared control plane.
+//! Keeps the windows right with each other about the shared control plane: what the process
+//! does for all of them, and what one window's action changes in the others.
 
-use gpui::App;
+use gpui::{App, Context};
 
 use super::WorkspaceView;
 use super::shared_state::SharedState;
-use crate::app_model::WindowKey;
+use super::window_effects::leave_connection;
+use crate::app_model::{ModelEvent, WindowKey};
 use crate::control_plane_state::{DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT};
 
 impl SharedState {
@@ -52,5 +54,52 @@ impl WorkspaceView {
         shared
             .daemon
             .refresh_control_plane(shared.control_plane.timeline_pane());
+    }
+
+    /// The other windows hear of it once this update is over, so none is entered inside it.
+    pub(super) fn tell_other_windows(&self, event: ModelEvent, cx: &mut App) {
+        self.app.model.update(cx, |_, cx| cx.emit(event));
+    }
+
+    pub(super) fn tell_asks_changed(&self, before: Vec<String>, cx: &mut App) {
+        let from = self.win.key;
+        self.tell_other_windows(ModelEvent::Asks { from, before }, cx);
+    }
+
+    /// Another window answered, dismissed or dropped an ask: the selection, the open card and
+    /// the deny field here go with the list.
+    pub(super) fn follow_asks(
+        &mut self,
+        from: WindowKey,
+        before: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if from == self.win.key {
+            return;
+        }
+        self.win
+            .control_plane
+            .asks_changed(&self.shared.read(cx).control_plane);
+        self.prune_agent_view_expanded_ask(cx);
+        self.arm_asks_hub_action_guard_if_shifted(Some(before), cx);
+        let _ = self.sync_asks_hub_deny_reason_editing(cx);
+        cx.notify();
+    }
+
+    pub(super) fn follow_connection_reset(&mut self, from: WindowKey, cx: &mut Context<Self>) {
+        if from == self.win.key {
+            return;
+        }
+        leave_connection(
+            &mut self.win.control_plane,
+            &mut self.win.asks_hub_deny,
+            true,
+        );
+        self.win.asks_hub_action_guard_until = None;
+        self.win.agent_view_expanded_ask_id = None;
+        self.blur_agent_composer();
+        self.win.expanded_timeline_events.clear();
+        self.refresh_hook_inspector_rows(cx);
+        cx.notify();
     }
 }
