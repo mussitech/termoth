@@ -1207,7 +1207,7 @@ impl Redactor {
     ///     `\r\n`, bare `\r`, `U+0085`, `U+2028`, and `U+2029` are always redacted while stripping
     ///     synthetic line separators rather than emitting extra `\n` bytes so caller 1-based line
     ///     numbers remain exact.
-    ///   - Runs an **intra-line collapsed pass** (`build_collapsed_view(&lf_clean, true)`) that
+    ///   - Runs an **intra-line collapsed pass** (`Collapse::ControlsButLineFeed`) that
     ///     strips all ANSI escapes, BiDi/invisible format characters, C0/C1 controls, and `\t`
     ///     while **intentionally preserving literal `\n` as a document line boundary** so adjacent
     ///     Markdown lines (lists, tables, headings, code fences) are never glued together and
