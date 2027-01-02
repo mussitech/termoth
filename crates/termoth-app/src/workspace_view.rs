@@ -73,7 +73,7 @@ use self::new_terminals::NewTerminals;
 use self::notifications::Notifications;
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
-use self::resume::ResumeState;
+use self::resume::{ResumeState, ResumeView};
 use self::settings_screen::SettingsScreen;
 use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
@@ -791,7 +791,8 @@ impl WorkspaceView {
                             .as_deref()
                             .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
-                        if view.shared.resume.poll_is_due() {
+                        let hidden = view.win.resume.is_hidden();
+                        if view.shared.resume.poll_is_due(hidden) {
                             view.shared.daemon.list_mthop_peers();
                         }
                     }
@@ -840,7 +841,7 @@ impl WorkspaceView {
                 last_reported_sizes: HashMap::new(),
                 _app_quit_sub: app_quit_sub,
                 _daemon_pump: daemon_pump,
-                resume: ResumeState::watch(window, cx),
+                resume: ResumeState::default(),
                 _pid_poll_task: pid_poll_task,
             },
             win: WindowState {
@@ -868,6 +869,7 @@ impl WorkspaceView {
                 agent_peer_cursor_view: PeerCursorView::default(),
                 peer_list_area: PeerListArea::default(),
                 confirmation_scroll: ScrollHandle::default(),
+                resume: ResumeView::watch(window, cx),
                 mthop_notice: MthopNotice::default(),
                 quota: quota::QuotaSheet::default(),
                 peer_forget: PeerForget::default(),
@@ -3855,6 +3857,7 @@ impl WorkspaceView {
             .into_iter()
             .all(|tab| tab.opened.is_empty() && tab.asked.is_empty());
         self.shared.resume.reset(has_turn && settled);
+        self.win.resume.standing_in.clear();
         self.win.section_motion.clear();
         self.win.hovered_sidebar_project = None;
         self.win.hovered_sidebar_tab = None;
@@ -5662,6 +5665,7 @@ impl WorkspaceView {
                 .resume
                 .drop_workspace(project_id, &self.win.workspace),
         );
+        self.win.resume.standing_in.remove(&project_id);
         for pane_id in pane_ids {
             if let Some(removed) = self.shared.panes.remove(&pane_id) {
                 removed

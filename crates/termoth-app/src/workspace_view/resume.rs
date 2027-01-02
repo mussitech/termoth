@@ -114,9 +114,6 @@ pub(super) struct ResumeState {
     /// Lists asked for up to here may lack a shell of a waiting tab: when the last one arrived
     /// here, or when this window got the turn from another one.
     lists_after: Option<Instant>,
-    /// The tab each workspace shows while its saved one waits, and the presses at that moment.
-    standing_in: HashMap<ProjectId, TabId>,
-    presses: u64,
     /// Empty shells opened here for a saved terminal, which resuming may replace.
     fresh: HashSet<PaneId>,
     /// Tags of the saved terminals already in a tab here. A file read again may still say they wait.
@@ -130,21 +127,33 @@ pub(super) struct ResumeState {
     /// Terminals "Resume all" has still to go through.
     queue: VecDeque<PaneId>,
     polls: u32,
-    hidden: bool,
     /// Selection and folders as last seen, to save when they change.
     seen: Option<u64>,
+}
+
+/// What one window holds of the saved tabs and their sessions.
+#[derive(Default)]
+pub(super) struct ResumeView {
+    hidden: bool,
+    /// The tab each workspace shows while its saved one waits, and the presses at that moment.
+    pub(super) standing_in: HashMap<ProjectId, TabId>,
+    presses: u64,
     _visibility: Option<Subscription>,
 }
 
-impl ResumeState {
+impl ResumeView {
+    pub(super) const fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
     pub(super) fn watch(window: &mut Window, cx: &mut Context<WorkspaceView>) -> Self {
         let view = cx.weak_entity();
         let visibility = window.observe_window_visibility(move |visibility, window, cx| {
             let _ = view.update(cx, |this, cx| {
                 this.unsee_mthop_notice(window);
                 cx.notify();
-                this.shared.resume.hidden = !visibility.is_visible();
-                if !this.shared.resume.hidden {
+                this.win.resume.hidden = !visibility.is_visible();
+                if !this.win.resume.hidden {
                     this.shared.daemon.list_mthop_peers();
                 }
             });
@@ -155,11 +164,14 @@ impl ResumeState {
             ..Self::default()
         }
     }
+}
 
-    /// `true` every few polls, when the sessions should be looked at again.
-    pub(super) fn poll_is_due(&mut self) -> bool {
+impl ResumeState {
+    /// `true` every few polls, when the sessions should be looked at again; `hidden` while no
+    /// window is on screen.
+    pub(super) fn poll_is_due(&mut self, hidden: bool) -> bool {
         self.polls = self.polls.wrapping_add(1);
-        self.polls.is_multiple_of(if self.hidden {
+        self.polls.is_multiple_of(if hidden {
             HIDDEN_PEER_POLL_EVERY
         } else {
             PEER_POLL_EVERY
@@ -197,7 +209,6 @@ impl ResumeState {
         self.placed.clear();
         self.unrecorded.clear();
         self.relist = false;
-        self.standing_in.clear();
         self.fresh.clear();
         self.queue.clear();
         self.seen = None;
@@ -443,7 +454,6 @@ impl ResumeState {
             .collect();
         self.pending.retain(|pending| pending.project != project);
         self.failed.retain(|pending| pending.project != project);
-        self.standing_in.remove(&project);
         for pane in &panes {
             self.shells.remove(pane);
         }
@@ -481,7 +491,7 @@ impl WorkspaceView {
             // One selected tab: the waiting one, until the person leaves the tab standing in.
             if saved.recall.iter().any(|tab| tab.selected) {
                 let stands_in =
-                    self.shared.resume.standing_in.get(&project.id) == Some(&project.active_tab);
+                    self.win.resume.standing_in.get(&project.id) == Some(&project.active_tab);
                 let losing = if stands_in {
                     &mut saved.tabs
                 } else {
@@ -531,11 +541,11 @@ impl WorkspaceView {
                 .iter()
                 .find(|p| p.id == project)
         {
-            self.shared
+            self.win
                 .resume
                 .standing_in
                 .insert(project, shown.active_tab);
-            self.shared.resume.presses = self.win.presses;
+            self.win.resume.presses = self.win.presses;
         }
         self.shared.resume.queue(project, tabs);
         self.keep_waiting_workspaces();
@@ -969,7 +979,7 @@ impl WorkspaceView {
             .iter()
             .find(|p| p.id == project)
             .map(|p| p.active_tab)
-            .filter(|shown| self.shared.resume.standing_in.get(&project) == Some(shown));
+            .filter(|shown| self.win.resume.standing_in.get(&project) == Some(shown));
         let held = Selection::held(&self.win.workspace);
         let prev_pane = self.win.workspace.active_pane();
         let added = split_of(&pending.tab, &ids).is_some_and(|root| {
@@ -1015,8 +1025,8 @@ impl WorkspaceView {
         let active = self.win.workspace.active_project_id();
         if let Some(shown) = stood_in {
             if tab.selected {
-                self.shared.resume.standing_in.remove(&project);
-                if active != Some(project) || self.win.presses == self.shared.resume.presses {
+                self.win.resume.standing_in.remove(&project);
+                if active != Some(project) || self.win.presses == self.win.resume.presses {
                     let _ = self.win.workspace.select_tab(project, tab_id);
                 }
                 if let Some(active) = active {
@@ -1024,7 +1034,7 @@ impl WorkspaceView {
                 }
             } else if shown == TabId(0) {
                 // The first tab of a workspace that had none.
-                self.shared.resume.standing_in.insert(project, tab_id);
+                self.win.resume.standing_in.insert(project, tab_id);
             }
         }
         for (old, &pane) in &ids {

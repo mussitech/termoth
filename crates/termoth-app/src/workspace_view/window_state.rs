@@ -16,6 +16,7 @@ use super::mthop_notice::MthopNotice;
 use super::new_terminals::NewTerminals;
 use super::paste::Pastes;
 use super::reduced_motion::Motion;
+use super::resume::ResumeView;
 use super::settings_screen::SettingsScreen;
 use super::terminal_font::TerminalFont;
 use super::update_flow::UpdateFlow;
@@ -67,6 +68,7 @@ pub(super) struct WindowState {
     pub(super) peer_list_area: PeerListArea,
     /// The text of the open confirmation; new for each one.
     pub(super) confirmation_scroll: ScrollHandle,
+    pub(super) resume: ResumeView,
     pub(super) mthop_notice: MthopNotice,
     pub(super) quota: quota::QuotaSheet,
     pub(super) peer_forget: PeerForget,
