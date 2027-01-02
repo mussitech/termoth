@@ -170,7 +170,7 @@ use crate::state_persist::{
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
-pub use app_activate::{activate_app, workspace_window};
+pub use app_activate::{activate_when_asked, workspace_window};
 pub use app_quit::request_quit;
 use held_keys::{ArrowDown, EnterRepeatGuard};
 pub use paste::PASTE_WARNING_DEFAULT;

@@ -9,7 +9,6 @@
 
 use std::io::Write as _;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
 use gpui::WindowDecorations;
@@ -23,7 +22,9 @@ use gpui::{KeyBinding, SystemMenuType, point};
 use termoth_app::runtime::TokioRuntimeGlobal;
 use termoth_app::single_instance::{self, ActivateRequest, Claim, Limits};
 use termoth_app::window_frame::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
-use termoth_app::workspace_view::{WorkspaceView, activate_app, request_quit, workspace_window};
+#[cfg(target_os = "macos")]
+use termoth_app::workspace_view::workspace_window;
+use termoth_app::workspace_view::{WorkspaceView, activate_when_asked, request_quit};
 use termoth_daemon::init_tracing;
 use termoth_ui::{TermothTheme, create_application, load_bundled_fonts};
 
@@ -31,8 +32,6 @@ const APP_ID: &str = "tech.mussi.termoth";
 const APP_NAME: &str = "Termoth";
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1220.0;
 const DEFAULT_WINDOW_HEIGHT_PX: f32 = 780.0;
-/// Other starts bring the window forward at most this often.
-const RAISE_INTERVAL: Duration = Duration::from_secs(1);
 const NOT_ANSWERING: &str = "Termoth is already running and did not answer.";
 const NOT_ANSWERING_DETAIL: &str = "Quit it, or end its process, then open Termoth again.";
 
@@ -184,27 +183,6 @@ fn claim_instance(tokio: &TokioRuntimeGlobal) -> Option<async_channel::Receiver<
         Claim::Unanswered => report_not_answering(),
     }
     Some(received)
-}
-
-fn activate_when_asked(requests: async_channel::Receiver<ActivateRequest>, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        let mut raised: Option<Instant> = None;
-        while let Ok(reply) = requests.recv().await {
-            // Repeated starts must not keep pulling the window over what the person does: one
-            // asked too soon waits, well within the limit for its answer.
-            if let Some(at) = raised {
-                let wait = RAISE_INTERVAL.saturating_sub(at.elapsed());
-                cx.background_executor().timer(wait).await;
-            }
-            let stays = cx.update(activate_app);
-            if stays {
-                raised = Some(Instant::now());
-            }
-            // A start that gave up waiting is not there to hear it.
-            let _ = reply.send(stays);
-        }
-    })
-    .detach();
 }
 
 struct Notice;
