@@ -624,6 +624,72 @@ struct VnodeFdInfo {
     vnode: libc::vnode_info,
 }
 
+/// `struct pipe_fdinfo` of `<sys/proc_info.h>`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct PipeFdInfo {
+    _file: ProcFileInfo,
+    _stat: libc::vinfo_stat,
+    handle: u64,
+    peer_handle: u64,
+    _status: i32,
+    _reserved: i32,
+}
+
+/// The pipe behind descriptor `fd` of a process, or `None` if it is none.
+#[cfg(target_os = "macos")]
+fn pipe_info(pid: libc::c_int, fd: libc::c_int) -> Option<PipeFdInfo> {
+    const PROC_PIDFDPIPEINFO: libc::c_int = 6;
+    let size = libc::c_int::try_from(std::mem::size_of::<PipeFdInfo>()).ok()?;
+    // SAFETY: a plain C struct of integers, for which all zeroes is valid.
+    let mut info: PipeFdInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid output buffer of exactly `size` bytes.
+    let read = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDPIPEINFO,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    (read == size).then_some(info)
+}
+
+/// The pipes `pid` holds an end of, each by its own handle; a writer names the other end's, so
+/// one that matches writes what `pid` reads. Empty when the OS will not tell.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_pipes(pid: u32) -> std::collections::HashSet<u64> {
+    let mut pipes = std::collections::HashSet::new();
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return pipes;
+    };
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    // SAFETY: a null buffer of size 0 only asks how much room the list needs.
+    let needed =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    let capacity = usize::try_from(needed).unwrap_or(0) / entry + 16;
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    let mut fds = vec![empty; capacity];
+    let Ok(size) = libc::c_int::try_from(capacity * entry) else {
+        return pipes;
+    };
+    // SAFETY: `fds` is a writable buffer of exactly `size` bytes.
+    let filled =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) };
+    fds.truncate(usize::try_from(filled).unwrap_or(0) / entry);
+    let kind = libc::PROX_FDTYPE_PIPE.cast_unsigned();
+    for fd in fds.iter().filter(|fd| fd.proc_fdtype == kind) {
+        if let Some(pipe) = pipe_info(pid, fd.proc_fd) {
+            pipes.insert(pipe.handle);
+        }
+    }
+    pipes
+}
+
 /// What descriptor `fd` of a process is, `terminal` being the device of its terminal.
 #[cfg(target_os = "macos")]
 fn stream(pid: u32, fd: libc::c_int, terminal: u32) -> Stream {
@@ -648,7 +714,7 @@ fn stream(pid: u32, fd: libc::c_int, terminal: u32) -> Stream {
     };
     // A pipe or a socket is no vnode, and gives nothing.
     if read != size {
-        return Stream::Other;
+        return pipe_info(pid, fd).map_or(Stream::Other, |pipe| Stream::Pipe(pipe.peer_handle));
     }
     let stat = info.vnode.vi_stat;
     match stat.vst_mode & libc::S_IFMT {
@@ -658,17 +724,44 @@ fn stream(pid: u32, fd: libc::c_int, terminal: u32) -> Stream {
     }
 }
 
+/// The inode of the anonymous pipe behind a `/proc/<pid>/fd` link, the same at both ends.
+#[cfg(target_os = "linux")]
+fn pipe_inode(link: &std::path::Path) -> Option<u64> {
+    let target = std::fs::read_link(link).ok()?;
+    let inode = target.to_str()?.strip_prefix("pipe:[")?.strip_suffix(']')?;
+    inode.parse().ok()
+}
+
+/// The pipes `pid` holds the reading end of. Empty when the OS will not tell.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_pipes(pid: u32) -> std::collections::HashSet<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return std::collections::HashSet::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let link = entry.ok()?.path();
+            // The mode of the link itself tells how the descriptor was opened.
+            let writes = std::fs::symlink_metadata(&link).ok()?.mode() & 0o200 != 0;
+            (!writes).then(|| pipe_inode(&link)).flatten()
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn stream(pid: u32, fd: u32, terminal: u32) -> Stream {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    match std::fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
+    let link = std::path::PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+    match std::fs::metadata(&link) {
         Ok(found) if found.file_type().is_char_device() && found.rdev() == u64::from(terminal) => {
             Stream::Terminal
         }
         Ok(found) if found.is_file() => Stream::File,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Stream::Hidden,
-        _ => Stream::Other,
+        _ => pipe_inode(&link).map_or(Stream::Other, Stream::Pipe),
     }
 }
 

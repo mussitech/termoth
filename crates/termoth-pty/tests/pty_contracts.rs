@@ -468,72 +468,79 @@ fn pty_unix_grandchild_holding_slave_does_not_hang_close() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// `npm run dev &` is named; a prompt's helper, as `gitstatusd`, is not. Closing ends both, also
-/// when they ignore the polite signals.
+/// One real process per case, told apart as closing does: what a person left apart from the shell
+/// is named, however detached; a worker shaped as powerlevel10k's is not. Closing ends each, also
+/// when it ignores the polite signals.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn pty_unix_close_names_a_job_and_ends_it_and_the_helpers() -> Result<(), Box<dyn Error>> {
-    let dir = std::env::temp_dir();
-    let helper_file = dir.join(format!("tm-helper-{}", std::process::id()));
-    let job_file = dir.join(format!("tm-job-{}", std::process::id()));
-    // Each writes its id once its redirections are done.
-    let script = r#"set -m
-        stay='trap "" HUP TERM; echo $$ > "$0"; exec sleep 60'
-        sh -c "$stay" "$0" </dev/null >/dev/null 2>&1 &
-        read -r _
-        sh -c "$stay" "$1" &
-        wait"#;
-    let cfg = PtyConfig {
-        program: Some("/bin/bash".to_owned()),
-        args: vec![
-            "-c".to_owned(),
-            script.to_owned(),
-            helper_file.display().to_string(),
-            job_file.display().to_string(),
-        ],
-        grace_period_ms: 300,
-        ..PtyConfig::default()
-    };
-    let session = PtySession::spawn(cfg)?;
-    let shell = session.pid().ok_or("no shell pid")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let written = |file: &std::path::Path| -> u32 {
-        loop {
-            let text = fs::read_to_string(file).unwrap_or_default();
+fn pty_unix_close_names_each_job_but_not_a_worker_and_ends_them_all() -> Result<(), Box<dyn Error>>
+{
+    let cases = [
+        (r#"sh -c "$stay" "$0" &"#, true),
+        (r#"sh -c "$stay" "$0" >/dev/null 2>&1 &"#, true),
+        (r#"nohup sh -c "$stay" "$0" &"#, true),
+        (r#"sh -c "$stay" "$0" </dev/null >log 2>&1 &"#, true),
+        // A worker: its own group, no input, and the shell reads what it writes.
+        (
+            r#"exec 3< <(set -m; sh -c "$stay" "$0" </dev/null 2>/dev/null &)"#,
+            false,
+        ),
+    ];
+    for (case, asks) in cases {
+        let dir = TempTestDir::new("jobs")?;
+        let pid_file = dir.path().join("pid");
+        // The program writes its id once its redirections are done.
+        let script = format!(
+            r#"cd "$1" || exit
+            set -m
+            stay='trap "" HUP TERM; echo $$ > "$0"; exec sleep 60'
+            {case}
+            read -r _"#
+        );
+        let cfg = PtyConfig {
+            program: Some("/bin/bash".to_owned()),
+            args: vec![
+                "-c".to_owned(),
+                script,
+                pid_file.display().to_string(),
+                dir.path().display().to_string(),
+            ],
+            grace_period_ms: 300,
+            ..PtyConfig::default()
+        };
+        let session = PtySession::spawn(cfg)?;
+        let shell = session.pid().ok_or("no shell pid")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid: u32 = loop {
+            let text = fs::read_to_string(&pid_file).unwrap_or_default();
             if text.ends_with('\n')
                 && let Ok(pid) = text.trim().parse()
             {
-                return pid;
+                break pid;
             }
-            assert!(Instant::now() < deadline, "{file:?} was not written");
+            assert!(Instant::now() < deadline, "{case}: did not start");
             thread::sleep(Duration::from_millis(10));
+        };
+        let job = || {
+            let found = termoth_pty::shell_jobs(&[shell]).remove(&shell);
+            found.and_then(|found| found.job).map(|job| job.name)
+        };
+        if asks {
+            while job().as_deref() != Some("sleep") {
+                assert!(Instant::now() < deadline, "{case}: not named");
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            assert_eq!(job(), None, "{case}");
         }
-    };
-    let found = || termoth_pty::shell_jobs(&[shell]).remove(&shell);
 
-    let helper = written(&helper_file);
-    assert_eq!(found().and_then(|found| found.job), None);
+        session.close()?;
 
-    session.write_all(b"\n")?;
-    let job = written(&job_file);
-    while found()
-        .and_then(|found| found.job)
-        .is_none_or(|job| job.name != "sleep")
-    {
-        assert!(Instant::now() < deadline, "the job was not named");
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    session.close()?;
-
-    for pid in [helper, job] {
         while termoth_pty::process_exists(pid) {
-            assert!(Instant::now() < deadline, "{pid} outlived the close");
+            assert!(Instant::now() < deadline, "{case}: outlived the close");
             thread::sleep(Duration::from_millis(10));
         }
     }
-    fs::remove_file(&helper_file)?;
-    fs::remove_file(&job_file)?;
     Ok(())
 }
 
@@ -543,12 +550,9 @@ fn pty_unix_close_names_a_job_and_ends_it_and_the_helpers() -> Result<(), Box<dy
 #[test]
 fn pty_unix_a_shell_that_ends_by_itself_leaves_its_jobs() -> Result<(), Box<dyn Error>> {
     let pid_file = std::env::temp_dir().join(format!("tm-left-{}", std::process::id()));
-    // The terminal is let go a moment before the shell ends.
     let script = r#"set -m
         sleep 60 </dev/null >/dev/null 2>&1 &
-        echo $! > "$0"
-        exec </dev/null >/dev/null 2>&1
-        sleep 0.3"#;
+        echo $! > "$0""#;
     let cfg = PtyConfig {
         program: Some("/bin/bash".to_owned()),
         args: vec![

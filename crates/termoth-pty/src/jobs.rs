@@ -1,6 +1,8 @@
 //! Which programs a person started in a shell's terminal, told from the shell's own helpers.
 
 use std::collections::HashMap;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::collections::HashSet;
 
 /// A program a person started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +35,9 @@ pub(crate) enum Stream {
     /// The terminal of its session.
     Terminal,
     File,
-    /// A pipe, a socket, a device such as `/dev/null`, or nothing.
+    /// A pipe, by the id `sys::read_pipes` gives its reading end.
+    Pipe(u64),
+    /// A socket, a device such as `/dev/null`, or nothing.
     Other,
     /// The OS will not tell.
     Hidden,
@@ -48,13 +52,25 @@ pub(crate) struct Holds {
     pub(crate) output: Stream,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Holds {
+    /// Of a process the OS will not tell about.
+    const HIDDEN: Self = Self {
+        foreign: false,
+        foreground: false,
+        input: Stream::Hidden,
+        output: Stream::Hidden,
+    };
+}
+
 /// What runs under each of `shells`, read in one pass. A shell is left out when it cannot be read,
 /// and all of them where the OS has no sessions. Never reads arguments or environment.
 ///
-/// A job is a process in front at the terminal; one of another user; or one whose output is the
-/// terminal, or that reads it and writes a file. A prompt's background workers answer through
-/// pipes or write nowhere, so an idle shell has none. In doubt it is not a job: closing the
-/// terminal ends it either way.
+/// Every process group apart from the shell's own is a job, however detached from the terminal,
+/// except a worker of the shell's prompt or line editor: a group, not in front and not another
+/// user's, with a process whose output is a pipe that the shell itself reads. In the shell's own
+/// group a job is a process whose output is the terminal, or that reads it and writes a file.
+/// In doubt it is a job: asking once too often loses nothing.
 #[must_use]
 pub fn shell_jobs(shells: &[u32]) -> HashMap<u32, ShellJobs> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -95,7 +111,17 @@ fn job_of(leader: libc::pid_t, shell: u32, members: &[Member]) -> Option<Job> {
     let held: Vec<(&Member, Holds)> = members
         .iter()
         .filter(|member| member.session == leader && member.pid != shell)
-        .filter_map(|member| Some((member, crate::sys::member_holds(member)?)))
+        .map(|member| {
+            let holds = crate::sys::member_holds(member).unwrap_or(Holds::HIDDEN);
+            (member, holds)
+        })
+        .collect();
+    // No worker writes to the terminal or to nowhere only: its shell waits to hear from it.
+    let read = crate::sys::read_pipes(shell);
+    let workers: HashSet<libc::pid_t> = held
+        .iter()
+        .filter(|(_, holds)| matches!(holds.output, Stream::Pipe(pipe) if read.contains(&pipe)))
+        .map(|(member, _)| member.group)
         .collect();
     let mut jobs: Vec<(u8, bool, u32)> = held
         .iter()
@@ -106,20 +132,16 @@ fn job_of(leader: libc::pid_t, shell: u32, members: &[Member]) -> Option<Job> {
                 0
             } else if apart && holds.foreground {
                 1
-            } else if holds.foreign {
-                return None;
+            } else if apart {
+                if workers.contains(&member.group) && holds.output != Stream::Hidden {
+                    return None;
+                }
+                2
             } else {
-                // A pipeline reads the terminal in one process and writes the file in another.
-                let with_it = |test: fn(Holds) -> bool| {
-                    held.iter().any(|&(other, its)| {
-                        (other.pid == member.pid || (apart && other.group == member.group))
-                            && test(its)
-                    })
-                };
+                // Command substitutions, and background jobs where there is no job control.
                 let shows = holds.output == Stream::Terminal || holds.input == Stream::Hidden;
-                let saves = with_it(|its| its.input == Stream::Terminal)
-                    && with_it(|its| its.output == Stream::File);
-                if !(shows || saves) {
+                let saves = holds.input == Stream::Terminal && holds.output == Stream::File;
+                if holds.foreign || !(shows || saves) {
                     return None;
                 }
                 2
