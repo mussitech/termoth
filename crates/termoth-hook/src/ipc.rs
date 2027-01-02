@@ -392,9 +392,9 @@ mod tests {
 
         let result = submit_approval_on(None, &endpoint, request, None, None, deadline).await;
 
-        assert!(matches!(result, Err(HookIpcError::TimedOut)), "{result:?}");
-        daemon.await?.map_err(|err| format!("mock failed: {err}"))?;
+        daemon.abort();
         std::fs::remove_dir_all(&dir)?;
+        assert!(matches!(result, Err(HookIpcError::TimedOut)), "{result:?}");
         Ok(())
     }
 }

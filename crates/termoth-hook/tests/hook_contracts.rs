@@ -2613,13 +2613,15 @@ fn a_payload_past_the_rating_budget_is_not_fully_checked() -> Result<(), Box<dyn
     let decoys: Vec<_> = (0..8)
         .map(|step| serde_json::json!({ "CommandLine": format!("echo {step}") }))
         .collect();
+    // The arguments of the input go with every command in it.
     let repeated = serde_json::json!({
         "hook_event_name": "PreToolUse",
-        "toolCall": { "name": "run_command", "args": {
+        "tool_name": "run_command",
+        "tool_input": {
             "AAA": [decoys],
             "CommandLine": "rm -rf /",
             "args": big,
-        }},
+        },
     });
     // One command is rated in full, however long.
     let ordinary = serde_json::json!({
