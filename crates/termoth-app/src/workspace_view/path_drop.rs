@@ -1,15 +1,35 @@
 //! Files dropped on a terminal type their paths, quoted for its shell. No line break is sent.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement, Styled,
     WeakEntity, Window, div,
 };
+use termoth_monitor::PaneResourceUsage;
 use termoth_protocol::PaneId;
 
 use super::{DaemonNotice, WorkspaceView};
 use crate::quote_paths::{Quoting, quoted_paths, quoted_paths_for_unknown_shell};
+
+/// How long after an Enter a sample of the processes may still miss what it started.
+const PROGRAM_START: Duration = Duration::from_secs(1);
+
+/// The shell that reads the pane's line, only when certain: the one process of the pane. A shell
+/// in a shell, `sudo`, `su` or any program leaves it unknown, as nothing says who reads.
+///
+/// shortcut: a shell with a helper beside it, such as a background job, counts as unknown too;
+/// read the terminal's foreground group if that is missed.
+fn lone_shell(usage: &PaneResourceUsage) -> Option<Quoting> {
+    if usage.process_count != 1 {
+        return None;
+    }
+    usage
+        .foreground_process
+        .as_deref()
+        .and_then(Quoting::of_shell)
+}
 
 /// Makes `canvas` take files dropped on it.
 pub(super) fn target(
@@ -60,13 +80,20 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Quoted for the shell in the foreground of the pane. With none known there, as under an
-    /// agent or `ssh`, by the shell of Settings, and only names no shell reads otherwise.
+    /// Quoted for the pane's shell when it is certain. Else, as under an agent, `ssh` or a
+    /// second shell, by the shell of Settings, and only names no shell reads otherwise.
     fn typed_paths(&self, pane_id: PaneId, paths: &[PathBuf]) -> (String, usize) {
+        // The list of processes must be newer than the last Enter, which may have started `cmd`.
+        let listed_since_submit = self.daemon.since_submit(pane_id).is_none_or(|submitted| {
+            self.monitor_state
+                .sample_age()
+                .is_some_and(|age| age + PROGRAM_START <= submitted)
+        });
         let running = self
             .monitor_state
-            .foreground_process(pane_id)
-            .and_then(Quoting::of_shell);
+            .pane_usage(pane_id)
+            .filter(|_| listed_since_submit)
+            .and_then(lone_shell);
         if let Some(quoting) = running {
             return quoted_paths(paths, quoting);
         }
@@ -75,5 +102,45 @@ impl WorkspaceView {
         });
         let guess = Quoting::of_program(chosen.as_deref().unwrap_or_default());
         quoted_paths_for_unknown_shell(paths, guess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use termoth_monitor::{PaneTarget, ProcessRecord, aggregate_process_tree};
+
+    use super::*;
+
+    /// Quoting for the outer shell lets a crafted name run in the inner one.
+    #[test]
+    fn strict_quoting_needs_a_shell_alone_in_the_pane() {
+        let cases: [(&[&str], Option<Quoting>); 7] = [
+            (&["-zsh"], Some(Quoting::Posix)),
+            (&["pwsh.exe"], Some(Quoting::PowerShell)),
+            (&["powershell", "cmd"], None),
+            (&["cmd", "pwsh"], None),
+            (&["zsh", "pwsh"], None),
+            (&["zsh", "sudo", "sh"], None),
+            (&["bash", "su", "bash"], None),
+        ];
+        for (chain, expected) in cases {
+            let records: Vec<ProcessRecord> = (100u32..)
+                .zip(chain)
+                .map(|(pid, name)| ProcessRecord {
+                    pid,
+                    parent_pid: Some(pid - 1),
+                    name: (*name).to_owned(),
+                    start_time: 0,
+                    cpu_percent: 0.0,
+                    rss_bytes: 1,
+                })
+                .collect();
+            let targets = [PaneTarget {
+                pane_id: PaneId(1),
+                shell_pid: Some(100),
+            }];
+            let panes = aggregate_process_tree(&records, 1, None, &targets).panes;
+            assert_eq!(panes.first().and_then(lone_shell), expected, "{chain:?}");
+        }
     }
 }

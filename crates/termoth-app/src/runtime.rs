@@ -1332,6 +1332,12 @@ impl PeriodicRead {
     }
 }
 
+/// A line break, or a key in the Kitty encoding, which is how Enter may arrive there.
+fn may_submit(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+        || (bytes.starts_with(b"\x1b[") && bytes.ends_with(b"u"))
+}
+
 #[derive(Default)]
 struct ConnectionState {
     generation: u64,
@@ -1345,6 +1351,8 @@ struct ConnectionState {
     find_tx: Option<mpsc::UnboundedSender<FindRequest>>,
     /// The place in the lane of each release still to come, taken with its press.
     releases: Vec<(MouseButton, mpsc::OwnedPermit<InputCommand>)>,
+    /// When each pane was last sent what may start a program.
+    submitted_at: HashMap<PaneId, Instant>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
     pending_resizes: Option<Arc<PendingResizes>>,
     control_plane_event_seq: Option<Arc<AtomicU64>>,
@@ -2207,9 +2215,12 @@ impl DaemonBridge {
         if bytes.is_empty() {
             return false;
         }
-        let input_tx = self
-            .pane_connection()
-            .and_then(|guard| guard.input_tx.clone());
+        let input_tx = self.pane_connection().and_then(|mut guard| {
+            if may_submit(&bytes) {
+                guard.submitted_at.insert(pane_id, Instant::now());
+            }
+            guard.input_tx.clone()
+        });
         let Some(tx) = input_tx else {
             return false;
         };
@@ -2223,6 +2234,13 @@ impl DaemonBridge {
             );
             false
         }
+    }
+
+    /// Time since `pane_id` was last sent what may start a program, if it was.
+    #[must_use]
+    pub fn since_submit(&self, pane_id: PaneId) -> Option<Duration> {
+        let guard = self.pane_connection()?;
+        guard.submitted_at.get(&pane_id).map(Instant::elapsed)
     }
 
     /// Whether the daemon takes [`Self::mouse_input`].

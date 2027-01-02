@@ -211,7 +211,7 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 
 ### Files dropped on a terminal
 
-- Their paths are typed, quoted for the shell in the pane's foreground (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`), else for the shell of Settings, and then a name with quotes, `$` and the like (and, outside Windows, a backslash) is left out, each followed by a space. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
+- Their paths are typed, quoted for the shell (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`) when it is the only process of the pane, listed after the last Enter. Else, as with any program or a second shell, they are quoted for the shell of Settings, and then a name with quotes, `$` and the like (and, outside Windows, a backslash) is left out, each followed by a space. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
 
 ## 6. Motion & Reduced Motion
 
