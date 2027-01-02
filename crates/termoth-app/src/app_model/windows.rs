@@ -3,7 +3,7 @@
 use termoth_protocol::PaneId;
 
 /// One window, for the life of the process: never given out again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowKey(u64);
 
 impl WindowKey {
