@@ -9,6 +9,9 @@ mod mthop_notice;
 mod new_terminals;
 mod quota;
 mod resume;
+mod settings_keys;
+mod settings_screen;
+mod settings_values;
 mod terminal_font;
 mod update_flow;
 mod workspace_close;
@@ -32,12 +35,11 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, HookDetailKind, KeyModifiers, MAX_HOOK_EVENTS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MouseInput,
-    MousePosition, MthopForgetRequest, MthopPeerLocation, MthopPeerStatus, MthopResumeOutcome,
-    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
-    TerminalSize,
+    ApprovalDecision, ApprovalRequest, KeyModifiers, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MouseInput, MousePosition, MthopForgetRequest,
+    MthopPeerLocation, MthopPeerStatus, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority,
+    PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -58,9 +60,9 @@ use self::new_terminals::NewTerminals;
 use self::notifications::Notifications;
 use self::reduced_motion::Motion;
 use self::resume::ResumeState;
+use self::settings_screen::SettingsScreen;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
-use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -85,7 +87,6 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
-use crate::chrome::daemon_rows::DaemonUnsaved;
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
@@ -111,10 +112,7 @@ use crate::chrome::peer_actions::{
 };
 use crate::chrome::resume_header::ResumeActions;
 use crate::chrome::scroll_hint::scroll_by_key;
-use crate::chrome::settings_sheet::{
-    SettingsHookEventItem, SettingsSheetActions, SettingsSheetModel, TERMOTH_HOOK_SETUP_COMMAND,
-    render_settings_sheet,
-};
+use crate::chrome::settings::SettingsSection;
 use crate::chrome::sidebar::{
     SIDEBAR_HAIRLINE_WIDTH, SidebarActions, SidebarPaneItem, SidebarProjectItem,
     SidebarTabDragMove, SidebarTabItem, SidebarWorkspaceDragMove, render_sidebar,
@@ -124,7 +122,6 @@ use crate::chrome::split_view::{
     render_split_node,
 };
 use crate::chrome::steady_press::count_presses;
-use crate::chrome::terminal_font_rows::FontCommand;
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
@@ -136,10 +133,10 @@ use crate::chrome::{
 };
 use crate::control_plane_state::{
     ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HookHistoryUpdate,
-    MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
-    agent_question_parties, is_ask_resolvable, same_run,
+    MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SurfaceMode, agent_question_parties,
+    is_ask_resolvable, same_run,
 };
-use crate::daemon_settings::DaemonSettingsChoice;
+use crate::daemon_settings::{DaemonSettingsChoice, DaemonUnsaved};
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -155,6 +152,7 @@ use crate::state_persist::{
     layout_for_connection, load_ui_state_or_default,
 };
 use crate::tab_recall::{add_split_tab, split_of};
+use crate::terminal_font::FontCommand;
 use held_keys::{ArrowDown, EnterRepeatGuard};
 
 const DEFAULT_COLS: u16 = 80;
@@ -606,8 +604,7 @@ pub struct WorkspaceView {
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
     agent_composer_notice: Option<SharedString>,
-    settings_generation: u64,
-    settings_animate_enter: bool,
+    settings: SettingsScreen,
     copied_command: Option<&'static str>,
     _copy_reset_task: Option<Task<()>>,
     git: Option<GitBridge>,
@@ -624,7 +621,6 @@ pub struct WorkspaceView {
     reduced_motion: Motion,
     notifications: Notifications,
     update: UpdateFlow,
-    settings_scroll: ScrollHandle,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -906,6 +902,7 @@ impl WorkspaceView {
                     view.refresh_notification_choice(cx);
                     view.notifications.hold_front();
                     view.sync_notifications(cx);
+                    view.retry_unsaved_settings(cx);
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
                         if view.agent_bar.panes.any() {
@@ -990,8 +987,7 @@ impl WorkspaceView {
             agent_composer_draft: String::new(),
             agent_composer_target: None,
             agent_composer_notice: None,
-            settings_generation: 0,
-            settings_animate_enter: false,
+            settings: SettingsScreen::default(),
             copied_command: None,
             _copy_reset_task: None,
             git,
@@ -1010,7 +1006,6 @@ impl WorkspaceView {
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
-            settings_scroll: ScrollHandle::new(),
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -1406,7 +1401,7 @@ impl WorkspaceView {
         }
         if self.control_plane.settings_open {
             self.control_plane.close_settings();
-            self.settings_animate_enter = false;
+            self.settings.animate = false;
             self.copied_command = None;
             self._copy_reset_task = None;
         }
@@ -2785,68 +2780,12 @@ impl WorkspaceView {
         }
     }
 
-    fn open_settings(
-        &mut self,
-        section: SettingsSection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_transient_overlays(cx);
-        let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane.open_settings(section);
-        self.settings_scroll = ScrollHandle::new();
-        self.settings_generation = self.settings_generation.wrapping_add(1);
-        self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
-        self.open_terminal_font_rows(cx);
-        self.read_daemon_settings();
-        self.sync_control_plane_active();
-        if active_before && matches!(section, SettingsSection::Hooks) {
-            self.daemon
-                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
-        }
-        self.sync_focus(window, cx);
-    }
-
-    /// Opens Settings on About, for the application menu.
-    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings closes what is open: a rename is committed, the asks list closes.
-        self.dismiss_inline_rename_if_active(window, cx);
-        self.open_settings(SettingsSection::About, window, cx);
-        cx.notify();
-    }
-
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.control_plane.close_settings();
-        self.settings_animate_enter = false;
-        self.copied_command = None;
-        self._copy_reset_task = None;
-        self.sync_control_plane_active();
-        self.sync_focus(window, cx);
-    }
-
-    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.control_plane.settings_open {
-            self.close_settings(window, cx);
-        } else {
-            self.open_settings(self.control_plane.settings_section, window, cx);
-        }
-    }
-
-    fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane.settings_section = section;
-        self.settings_scroll = ScrollHandle::new();
-        self.open_terminal_font_rows(cx);
-        self.read_daemon_settings();
-        self.sync_control_plane_active();
-        if active_before && matches!(section, SettingsSection::Hooks) {
-            self.daemon
-                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
-        }
-    }
-
     fn set_surface_mode(&mut self, mode: SurfaceMode, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_inline_rename_if_active(window, cx);
+        // Asking for a surface leaves Settings, which covers it.
+        if self.control_plane.settings_open {
+            self.close_settings(window, cx);
+        }
         if self.control_plane.surface_mode == mode {
             self.sync_focus(window, cx);
             return;
@@ -2941,6 +2880,9 @@ impl WorkspaceView {
             JumpTrigger::Enter => self.enter_repeat_guard.arm(Instant::now()),
             JumpTrigger::Pointer => self.swallow_repeat_clicks = true,
             JumpTrigger::Direct => {}
+        }
+        if self.control_plane.settings_open {
+            self.close_settings(window, cx);
         }
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
@@ -6109,7 +6051,7 @@ impl WorkspaceView {
                 return;
             }
             PaletteCommand::SettingsAndTools => {
-                self.open_settings(SettingsSection::General, window, cx);
+                self.open_settings(self.control_plane.settings_section, window, cx);
                 cx.notify();
                 return;
             }
@@ -6606,33 +6548,12 @@ impl WorkspaceView {
             }
         }
 
-        // 5. Settings & Tools sheet captures Escape and toggle shortcut cleanly.
-        if self.control_plane.settings_open {
-            if key == "escape"
-                || (is_chrome_primary_modifier(mods) && is_settings_shortcut_key(key))
-            {
-                self.close_settings(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if is_hook_inspector_shortcut(mods, key) {
-                self.open_hook_inspector(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if let Some(command) = font_zoom_command(mods, key) {
-                self.run_font_command(command, cx);
-                cx.notify();
-            } else if self.handle_attention_key(key, mods, cx)
-                || self.handle_terminal_font_key(key, mods, cx)
-            {
-                cx.notify();
-            }
+        // 5. Settings takes the keys, and gives back the shortcuts that lead elsewhere.
+        if self.control_plane.settings_open && self.handle_settings_key(ks, window, cx) {
             if !ks.is_modifier_key() {
                 cx.stop_propagation();
             }
+            cx.notify();
             return;
         }
 
@@ -7600,84 +7521,14 @@ impl WorkspaceView {
         }
     }
 
-    fn build_settings_sheet_model(&self, cx: &App) -> SettingsSheetModel {
-        let hook_events = self
-            .control_plane
-            .hook_events
-            .iter()
-            .take(usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX))
-            .map(|entry| {
-                let ev = &entry.event;
-                let agent = self.sanitize(&ev.agent_kind);
-                let agent_kind = if agent.trim().is_empty() {
-                    SharedString::from("agent")
-                } else {
-                    SharedString::from(agent)
-                };
-                let name = self.sanitize(&ev.hook_name);
-                let hook_name = if name.trim().is_empty() {
-                    SharedString::from("hook")
-                } else {
-                    SharedString::from(name)
-                };
-                let mut detail = self.sanitize(&ev.detail);
-                if entry.detail_kind == HookDetailKind::Description && !detail.is_empty() {
-                    detail.insert_str(0, "Agent's description: ");
-                }
-                let detail = SharedString::from(detail);
-                let outcome = ev
-                    .outcome
-                    .as_deref()
-                    .map(|raw| self.sanitize(raw))
-                    .filter(|s| !s.trim().is_empty())
-                    .map(SharedString::from);
-
-                SettingsHookEventItem {
-                    hook_event_id: ev.hook_event_id,
-                    agent_kind,
-                    hook_name,
-                    detail,
-                    outcome,
-                    exit_code: ev.exit_code,
-                    duration_ms: ev.duration_ms,
-                    created_at_ms: ev.created_at_ms,
-                }
-            })
-            .collect();
-
-        SettingsSheetModel {
-            open_generation: self.settings_generation,
-            animate_enter: self.settings_animate_enter,
-            active_section: self.control_plane.settings_section,
-            daemon_state: self.daemon_state.clone(),
-            daemon_embedded: self.daemon_embedded,
-            daemon_build: self.daemon_build.clone(),
-            details_copied: self.copied_command == Some(about::DETAILS_COPIED),
-            terminal_font: self.terminal_font.model(cx),
-            new_terminals: self.new_terminals.model(self.terminal_font.focus),
-            attention: self.notifications.model(&self.reduced_motion),
-            daemon_rows: self.daemon_rows_model(),
-            surface_mode: self.control_plane.surface_mode,
-            pending_asks_count: self.control_plane.actionable_ask_count(),
-            hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
-            forget_age: self.forget_age.age,
-            check_updates: self.update_checks_enabled(),
-            update_line: self
-                .update
-                .updates
-                .status_line(self.update_checks_enabled())
-                .into(),
-            update_found: self.update.updates.notice().is_some(),
-            update_checking: self.update.updates.is_checking(),
-            update_problem: self.update.switch.problem(),
-            scroll: self.settings_scroll.clone(),
-            hook_events,
-        }
-    }
-
     fn build_sidebar_items(&self) -> Vec<SidebarProjectItem> {
         let now = Instant::now();
-        let active_project_id = self.workspace.active_project_id();
+        // Settings is the selected entry while open.
+        let shows_terminals = !self.control_plane.settings_open;
+        let active_project_id = self
+            .workspace
+            .active_project_id()
+            .filter(|_| shows_terminals);
         self.workspace
             .projects()
             .iter()
@@ -7725,7 +7576,7 @@ impl WorkspaceView {
                             badge,
                             pinned: tab.pinned,
                             shortcut_hint,
-                            active: tab.id == project.active_tab,
+                            active: shows_terminals && tab.id == project.active_tab,
                             hovered: self.hovered_sidebar_tab == Some(tab.id),
                             cursor_state: tab.cursor_state,
                             waiting: self.sidebar_waiting(tab),
@@ -8725,9 +8576,13 @@ impl Render for WorkspaceView {
                 clicks: Rc::clone(&self.sidebar_clicks),
                 on_press: {
                     let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, _| {
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
                             this.pressed_while_moving = this.is_accordion_animating();
+                            if this.control_plane.settings_open {
+                                this.close_settings(window, cx);
+                                cx.notify();
+                            }
                         });
                     })
                 },
@@ -9124,9 +8979,11 @@ impl Render for WorkspaceView {
                 &sidebar_actions,
             )
         };
+        let sidebar_element = self.with_settings_entry(&theme, sidebar_element, cx);
 
         // Gone, or on screen: nothing left to point at.
-        let on_screen = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+        let on_screen = (matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+            && !self.control_plane.settings_open)
             .then(|| self.workspace.active_pane())
             .flatten();
         let workspace = &self.workspace;
@@ -9200,7 +9057,14 @@ impl Render for WorkspaceView {
         let find_actions = find::find_bar_actions(&view);
 
         // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
-        let canvas_element = if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+        let canvas_element = if self.control_plane.settings_open {
+            let sidebar = if self.sidebar_open {
+                f32::from(theme.geometry.sidebar_width)
+            } else {
+                0.0
+            };
+            self.settings_element(&theme, (window_width - sidebar).max(0.0), cx)
+        } else if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
             } else {
@@ -9968,168 +9832,6 @@ impl Render for WorkspaceView {
             self.see_mthop_rows(window);
         }
         self.wake_for_mthop_notice(cx);
-
-        // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
-        if self.control_plane.settings_open {
-            let settings_model = self.build_settings_sheet_model(cx);
-            let settings_actions = SettingsSheetActions {
-                on_dismiss: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.close_settings(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_select_section: {
-                    let view = view.clone();
-                    Rc::new(move |section, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.select_settings_section(section, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_attention: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_attention_command(command, cx);
-                        });
-                    })
-                },
-                on_daemon_settings_command: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_daemon_settings_command(command, cx);
-                        });
-                    })
-                },
-                on_new_terminal_command: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_new_terminal_command(command, cx);
-                        });
-                    })
-                },
-                on_font_command: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_font_command(command, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_select_forget_age: {
-                    let view = view.clone();
-                    Rc::new(move |age, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.choose_forget_age(age);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_asks_hub: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.open_asks_hub(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_toggle_surface_mode: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.close_settings(window, cx);
-                            this.toggle_surface_mode(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_monitor: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.toggle_monitor_modal(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_copy_hook_command: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.copy_command(TERMOTH_HOOK_SETUP_COMMAND, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_refresh_hooks: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.daemon
-                                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_inspector: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.open_hook_inspector(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_copy_details: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            let daemon = about::daemon_report(
-                                &this.daemon_state,
-                                this.daemon_embedded,
-                                &this.daemon_build,
-                            );
-                            this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_link: Rc::new(|url, _, cx| cx.open_url(url)),
-                on_toggle_update_checks: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.toggle_update_checks(cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_check_updates: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.check_for_updates(true, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-            };
-            root = root.child(render_settings_sheet(
-                &theme,
-                &settings_model,
-                viewport_size,
-                &settings_actions,
-            ));
-        }
 
         if self.control_plane.inspector_open {
             let model = HookInspectorModel {

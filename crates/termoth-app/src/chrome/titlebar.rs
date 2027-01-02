@@ -285,7 +285,7 @@ fn render_sidebar_icon(stroke: Hsla, active_fill: Option<Hsla>) -> Div {
 
 /// Renders the calm, minimalist `40px` Window Command Header (sidebar toggle + Surface Mode
 /// Switcher + discreet hidden-sidebar breadcrumb, centered recessed Command/Search trigger pill,
-/// minimalist right tool dock with Pending Asks pill, split controls, and Settings & Tools,
+/// minimalist right tool dock with Pending Asks pill, split controls, and Settings,
 /// full empty-surface window drag, and native macOS fullscreen gutter collapse).
 ///
 /// Session tabs live exclusively in the collapsible Sidebar so the top header stays uncluttered
@@ -626,7 +626,7 @@ pub fn render_titlebar(
             .flex_shrink_0();
     }
 
-    // Right zone: Pending Asks trigger (`⌘J`) + Split Right/Down + Settings & Tools (`⌘,`).
+    // Right zone: Pending Asks trigger (`⌘J`) + Split Right/Down + Settings (`⌘,`).
     let on_toggle_asks = Rc::clone(&actions.on_toggle_asks_hub);
     let on_dismiss_asks = Rc::clone(&actions.on_dismiss_rename);
     let on_split_right = Rc::clone(&actions.on_split_right);

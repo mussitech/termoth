@@ -1,23 +1,11 @@
-//! The settings the daemon applies: its rows in Settings and what is sent to it.
+//! The settings the daemon applies: what is sent to it.
 
 use gpui::Context;
 
 use super::WorkspaceView;
-use super::new_terminals::stepped;
-use crate::chrome::daemon_rows::DaemonRowsModel;
-use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
+use crate::daemon_settings::DaemonSettingsCommand;
 
 impl WorkspaceView {
-    pub(super) fn daemon_rows_model(&self) -> DaemonRowsModel {
-        DaemonRowsModel {
-            history_mib: self.daemon_settings.history(),
-            approval_wait_secs: self.daemon_settings.approval_wait(),
-            daemon_takes: self.daemon.daemon_takes_settings(),
-            unsaved: self.daemon_unsaved,
-            focus: self.terminal_font.focus,
-        }
-    }
-
     /// Shows the values in force: another window may have changed them.
     pub(super) fn read_daemon_settings(&mut self) {
         if let Some(saved) = self.daemon.saved_daemon_settings() {
@@ -36,25 +24,12 @@ impl WorkspaceView {
             .saved_daemon_settings()
             .is_some_and(|saved| saved.holds(command));
         let saved = held || self.daemon.choose_daemon_setting(command);
-        self.daemon_unsaved.set(command, !saved);
+        let on_disk = self.daemon.saved_daemon_settings().unwrap_or_default();
+        self.daemon_unsaved.note(command, saved, on_disk);
         if saved {
             self.daemon_settings.apply(command);
         }
         self.read_daemon_settings();
         cx.notify();
-    }
-
-    pub(super) fn step_history(&mut self, key: &str, cx: &mut Context<Self>) {
-        let now = self.daemon_settings.history();
-        if let Some(mib) = stepped(&HISTORY_SIZES, now, key) {
-            self.run_daemon_settings_command(DaemonSettingsCommand::History(mib), cx);
-        }
-    }
-
-    pub(super) fn step_approval_wait(&mut self, key: &str, cx: &mut Context<Self>) {
-        let now = self.daemon_settings.approval_wait();
-        if let Some(secs) = stepped(&APPROVAL_WAITS, now, key) {
-            self.run_daemon_settings_command(DaemonSettingsCommand::ApprovalWait(secs), cx);
-        }
     }
 }

@@ -12,16 +12,68 @@ use crate::state_persist::{StatePersistError, read_state_file_if_present, write_
 
 /// History of each terminal, in MiB.
 pub const HISTORY_SIZES: [u16; 5] = [8, 16, 32, 64, 128];
-const DEFAULT_HISTORY: u16 = 32;
+pub(crate) const DEFAULT_HISTORY: u16 = 32;
 /// How long an approval waits, in seconds. The last is the most the daemon keeps one.
 pub const APPROVAL_WAITS: [u16; 4] = [30, 60, 120, 300];
 /// What `termoth-hook` waits when told nothing.
-const DEFAULT_APPROVAL_WAIT: u16 = 120;
+pub(crate) const DEFAULT_APPROVAL_WAIT: u16 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonSettingsCommand {
     History(u16),
     ApprovalWait(u16),
+}
+
+/// The choices that could not be saved, each with what was saved at that moment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DaemonUnsaved {
+    history: Option<(u16, Option<u16>)>,
+    approval_wait: Option<(u16, Option<u16>)>,
+}
+
+impl DaemonUnsaved {
+    /// Notes how saving `command` went; `on_disk` is what is saved now.
+    pub fn note(
+        &mut self,
+        command: DaemonSettingsCommand,
+        saved: bool,
+        on_disk: DaemonSettingsChoice,
+    ) {
+        match command {
+            DaemonSettingsCommand::History(mib) => {
+                self.history = (!saved).then_some((mib, on_disk.history_mib));
+            }
+            DaemonSettingsCommand::ApprovalWait(secs) => {
+                self.approval_wait = (!saved).then_some((secs, on_disk.approval_wait_secs));
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn history(&self) -> bool {
+        self.history.is_some()
+    }
+
+    #[must_use]
+    pub fn approval_wait(&self) -> bool {
+        self.approval_wait.is_some()
+    }
+
+    /// What to save again. One saved over since, by another window, is a later choice and is
+    /// dropped instead.
+    pub fn due(&mut self, on_disk: DaemonSettingsChoice) -> Vec<DaemonSettingsCommand> {
+        self.history
+            .take_if(|(_, then)| *then != on_disk.history_mib);
+        self.approval_wait
+            .take_if(|(_, then)| *then != on_disk.approval_wait_secs);
+        let history = self
+            .history
+            .map(|(mib, _)| DaemonSettingsCommand::History(mib));
+        let wait = self
+            .approval_wait
+            .map(|(secs, _)| DaemonSettingsCommand::ApprovalWait(secs));
+        history.into_iter().chain(wait).collect()
+    }
 }
 
 /// What is chosen; each part is `None` until the person chooses it.

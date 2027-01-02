@@ -39,15 +39,7 @@ pub enum SurfaceMode {
     AgentView,
 }
 
-/// Active section inside the Settings dock.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SettingsSection {
-    #[default]
-    General,
-    Hooks,
-    Shortcuts,
-    About,
-}
+pub use crate::chrome::settings::SettingsSection;
 
 /// Control-plane attention elevation derived from unresolved asks targeting a pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1216,18 +1208,18 @@ impl ControlPlaneState {
         self.surface_mode = mode;
     }
 
-    /// Toggles the Settings dock open or closed.
+    /// Toggles the Settings screen open or closed.
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
     }
 
-    /// Opens the Settings dock directly on `section`.
+    /// Opens the Settings screen directly on `section`.
     pub fn open_settings(&mut self, section: SettingsSection) {
         self.settings_open = true;
         self.settings_section = section;
     }
 
-    /// Closes the Settings dock.
+    /// Closes the Settings screen.
     pub fn close_settings(&mut self) {
         self.settings_open = false;
     }
@@ -1239,7 +1231,7 @@ impl ControlPlaneState {
         matches!(self.surface_mode, SurfaceMode::AgentView)
             || self.asks_hub.open
             || self.inspector_open
-            || (self.settings_open && matches!(self.settings_section, SettingsSection::Hooks))
+            || (self.settings_open && matches!(self.settings_section, SettingsSection::Agents))
     }
 
     /// Returns `true` if a CAS resolution RPC is currently in flight for `approval_id`.

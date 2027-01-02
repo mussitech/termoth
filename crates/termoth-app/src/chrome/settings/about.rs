@@ -9,11 +9,9 @@ use gpui::{
 };
 use termoth_ui::TermothTheme;
 
+use super::row::{row_button, settings_row, settings_section, settings_value};
+use super::{AboutModel, SettingsActions};
 use crate::chrome::footer::DaemonConnectionState;
-use crate::chrome::settings_sheet::{
-    SettingsSheetActions, SettingsSheetModel, row_button, settings_row, settings_section,
-    settings_value,
-};
 use crate::chrome::{caption_font, copy_button, ui_body_font, ui_semibold_font};
 use crate::runtime::{DAEMON_VERSION_UNKNOWN, DaemonBuild};
 
@@ -22,7 +20,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_COMMIT: Option<&str> = option_env!("TERMOTH_BUILD_COMMIT");
 const TAGLINE: &str = "A terminal app written in Rust, whose shells can outlive the window.";
 /// The one list of what Termoth builds upon; the credits are read from it.
-const THIRD_PARTY_NOTICES: &str = include_str!("../../../../THIRD_PARTY_NOTICES.md");
+const THIRD_PARTY_NOTICES: &str = include_str!("../../../../../THIRD_PARTY_NOTICES.md");
 
 /// Marks the `Copy details` button as just used.
 pub const DETAILS_COPIED: &str = "about-details";
@@ -56,7 +54,7 @@ const LINKS: [(&str, &str, &str); 4] = [
 static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Png,
-        include_bytes!("../../../../assets/icons/termoth-128.png").to_vec(),
+        include_bytes!("../../../../../assets/icons/termoth-128.png").to_vec(),
     ))
 });
 
@@ -166,11 +164,11 @@ fn third_party(notices: &str) -> Vec<Credit<'_>> {
     entries
 }
 
-pub(crate) fn render_about_tab(
+pub(super) fn blocks(
     theme: &TermothTheme,
-    model: &SettingsSheetModel,
-    actions: &SettingsSheetActions,
-) -> AnyElement {
+    model: &AboutModel,
+    actions: &SettingsActions,
+) -> Vec<AnyElement> {
     let (body_font, body_size, body_lh) = ui_body_font(theme);
     let daemon = daemon_report(
         &model.daemon_state,
@@ -329,22 +327,12 @@ pub(crate) fn render_about_tab(
         })
         .collect();
 
-    div()
-        .id("settings-about-body")
-        .track_scroll(&model.scroll)
-        .w_full()
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .p(theme.geometry.spacing_md)
-        .flex()
-        .flex_col()
-        .gap(theme.geometry.spacing_md)
-        .child(identity)
-        .child(build)
-        .child(settings_section(theme, "CREDITS", credits))
-        .child(settings_section(theme, "LINKS", links))
-        .into_any_element()
+    vec![
+        identity.into_any_element(),
+        build.into_any_element(),
+        settings_section(theme, "CREDITS", credits).into_any_element(),
+        settings_section(theme, "LINKS", links).into_any_element(),
+    ]
 }
 
 #[cfg(test)]

@@ -297,7 +297,8 @@ pub struct CheckSwitch {
     choice: UpdateChoice,
     /// Turning off could not be saved: it holds while this window lives.
     held_off: bool,
-    save_failed: bool,
+    /// What could not be saved, with what was saved at that moment.
+    failed: Option<(bool, UpdateChoice)>,
 }
 
 impl CheckSwitch {
@@ -308,7 +309,7 @@ impl CheckSwitch {
             path,
             choice: UpdateChoice::On,
             held_off: false,
-            save_failed: false,
+            failed: None,
         };
         switch.refresh();
         switch
@@ -339,13 +340,29 @@ impl CheckSwitch {
                     false
                 }
             });
-        self.save_failed = !saved;
         if saved {
             self.held_off = false;
         } else if !on {
             self.held_off = true;
         }
         self.refresh();
+        self.failed = (!saved).then_some((on, self.choice));
+    }
+
+    /// Tries a failed save again. What another window saved since is a later choice and stands.
+    /// `true` when what the switch says has changed.
+    pub fn retry(&mut self) -> bool {
+        let Some((on, then)) = self.failed else {
+            return false;
+        };
+        self.refresh();
+        if self.choice == then {
+            self.set(on);
+        } else {
+            self.failed = None;
+            self.held_off = false;
+        }
+        self.failed.is_none()
     }
 
     /// What to say beside the switch when it is not the saved choice.
@@ -355,7 +372,7 @@ impl CheckSwitch {
             Some("Could not save. Off until you quit; the next launch may check again.")
         } else if self.enabled() {
             None
-        } else if self.save_failed {
+        } else if self.failed.is_some() {
             Some("Could not save the choice. Checks stay off.")
         } else if self.choice == UpdateChoice::Unreadable {
             Some("The saved choice cannot be read, so nothing is sent on its own.")
