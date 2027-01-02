@@ -12,6 +12,7 @@ use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
 use super::deny_field::DenyField;
 use super::held_keys::{ArrowDown, EnterRepeatGuard};
+use super::mthop_notice::MthopNotice;
 use super::new_terminals::NewTerminals;
 use super::paste::Pastes;
 use super::reduced_motion::Motion;
@@ -66,6 +67,7 @@ pub(super) struct WindowState {
     pub(super) peer_list_area: PeerListArea,
     /// The text of the open confirmation; new for each one.
     pub(super) confirmation_scroll: ScrollHandle,
+    pub(super) mthop_notice: MthopNotice,
     pub(super) quota: quota::QuotaSheet,
     pub(super) peer_forget: PeerForget,
     pub(super) question_dismiss: dismiss::QuestionDismiss,

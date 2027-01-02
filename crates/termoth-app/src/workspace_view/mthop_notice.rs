@@ -15,7 +15,7 @@ use crate::chrome::mthop_notice::{
 };
 use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
 use crate::control_plane_state::{SurfaceMode, agent_question_parties};
-use crate::mthop_notice::{Asked, Place, QuestionNotices, Why};
+use crate::mthop_notice::{Asked, Place, Why};
 
 /// Keeps the card under the Agent View's own header buttons.
 const AGENT_VIEW_HEADER_PX: f32 = 48.0;
@@ -30,9 +30,9 @@ enum Hides {
     Find,
 }
 
+/// Where one window draws the card. What waits is `QuestionNotices`, for all.
 #[derive(Debug, Default)]
 pub(super) struct MthopNotice {
-    pub(super) questions: QuestionNotices,
     /// `None` until a card is first drawn.
     corner: Option<Corner>,
     /// Where the last frame with a card painted the terminal.
@@ -69,7 +69,7 @@ impl WorkspaceView {
         if !self.shared.control_plane.has_snapshot() {
             return;
         }
-        let mut questions = std::mem::take(&mut self.shared.mthop_notice.questions);
+        let mut questions = std::mem::take(&mut self.shared.mthop_questions);
         let joined = questions.observe(
             &self.shared.control_plane.pending_asks,
             unix_now_ms(),
@@ -80,7 +80,7 @@ impl WorkspaceView {
                     .then(|| self.asked_state(ask))
             },
         );
-        self.shared.mthop_notice.questions = questions;
+        self.shared.mthop_questions = questions;
         if joined {
             // Says where the asked session runs, for the card's action.
             self.shared.daemon.list_mthop_peers();
@@ -94,17 +94,17 @@ impl WorkspaceView {
     pub(super) fn unsee_mthop_notice(&mut self, window: &Window) {
         if !in_front(window) {
             self.count_mthop_view(window);
-            self.shared.mthop_notice.wake = None;
+            self.win.mthop_notice.wake = None;
         }
     }
 
     /// Only a frame built in front is left to count: on screen, it was there until now.
     fn count_mthop_view(&mut self, window: &Window) {
         if window.is_visible() {
-            let questions = &mut self.shared.mthop_notice.questions;
+            let questions = &mut self.shared.mthop_questions;
             questions.count(Instant::now(), unix_now_ms());
         } else {
-            self.shared.mthop_notice.questions.looked_away();
+            self.shared.mthop_questions.looked_away();
         }
     }
 
@@ -117,20 +117,20 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.count_mthop_view(window);
-        if self.shared.mthop_notice.questions.is_empty() {
-            self.shared.mthop_notice.corner = None;
-            self.shared.mthop_notice.painted = None;
+        if self.shared.mthop_questions.is_empty() {
+            self.win.mthop_notice.corner = None;
+            self.win.mthop_notice.painted = None;
             return;
         }
-        let card = self.shared.mthop_notice.questions.card();
+        let card = self.shared.mthop_questions.card();
         if self
-            .shared
+            .win
             .mthop_notice
             .corner
             .is_none_or(|corner| corner.card != card)
         {
             let hides = |bottom| self.mthop_notice_hides(bottom, theme, window, cx);
-            self.shared.mthop_notice.corner = Some(Corner {
+            self.win.mthop_notice.corner = Some(Corner {
                 card,
                 bottom: hides(true) < hides(false),
                 chosen: false,
@@ -150,7 +150,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &Context<Self>,
     ) {
-        let Some(mut corner) = self.shared.mthop_notice.corner else {
+        let Some(mut corner) = self.win.mthop_notice.corner else {
             return;
         };
         let painted = Painted {
@@ -158,8 +158,8 @@ impl WorkspaceView {
             pane: self.win.workspace.active_pane(),
             panes: self.visible_pane_bounds(cx).collect(),
         };
-        if self.shared.mthop_notice.painted.as_ref() != Some(&painted) {
-            self.shared.mthop_notice.painted = Some(painted);
+        if self.win.mthop_notice.painted.as_ref() != Some(&painted) {
+            self.win.mthop_notice.painted = Some(painted);
             // One more frame, to see whether this one stays.
             window.request_animation_frame();
             return;
@@ -189,7 +189,7 @@ impl WorkspaceView {
         corner.moved = corner.chosen;
         corner.chosen = true;
         corner.bottom = bottom;
-        self.shared.mthop_notice.corner = Some(corner);
+        self.win.mthop_notice.corner = Some(corner);
     }
 
     /// For the frame that builds the rows of Pending Asks.
@@ -197,7 +197,7 @@ impl WorkspaceView {
         // The confirmation over the list covers its rows.
         if in_front(window) && self.dismiss_dialog().is_none() {
             let asks = &self.shared.control_plane.pending_asks;
-            let questions = &mut self.shared.mthop_notice.questions;
+            let questions = &mut self.shared.mthop_questions;
             questions.built(Place::List, asks, Instant::now());
         }
     }
@@ -205,16 +205,16 @@ impl WorkspaceView {
     /// After all that reports what it built: one frame at the time due, so that nothing is
     /// drawn in between.
     pub(super) fn wake_for_mthop_notice(&mut self, cx: &mut Context<Self>) {
-        let due = self.shared.mthop_notice.questions.due();
-        if self.shared.mthop_notice.wake.as_ref().map(|(at, _)| *at) == due {
+        let due = self.shared.mthop_questions.due();
+        if self.win.mthop_notice.wake.as_ref().map(|(at, _)| *at) == due {
             return;
         }
-        self.shared.mthop_notice.wake = due.map(|due| {
+        self.win.mthop_notice.wake = due.map(|due| {
             let wait = due.saturating_duration_since(Instant::now());
             let task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |view, cx| {
-                    view.shared.mthop_notice.wake = None;
+                    view.win.mthop_notice.wake = None;
                     cx.notify();
                 });
             });
@@ -274,7 +274,7 @@ impl WorkspaceView {
                 canvas.painted_bounds()?.origin
             }
             // With no terminal, the bar is at the corner of the workspace.
-            None => self.shared.mthop_notice.painted.as_ref()?.area.origin,
+            None => self.win.mthop_notice.painted.as_ref()?.area.origin,
         };
         Some(Bounds::new(corner + area.origin, area.size))
     }
@@ -380,15 +380,14 @@ impl WorkspaceView {
     fn open_mthop_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self
             .shared
-            .mthop_notice
-            .questions
+            .mthop_questions
             .shown(&self.shared.control_plane.pending_asks);
         let Some(&(first, _)) = shown.first() else {
             return;
         };
         let ask_id = first.ask_id.clone();
         let pane = (shown.len() == 1).then(|| self.asked_pane(first)).flatten();
-        self.shared.mthop_notice.questions.put_away(unix_now_ms());
+        self.shared.mthop_questions.put_away(unix_now_ms());
         // The second click of a double click is not for what comes next.
         self.win.swallow_repeat_clicks = true;
         self.dismiss_inline_rename_if_active(window, cx);
@@ -414,8 +413,7 @@ impl WorkspaceView {
     ) -> Option<AnyElement> {
         let shown = self
             .shared
-            .mthop_notice
-            .questions
+            .mthop_questions
             .shown(&self.shared.control_plane.pending_asks);
         let &(first, why) = shown.first()?;
         let text = self.shared.question_texts.get(&first.ask_id)?;
@@ -423,14 +421,14 @@ impl WorkspaceView {
 
         let terminal = matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal);
         let bottom = self
-            .shared
+            .win
             .mthop_notice
             .corner
             .is_some_and(|corner| corner.bottom);
         let (_, width) = mthop_notice_span(window);
         // What "Go and see" does now: a button that comes to do something else starts over.
         let pane = (more == 0).then(|| self.asked_pane(first)).flatten();
-        let serial = self.shared.mthop_notice.questions.card();
+        let serial = self.shared.mthop_questions.card();
         let card = format!("{serial}-{}", first.ask_id);
         let target = format!("{card}-{}-{pane:?}", more > 0);
 
@@ -442,14 +440,14 @@ impl WorkspaceView {
         };
         let close: UiAction = Rc::new(move |_, cx| {
             let _ = view.update(cx, |this, cx| {
-                this.shared.mthop_notice.questions.put_away(unix_now_ms());
+                this.shared.mthop_questions.put_away(unix_now_ms());
                 this.win.swallow_repeat_clicks = true;
                 cx.notify();
             });
         });
         if in_front(window) && !self.has_overlay() {
             let asks = shown.iter().map(|(ask, _)| *ask);
-            let questions = &mut self.shared.mthop_notice.questions;
+            let questions = &mut self.shared.mthop_questions;
             questions.built(Place::Card, asks, Instant::now());
         }
         Some(render_mthop_notice(

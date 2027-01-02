@@ -157,6 +157,7 @@ use crate::control_plane_state::{
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{GitBridge, GitSnapshotCache, format_head_ref, is_broken_worktree};
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
+use crate::mthop_notice::QuestionNotices;
 use crate::runtime::{
     DAEMON_VERSION_UNKNOWN, DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent,
     RESTART_DAEMON_FAILED, ResumedPane, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
@@ -823,7 +824,7 @@ impl WorkspaceView {
                 control_plane: ControlPlaneState::default(),
                 truncated_ask_ids: HashSet::new(),
                 question_texts: HashMap::new(),
-                mthop_notice: MthopNotice::default(),
+                mthop_questions: QuestionNotices::default(),
                 pane_pids: (None, Vec::new()),
                 peer_resume: None,
                 quota: quota::QuotaState::default(),
@@ -867,6 +868,7 @@ impl WorkspaceView {
                 agent_peer_cursor_view: PeerCursorView::default(),
                 peer_list_area: PeerListArea::default(),
                 confirmation_scroll: ScrollHandle::default(),
+                mthop_notice: MthopNotice::default(),
                 quota: quota::QuotaSheet::default(),
                 peer_forget: PeerForget::default(),
                 question_dismiss: dismiss::QuestionDismiss::default(),
@@ -4107,7 +4109,7 @@ impl WorkspaceView {
                     connected: true,
                     reset: true,
                 });
-                self.shared.mthop_notice.questions.reconnected();
+                self.shared.mthop_questions.reconnected();
                 // A wait that went on while disconnected has no known start.
                 self.shared.waiting_seen_ms.clear();
                 self.shared.agent_bar.panes.forget_reports();
@@ -4588,7 +4590,7 @@ impl WorkspaceView {
                 // The peers settle who a question's title names.
                 self.refresh_question_texts();
                 self.shared.control_plane.mthop_places = places;
-                self.shared.mthop_notice.questions.peers_read(read_ms);
+                self.shared.mthop_questions.peers_read(read_ms);
                 self.shared.control_plane.mthop_accounts = accounts;
                 self.shared.control_plane.mthop_can_forget = can_forget;
                 // The card follows the sessions as soon as they are known.

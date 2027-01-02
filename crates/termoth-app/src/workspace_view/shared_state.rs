@@ -9,12 +9,12 @@ use gpui::{Subscription, Task};
 use termoth_protocol::{PaneId, PanePidInfo, TerminalSize};
 
 use super::agent_bar::AgentBar;
-use super::mthop_notice::MthopNotice;
 use super::notifications::Notifications;
 use super::resume::ResumeState;
 use super::{PaneEntry, PendingResume, QuestionText, quota};
 use crate::chrome::footer::DaemonConnectionState;
 use crate::control_plane_state::ControlPlaneState;
+use crate::mthop_notice::QuestionNotices;
 use crate::runtime::{DaemonBridge, DaemonBuild, DaemonStamp};
 use crate::state_persist::PersistedUiState;
 
@@ -37,7 +37,7 @@ pub(super) struct SharedState {
     pub(super) truncated_ask_ids: HashSet<String>,
     /// By ask id, made once per refresh: redacting on every draw is too slow.
     pub(super) question_texts: HashMap<String, QuestionText>,
-    pub(super) mthop_notice: MthopNotice,
+    pub(super) mthop_questions: QuestionNotices,
     /// The daemon's process id and each terminal's shell, as last listed.
     pub(super) pane_pids: (Option<u32>, Vec<PanePidInfo>),
     /// No other resume is asked for while one is pending.
