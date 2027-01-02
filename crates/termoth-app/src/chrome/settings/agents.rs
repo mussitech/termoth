@@ -158,12 +158,12 @@ fn setup_card(theme: &TermothTheme, model: &SettingsScreenModel, actions: &Setti
                         .bg(theme.colors.noite)
                         .border_1()
                         .border_color(chrome_hairline(theme))
-                        .truncate()
                         .font(metric_font)
                         .text_size(px(11.5))
                         .line_height(px(16.0))
                         .text_color(theme.colors.texto)
-                        .child(TERMOTH_HOOK_SETUP_COMMAND),
+                        // The ellipsis needs a box of the text's own inside the flex one.
+                        .child(div().w_full().truncate().child(TERMOTH_HOOK_SETUP_COMMAND)),
                 )
                 .child(
                     copy_command_button(theme, "settings-copy-hook-cmd", model.hook_cmd_copied)

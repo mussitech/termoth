@@ -13,7 +13,7 @@ use termoth_ui::TermothTheme;
 use super::registry::{SettingId, SettingsSection};
 use super::row::{caption, card, setting_row, settings_row};
 use super::{SettingsActions, SettingsScreenModel, about, agents, keyboard};
-use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
+use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade, scroll_fade_x};
 use crate::chrome::tab_row::tab_close_button;
 use crate::chrome::{
     chrome_hairline, format_primary_shortcut, keycap_badge, ui_body_font, ui_label_font,
@@ -143,8 +143,21 @@ fn section_button(
 fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActions) -> Div {
     let (title_font, _, _) = ui_semibold_font(theme);
     let chosen = model.query.is_empty().then_some(model.section);
-    let sections = SettingsSection::listed()
-        .map(|section| section_button(theme, section, chosen == Some(section), actions));
+    let compact = model.compact;
+    let sections = SettingsSection::listed().map(|section| {
+        let button = section_button(theme, section, chosen == Some(section), actions);
+        // In a row, the chosen one is brought into view clear of the fades.
+        if compact && chosen == Some(section) {
+            div()
+                .flex_shrink_0()
+                .px(px(FADE_DEPTH_PX))
+                .mx(px(-FADE_DEPTH_PX))
+                .child(button)
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        }
+    });
     let on_close = Rc::clone(&actions.on_close);
     // Reachable with the sidebar hidden, where the tab is not on screen.
     let close = tab_close_button(theme, "settings-close")
@@ -186,14 +199,20 @@ fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActi
             )
             .child(
                 div()
-                    .id("settings-sections")
-                    .track_scroll(&model.sections_scroll)
+                    .relative()
                     .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap(px(2.0))
-                    .overflow_x_scroll()
-                    .children(sections),
+                    .child(
+                        div()
+                            .id("settings-sections")
+                            .track_scroll(&model.sections_scroll)
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap(px(2.0))
+                            .overflow_x_scroll()
+                            .children(sections),
+                    )
+                    .child(scroll_fade_x(&model.sections_scroll, theme.colors.carvao)),
             )
     } else {
         nav.w(px(NAV_WIDTH))
