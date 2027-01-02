@@ -618,14 +618,6 @@ impl DaemonClient {
         Ok(true)
     }
 
-    /// Whether the daemon is known to answer [`Self::pane_text`].
-    #[must_use]
-    pub fn takes_pane_text(&self) -> bool {
-        self.daemon_minor
-            .get()
-            .is_some_and(|minor| *minor >= PANE_TEXT_MIN_MINOR)
-    }
-
     /// An attached pane's history and screen as text, and whether the oldest was left out.
     /// `None` from a daemon too old to read it.
     pub async fn pane_text(&self, pane_id: PaneId) -> Result<Option<(String, bool)>, DaemonError> {

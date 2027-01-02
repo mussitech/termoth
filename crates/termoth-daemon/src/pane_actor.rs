@@ -997,17 +997,25 @@ const CLIPBOARD_WRITE_INTERVAL: Duration = Duration::from_millis(250);
 /// The program's clipboard writes: only the latest waits, and they leave a few a second.
 #[derive(Default)]
 struct ClipboardPace {
-    waiting: Option<ClipboardText>,
+    /// With the time it may leave, set once: output that never pauses must not push it back.
+    waiting: Option<(Instant, ClipboardText)>,
     sent_at: Option<Instant>,
 }
 
 impl ClipboardPace {
+    fn push(&mut self, text: ClipboardText) {
+        let due = self.waiting.as_ref().map_or_else(
+            || {
+                self.sent_at
+                    .map_or_else(Instant::now, |at| at + CLIPBOARD_WRITE_INTERVAL)
+            },
+            |(due, _)| *due,
+        );
+        self.waiting = Some((due, text));
+    }
+
     fn due(&self) -> Option<Instant> {
-        self.waiting.as_ref()?;
-        Some(
-            self.sent_at
-                .map_or_else(Instant::now, |at| at + CLIPBOARD_WRITE_INTERVAL),
-        )
+        self.waiting.as_ref().map(|(due, _)| *due)
     }
 }
 
@@ -1147,9 +1155,6 @@ impl PaneActor {
                 () = tokio::task::yield_now(), if finding => self.find_slice(),
             }
         }
-
-        // A program may end right after its write.
-        self.send_clipboard_write();
 
         // In this order: who registers the pane and sees it not done is told of the exit later.
         let _ = self.done_tx.send(true);
@@ -1300,8 +1305,8 @@ impl PaneActor {
             }
         }
 
-        if outcome.clipboard_write.is_some() {
-            self.clipboard.waiting = outcome.clipboard_write.take();
+        if let Some(text) = outcome.clipboard_write.take() {
+            self.clipboard.push(text);
         }
 
         for notice in outcome.hook_notices {
@@ -2038,9 +2043,9 @@ impl PaneActor {
     }
 
     /// Sends the waiting write to the clients that asked for it. It goes behind the control
-    /// messages, which it can so never push out; a client that cannot take it now loses it.
+    /// messages, which it can so never push out.
     fn send_clipboard_write(&mut self) {
-        let Some(ClipboardText(text)) = self.clipboard.waiting.take() else {
+        let Some((_, ClipboardText(text))) = self.clipboard.waiting.take() else {
             return;
         };
         self.clipboard.sent_at = Some(Instant::now());
@@ -2050,7 +2055,9 @@ impl PaneActor {
         };
         for sub in self.subscribers.values() {
             if sub.outbound.takes_clipboard_writes()
-                && let Err(err) = sub.outbound.try_send_message(0, message.clone())
+                && let Err(err) = sub
+                    .outbound
+                    .send_clipboard_write(self.pane_id, message.clone())
             {
                 tracing::warn!(pane_id = %self.pane_id, error = %err, "failed to send a clipboard write");
             }
@@ -2110,6 +2117,8 @@ impl PaneActor {
 
     async fn close_and_reap(&mut self, force: bool) -> Result<Option<i32>, DaemonError> {
         self.closing_tx.send_replace(true);
+        // A program may end right after its write; `PaneClosed` takes it along.
+        self.send_clipboard_write();
         self.mouse.forget_held();
         self.input.take();
 

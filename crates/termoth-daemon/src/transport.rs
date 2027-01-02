@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::env;
 use std::fmt;
@@ -6,8 +7,8 @@ use std::io;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use termoth_protocol::{
     DaemonMessage, ENVELOPE_HEADER_LEN, Envelope, EnvelopeHeader, FRAME_HEADER_LEN, FrameHeader,
-    Lane, MAX_FRAME_BYTES, ProtocolError, decode_payload, encode_frame,
+    Lane, MAX_FRAME_BYTES, PaneId, ProtocolError, decode_payload, encode_frame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
@@ -796,6 +797,13 @@ pub(crate) enum OutboundStatus {
     Closed,
 }
 
+/// The clipboard writes still to be written, the latest of each pane.
+type ClipboardSlots = Arc<StdMutex<HashMap<PaneId, Vec<u8>>>>;
+
+fn lock_slots(slots: &ClipboardSlots) -> std::sync::MutexGuard<'_, HashMap<PaneId, Vec<u8>>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Bounded dual-lane outbound handle for one connected client.
 ///
 /// Uses non-blocking `try_send` so a stalled UI client can never block `termothd` or any other
@@ -806,26 +814,36 @@ pub(crate) struct ClientOutbound {
     render_tx: mpsc::Sender<Vec<u8>>,
     /// Shared with the clones that pane subscriptions hold.
     takes_clipboard: Arc<AtomicBool>,
+    clipboard: ClipboardSlots,
+    clipboard_ready: mpsc::Sender<()>,
 }
 
 pub(crate) struct ClientOutboundReceiver {
     control_rx: mpsc::Receiver<Vec<u8>>,
     render_rx: mpsc::Receiver<Vec<u8>>,
+    clipboard: ClipboardSlots,
+    clipboard_ready: mpsc::Receiver<()>,
 }
 
 impl ClientOutbound {
     pub(crate) fn channel() -> (Self, ClientOutboundReceiver) {
         let (control_tx, control_rx) = mpsc::channel(CONTROL_OUTBOUND_CAPACITY);
         let (render_tx, render_rx) = mpsc::channel(RENDER_OUTBOUND_CAPACITY);
+        let (ready_tx, ready_rx) = mpsc::channel(1);
+        let clipboard = ClipboardSlots::default();
         (
             Self {
                 control_tx,
                 render_tx,
                 takes_clipboard: Arc::default(),
+                clipboard: Arc::clone(&clipboard),
+                clipboard_ready: ready_tx,
             },
             ClientOutboundReceiver {
                 control_rx,
                 render_rx,
+                clipboard,
+                clipboard_ready: ready_rx,
             },
         )
     }
@@ -838,22 +856,49 @@ impl ClientOutbound {
         self.takes_clipboard.load(Ordering::Relaxed)
     }
 
+    /// Queues a pane's clipboard write behind the control messages, of which it takes no place:
+    /// it replaces the one of that pane still waiting. A `PaneClosed` of the pane takes it along.
+    pub(crate) fn send_clipboard_write(
+        &self,
+        pane_id: PaneId,
+        msg: DaemonMessage,
+    ) -> Result<(), DaemonError> {
+        let frame = encode_frame(msg.default_lane(), &Envelope::new(0, msg))?;
+        lock_slots(&self.clipboard).insert(pane_id, frame);
+        // Full means the writer is already told.
+        let _ = self.clipboard_ready.try_send(());
+        Ok(())
+    }
+
     pub(crate) fn try_send_message(
         &self,
         req_id: u64,
         msg: DaemonMessage,
     ) -> Result<OutboundStatus, DaemonError> {
         let lane = msg.default_lane();
-        let frame = encode_frame(lane, &Envelope::new(req_id, msg))?;
+        let closing = match &msg {
+            DaemonMessage::PaneClosed { pane_id, .. } => Some(*pane_id),
+            _ => None,
+        };
+        let mut frame = encode_frame(lane, &Envelope::new(req_id, msg))?;
         let tx = match lane {
             Lane::ControlInput | Lane::EventsHooks => &self.control_tx,
             Lane::RenderDelta | Lane::Snapshot => &self.render_tx,
         };
-        match tx.try_send(frame) {
-            Ok(()) => Ok(OutboundStatus::Sent),
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(OutboundStatus::Full),
-            Err(mpsc::error::TrySendError::Closed(_)) => Ok(OutboundStatus::Closed),
+        let permit = match tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => return Ok(OutboundStatus::Full),
+            Err(mpsc::error::TrySendError::Closed(())) => return Ok(OutboundStatus::Closed),
+        };
+        // One queue entry with the close: the client drops a write that names a closed pane.
+        if let Some(mut write) =
+            closing.and_then(|pane_id| lock_slots(&self.clipboard).remove(&pane_id))
+        {
+            write.append(&mut frame);
+            frame = write;
         }
+        permit.send(frame);
+        Ok(OutboundStatus::Sent)
     }
 
     /// Awaits space on the control lane for direct request replies (bounded by a short timeout
@@ -884,6 +929,11 @@ impl ClientOutboundReceiver {
                 biased;
                 // A closed lane is skipped, so the other one is still written out.
                 Some(frame) = self.control_rx.recv() => frame,
+                // Empty when a close has taken the write with it.
+                Some(()) = self.clipboard_ready.recv() => lock_slots(&self.clipboard)
+                    .drain()
+                    .flat_map(|(_, frame)| frame)
+                    .collect(),
                 Some(frame) = self.render_rx.recv() => frame,
                 else => break,
             };
