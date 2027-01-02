@@ -134,10 +134,15 @@ fn configure_app_menus(cx: &mut App) {
 /// Takes the Dock's Quit and a scripted quit over, which GPUI would let end the app unasked.
 #[cfg(target_os = "macos")]
 fn take_system_quits() -> async_channel::Receiver<()> {
-    // One slot: a request that nobody has taken means the app cannot ask, and the next one
-    // terminates it.
+    // One slot: quits that arrive before the first is taken are one request, and are held too.
+    // Only a closed channel, with nobody left to ask, lets the app terminate.
     let (requests, received) = async_channel::bounded(1);
-    if let Err(err) = termoth_macos::intercept_quit(move || requests.try_send(()).is_ok()) {
+    let held = move || {
+        !requests
+            .try_send(())
+            .is_err_and(|refused| refused.is_closed())
+    };
+    if let Err(err) = termoth_macos::intercept_quit(held) {
         tracing::warn!(error = %err, "the Dock's Quit ends the app without asking");
     }
     received
