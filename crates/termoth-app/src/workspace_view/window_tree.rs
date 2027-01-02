@@ -23,7 +23,7 @@ impl WorkspaceView {
 
     /// Whether any window of the app holds `pane`.
     pub(super) fn is_placed(&self, pane: PaneId, cx: &App) -> bool {
-        self.app.model.read(cx).windows().holder(pane).is_some()
+        self.app.model.read(cx).windows().is_placed(pane)
     }
 
     pub(super) fn edit_tree<R>(

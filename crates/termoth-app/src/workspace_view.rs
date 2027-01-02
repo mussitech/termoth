@@ -1,4 +1,5 @@
 mod agent_bar;
+mod all_windows;
 mod app_activate;
 mod app_link;
 mod app_quit;
@@ -75,6 +76,7 @@ use termoth_ui::{
 };
 
 use self::agent_bar::AgentBar;
+use self::all_windows::SavedActive;
 pub(crate) use self::daemon_pump::{WindowAddress, poll_pane_processes, pump_daemon_events};
 use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
@@ -82,7 +84,7 @@ use self::new_terminals::NewTerminals;
 use self::notices::{DaemonNotice, FooterNotices};
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
-use self::resume::ResumeView;
+use self::resume::{ResumeView, take_workspace};
 use self::settings_screen::SettingsScreen;
 pub(crate) use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
@@ -167,8 +169,7 @@ use crate::runtime::{
     SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
 };
 use crate::state_persist::{
-    Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
-    layout_for_connection,
+    Choice, LatestLayout, SavedSwitch, StatePersistError, UiStateSaver, layout_for_connection,
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
@@ -622,11 +623,18 @@ impl WorkspaceView {
         cx.on_release(|this, cx| {
             let key = this.win.key;
             this.shared.update(cx, |shared, _| shared.leave_window(key));
-            this.save_before_quit(cx);
+            this.close_unused_shells(cx);
+            this.save_waiting(cx);
             // After the save, which reads the tree that goes with the window.
             this.app
                 .model
                 .update(cx, |model, _| model.close_window(key));
+            // The saver goes on for the other windows; after the last one the app quits.
+            if this.app.model.read(cx).windows().is_empty()
+                && let Some(saver) = this.ui_state_saver.as_deref()
+            {
+                saver.finish();
+            }
             for dismissed in this.take_back_notifications(cx) {
                 dismissed.detach();
             }
@@ -795,23 +803,9 @@ impl WorkspaceView {
         view
     }
 
-    fn layout_snapshot(&self, cx: &App) -> Option<PersistedUiState> {
-        // A closed window has no tree, and must not save an empty one.
-        if !self.app.model.read(cx).windows().is_open(self.win.key) {
-            return None;
-        }
-        let shared = self.shared.read(cx);
-        let redactor = self.redactor.as_deref()?;
-        let mut snapshot = PersistedUiState::capture(&self.tree(cx), Some(redactor));
-        snapshot.set_daemon_stamp(shared.layout_daemon);
-        snapshot.keep_choices_of(&shared.persisted_ui);
-        self.write_sessions(&mut snapshot, cx);
-        Some(snapshot)
-    }
-
     /// An empty layout still waiting for its panes must not replace the saved one.
     fn layout_pending(&self, cx: &App) -> bool {
-        !self.shared.read(cx).persisted_hydrated && self.tree(cx).projects().is_empty()
+        !self.shared.read(cx).persisted_hydrated && self.no_workspaces(cx)
     }
 
     /// Saves a change nobody made by hand.
@@ -828,7 +822,7 @@ impl WorkspaceView {
         let Some(saver) = self.ui_state_saver.as_deref() else {
             return;
         };
-        if self.layout_pending(cx) || shared.resume.hold_save() {
+        if shared.leaving || self.layout_pending(cx) || shared.resume.hold_save() {
             return;
         }
         if let Some(snapshot) = self.layout_snapshot(cx) {
@@ -3254,12 +3248,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_where_held(pane_id, cx) {
-            return;
-        }
         // Judged before the tab is added, which may make it the active one.
         let follow =
             resume_takes_focus(asked, self.person_at(cx), self.has_modal_or_inline_focus());
+        if self.is_held_elsewhere(pane_id, cx) {
+            // Raising it takes the keyboard from whatever window the person is in.
+            if follow && window.is_window_active() {
+                self.show_where_held(pane_id, cx);
+            }
+            return;
+        }
         if !self.tree(cx).contains_pane(pane_id) {
             let summary = match pane {
                 ResumedPane::Listed(summary) => summary,
@@ -3676,16 +3674,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<LatestLayout, StatePersistError> {
-        let mut mine = if self.tree(cx).projects().is_empty() {
-            self.shared.read(cx).persisted_ui.clone()
-        } else {
+        if !self.tree(cx).projects().is_empty() {
             self.close_transient_overlays(cx);
             self.win.live_drag = None;
-            let mut mine = PersistedUiState::capture(&self.tree(cx), self.redactor.as_deref());
-            mine.set_daemon_stamp(self.shared.read(cx).layout_daemon);
-            self.write_sessions(&mut mine, cx);
-            mine
-        };
+        }
+        let kept = self
+            .shared
+            .update(cx, |shared, _| shared.kept_layout.take());
+        let mut mine = kept.unwrap_or_else(|| self.layout_in_memory(cx));
         mine.keep_choices_of(&self.shared.read(cx).persisted_ui);
         // Before reading, so that no other window goes on from what is read here.
         let has_turn = self.shared.update(cx, |shared, _| {
@@ -3729,6 +3725,10 @@ impl WorkspaceView {
         }
         self.win.canvases.clear();
         self.edit_tree(cx, |tree| *tree = WorkspaceTree::new());
+        // What closed windows held is in `mine`.
+        self.app
+            .model
+            .update(cx, |model, _| model.forget_left_windows());
         // The terminals were listed before this window had the turn, so what the file says was
         // opened is looked at once more, with a new list.
         self.shared.update(cx, |shared, _| {
@@ -3740,7 +3740,6 @@ impl WorkspaceView {
             let settled = recall.all(|tab| tab.opened.is_empty() && tab.asked.is_empty());
             shared.resume.reset(has_turn && settled);
         });
-        self.win.resume.standing_in.clear();
         self.win.section_motion.clear();
         self.win.hovered_sidebar_project = None;
         self.win.hovered_sidebar_tab = None;
@@ -4014,10 +4013,12 @@ impl WorkspaceView {
         // First hydration on connect restores persisted workspace order, colors, collapse flags,
         // pinned tabs, and custom tab/pane names for live panes.
         let mut hydrated_panes: HashSet<PaneId> = HashSet::new();
-        if !self.shared.read(cx).persisted_hydrated && self.tree(cx).projects().is_empty() {
+        if !self.shared.read(cx).persisted_hydrated && self.no_workspaces(cx) {
             let saved_workspaces = self.shared.read(cx).persisted_ui.workspaces.clone();
-            let mut saved_active = None;
+            let mut saved_active = SavedActive::default();
             for ws in saved_workspaces {
+                let key = self.window_for(ws.window, cx);
+                let shown = saved_active.shows(key, &self.shared.read(cx).persisted_ui, &ws);
                 let ws_color = ws.resolved_color();
                 let ws_collapsed = ws.collapsed;
                 let mut matched_tabs: Vec<(crate::state_persist::PersistedTab, Vec<PaneId>)> =
@@ -4053,17 +4054,16 @@ impl WorkspaceView {
                     default_workspace_name(&root_path, self.shared.read(cx).home_dir.as_deref())
                 };
 
-                let Some(project_id) = self.add_empty_workspace(&ws_name, root_path.clone(), cx)
+                let Some(project_id) =
+                    self.add_empty_workspace(key, &ws_name, root_path.clone(), cx)
                 else {
                     continue;
                 };
-                let _ = self.edit_tree(cx, |tree| tree.set_project_color(project_id, ws_color));
-                let _ = self.edit_tree(cx, |tree| {
+                let _ = self.edit_tree_of(key, cx, |tree| {
+                    tree.set_project_color(project_id, ws_color)?;
                     tree.set_project_collapsed(project_id, ws_collapsed)
                 });
-                if ws.active {
-                    saved_active = Some(project_id);
-                }
+                saved_active.take(key, project_id, ws.active, shown);
 
                 let mut pinned_tab_ids: Vec<TabId> = Vec::new();
                 let mut selected_tab = None;
@@ -4083,7 +4083,7 @@ impl WorkspaceView {
                     let live = live_panes.iter().map(|&pane| (pane.0, pane)).collect();
                     if let Some(root) = split_of(&persisted_tab, &live) {
                         // Its terminals then get a tab each, below.
-                        if let Err(err) = self.edit_tree(cx, |tree| {
+                        if let Err(err) = self.edit_tree_of(key, cx, |tree| {
                             add_split_tab(tree, project_id, tab_id, initial_title, &root)
                         }) {
                             tracing::warn!(error = %err, "could not restore a tab");
@@ -4091,12 +4091,13 @@ impl WorkspaceView {
                     }
 
                     if let Some(custom) = persisted_tab.custom_title {
-                        let _ = self.edit_tree(cx, |tree| tree.rename_tab(tab_id, Some(custom)));
+                        let _ = self
+                            .edit_tree_of(key, cx, |tree| tree.rename_tab(tab_id, Some(custom)));
                     }
                     for (raw_pane_id, custom_pane_title) in persisted_tab.pane_titles {
                         let pid = PaneId(raw_pane_id);
                         if live_panes.contains(&pid) {
-                            let _ = self.edit_tree(cx, |tree| {
+                            let _ = self.edit_tree_of(key, cx, |tree| {
                                 tree.rename_pane(pid, Some(custom_pane_title))
                             });
                         }
@@ -4109,16 +4110,14 @@ impl WorkspaceView {
                     }
                 }
                 for pinned_id in pinned_tab_ids {
-                    let _ = self.edit_tree(cx, |tree| tree.toggle_pin_tab(pinned_id));
+                    let _ = self.edit_tree_of(key, cx, |tree| tree.toggle_pin_tab(pinned_id));
                 }
                 if let Some(tab_id) = selected_tab {
-                    let _ = self.edit_tree(cx, |tree| tree.select_tab(project_id, tab_id));
+                    let _ = self.edit_tree_of(key, cx, |tree| tree.select_tab(project_id, tab_id));
                 }
                 self.queue_recall(project_id, ws.recall, cx);
             }
-            if let Some(project_id) = saved_active {
-                let _ = self.edit_tree(cx, |tree| tree.select_project(project_id));
-            }
+            self.show_restored(saved_active, cx);
             self.shared
                 .update(cx, |shared, _| shared.persisted_hydrated = true);
         }
@@ -4127,7 +4126,7 @@ impl WorkspaceView {
             let recorded = self.adopt_recorded(&summary_by_id, cx);
             ordered_ids.retain(|pane_id| !recorded.contains(pane_id));
             let windows = self.app.model.read(cx);
-            let placed = |pane| windows.windows().holder(pane).is_some();
+            let placed = |pane| windows.windows().is_placed(pane);
             let unplaced: HashSet<PaneId> = ordered_ids
                 .iter()
                 .copied()
@@ -4141,7 +4140,7 @@ impl WorkspaceView {
         }
 
         if nothing_listed {
-            if self.tree(cx).projects().is_empty() {
+            if self.no_workspaces(cx) {
                 let cwd =
                     self.new_terminal_cwd(self.shared.read(cx).default_cwd.clone(), None, None, cx);
                 self.spawn_pane_request(cwd, None, SpawnPurpose::Initial, cx);
@@ -4831,14 +4830,17 @@ impl WorkspaceView {
             self.win.hovered_sidebar_project = None;
         }
         let prev_pane = self.tree(cx).active_pane();
-        let Ok(mut pane_ids) = self.edit_tree(cx, |tree| tree.close_project(project_id)) else {
+        let key = self.win.key;
+        let taken = self.app.model.update(cx, |model, cx| {
+            self.shared.update(cx, |shared, _| {
+                model.edit_tree(key, |tree| {
+                    take_workspace(tree, &mut shared.resume, project_id)
+                })
+            })
+        });
+        let Some(pane_ids) = taken else {
             return;
         };
-        let tree = self.tree(cx);
-        pane_ids.extend(self.shared.update(cx, |shared, _| {
-            shared.resume.drop_workspace(project_id, &tree)
-        }));
-        self.win.resume.standing_in.remove(&project_id);
         for pane_id in pane_ids {
             self.discard_pane(pane_id, window, cx);
             self.cleanup_closed_pane_control_plane(pane_id, cx);

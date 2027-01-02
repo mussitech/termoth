@@ -59,7 +59,7 @@ impl Abandoned {
     /// The terminal is ended only when no window holds it: a list may have placed it, and a
     /// saved tab may be answered with one that was already running.
     pub(super) fn ends<A>(&self, windows: &Windows<A>) -> bool {
-        windows.holder(self.pane_id).is_none()
+        !windows.is_placed(self.pane_id)
     }
 }
 
@@ -71,6 +71,17 @@ pub(super) struct ResumeAnswer {
     pub(super) current: bool,
 }
 
+impl ResumeAnswer {
+    /// The terminal to end when the window that asked is gone: one started for this request
+    /// that has no place. One that was already running is left as it is.
+    fn orphan<A>(&self, windows: &Windows<A>) -> Option<PaneId> {
+        match self.outcome {
+            Ok(MthopResumeOutcome::Started(pane)) if !windows.is_placed(pane) => Some(pane),
+            _ => None,
+        }
+    }
+}
+
 pub(super) enum WindowEffect {
     /// A connection began or ended: what the window held of the last one goes.
     ConnectionChanged {
@@ -78,6 +89,8 @@ pub(super) enum WindowEffect {
         /// `false` for a failed attempt of a connection that was never the active one.
         reset: bool,
     },
+    /// The terminals are about to be dropped: take the layout of every window first.
+    KeepLayout,
     /// The terminals a window held are of a daemon that is gone.
     DropTree,
     /// The saved layout and the live terminals become the tree.
@@ -169,9 +182,9 @@ impl WindowEffect {
             // The first window drops its own while it rebuilds.
             Self::DropTree => Audience::AllButFirst,
             // Handled once: the first window places what other windows do not hold.
-            // shortcut: it alone rebuilds from the saved layout, autosaves and opens saved
-            // tabs; step 4c does that for every window.
-            Self::Connected(_)
+            // It rebuilds from the saved layout for every window.
+            Self::KeepLayout
+            | Self::Connected(_)
             | Self::ListedPanes { .. }
             | Self::Autosave
             | Self::SpawnNextRecall
@@ -230,7 +243,8 @@ impl WindowEffect {
             Self::TimelineChanged => Self::TimelineChanged,
             Self::HookRows => Self::HookRows,
             Self::Redraw => Self::Redraw,
-            Self::Connected(_)
+            Self::KeepLayout
+            | Self::Connected(_)
             | Self::ListedPanes { .. }
             | Self::OpenSpawned(_)
             | Self::ReplaceGone(_)
@@ -317,6 +331,7 @@ impl WorkspaceView {
                     self.find_disconnected(cx);
                 }
             }
+            WindowEffect::KeepLayout => self.keep_layout(cx),
             WindowEffect::DropTree => self.drop_tree(window, cx),
             WindowEffect::Connected(connection) => self.show_connection(*connection, window, cx),
             WindowEffect::ListedPanes { panes, live } => {
@@ -339,7 +354,8 @@ impl WorkspaceView {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             WindowEffect::DetachUnplaced(pane_id) => {
-                if !self.is_placed(pane_id, cx) {
+                let windows = self.app.model.read(cx).windows();
+                if windows.holder(pane_id).is_none() {
                     self.shared.read(cx).daemon.detach_pane(pane_id);
                 }
             }
@@ -482,7 +498,7 @@ impl WorkspaceView {
             self.sync_focus(window, cx);
         }
         // No workspace at all: `sync_existing_panes` asked for the first terminal.
-        let mut auto_spawn = none_live && self.tree(cx).projects().is_empty();
+        let mut auto_spawn = none_live && self.no_workspaces(cx);
         // Saved tabs come back, and then no other terminal is needed.
         self.resume_recall(cx);
         if (changed || none_live)
@@ -503,7 +519,7 @@ impl WorkspaceView {
             .is_some_and(UiStateSaver::has_unsaved);
         if rebuild
             && !hold_save
-            && !self.tree(cx).projects().is_empty()
+            && !self.no_workspaces(cx)
             && (unsaved || self.layout_snapshot(cx) != saved)
         {
             self.schedule_ui_state_save(cx);
@@ -681,6 +697,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let windows = self.app.model.read(cx).windows();
+        if answer.current && !windows.is_open(answer.pending.asked.window) {
+            if let Some(pane) = answer.orphan(windows) {
+                self.shared.read(cx).daemon.close_pane(pane, false);
+            }
+            // The answer still moves the queue of saved sessions on.
+            return self.resume_next(cx);
+        }
         let ResumeAnswer {
             pending,
             outcome,

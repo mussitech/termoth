@@ -4,7 +4,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use termoth_protocol::PaneId;
-use termoth_ui::layout::WorkspaceTree;
+use termoth_ui::layout::{ProjectId, ProjectState, WorkspaceTree};
 
 /// One window, for the life of the process: never given out again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,12 +49,18 @@ struct WindowEntry<A> {
     last_active: u64,
 }
 
+/// One tree of the layout file, with its window's id and place from the front; `None` for what a
+/// closed window left.
+pub type LayoutTree = (Option<(u32, u32)>, Rc<WorkspaceTree>);
+
 /// The open windows, in the order they opened.
 #[derive(Debug)]
 pub struct Windows<A> {
     open: Vec<WindowEntry<A>>,
     last: u64,
     activations: u64,
+    /// Workspaces of windows that went without closing them. Still saved while others are open.
+    left: Vec<Rc<WorkspaceTree>>,
 }
 
 impl<A> Default for Windows<A> {
@@ -63,6 +69,7 @@ impl<A> Default for Windows<A> {
             open: Vec::new(),
             last: 0,
             activations: 0,
+            left: Vec::new(),
         }
     }
 }
@@ -115,8 +122,76 @@ impl<A> Windows<A> {
             .map(|entry| entry.key)
     }
 
+    /// A window closed by the person holds nothing by now. What one still holds is kept for the
+    /// layout file, as long as another window is there to save it.
     pub fn close(&mut self, key: WindowKey) {
-        self.open.retain(|entry| entry.key != key);
+        if let Some(at) = self.open.iter().position(|entry| entry.key == key) {
+            let entry = self.open.remove(at);
+            if !entry.tree.projects().is_empty() {
+                self.left.push(entry.tree);
+            }
+        }
+        if self.open.is_empty() {
+            self.left.clear();
+        }
+    }
+
+    /// Forgets what closed windows held, once it is back in an open one.
+    pub fn forget_left(&mut self) {
+        self.left.clear();
+    }
+
+    /// What names the window `key` in the layout file.
+    #[must_use]
+    pub fn saved_id(key: WindowKey) -> u32 {
+        u32::try_from(key.0).unwrap_or(u32::MAX)
+    }
+
+    /// Each tree the layout file holds: the open windows in the order they opened, then what
+    /// closed windows left.
+    #[must_use]
+    pub fn layout_trees(&self) -> Vec<LayoutTree> {
+        let place = |of: &WindowEntry<A>| {
+            let before = self.open.iter().filter(|e| e.last_active > of.last_active);
+            u32::try_from(before.count()).unwrap_or(u32::MAX)
+        };
+        let open = self.open.iter().map(|entry| {
+            let slot = (Self::saved_id(entry.key), place(entry));
+            (Some(slot), Rc::clone(&entry.tree))
+        });
+        let left = self.left.iter().map(|tree| (None, self.without_held(tree)));
+        open.chain(left).collect()
+    }
+
+    /// `left` without the terminals an open window has taken since.
+    fn without_held(&self, left: &Rc<WorkspaceTree>) -> Rc<WorkspaceTree> {
+        let mut tree = Rc::clone(left);
+        let tabs = left.projects().iter().flat_map(|project| &project.tabs);
+        for pane in tabs.flat_map(|tab| tab.root.pane_ids()) {
+            if self.holder(pane).is_some() {
+                // Listed just now, so it is there to close.
+                let _ = Rc::make_mut(&mut tree).close_pane(pane);
+            }
+        }
+        tree
+    }
+
+    /// Whether `pane` has a place: in an open window, or in what a closed one left.
+    #[must_use]
+    pub fn is_placed(&self, pane: PaneId) -> bool {
+        self.holder(pane).is_some() || self.left.iter().any(|tree| tree.contains_pane(pane))
+    }
+
+    /// The workspaces of every open window.
+    pub fn projects(&self) -> impl Iterator<Item = &ProjectState> {
+        self.open.iter().flat_map(|entry| entry.tree.projects())
+    }
+
+    /// The window that has the workspace `project`.
+    #[must_use]
+    pub fn window_of(&self, project: ProjectId) -> Option<WindowKey> {
+        let has = |entry: &&WindowEntry<A>| entry.tree.projects().iter().any(|p| p.id == project);
+        self.open.iter().find(has).map(|entry| entry.key)
     }
 
     #[must_use]
@@ -248,5 +323,45 @@ mod tests {
         assert_eq!(windows.home_of(Path::new("/web")), Some(second));
         windows.activated(first);
         assert_eq!(windows.home_of(Path::new("/web")), Some(first));
+    }
+
+    /// The file keeps what a window held when it went without closing it; one the person closed
+    /// leaves nothing, and neither does the last one.
+    #[test]
+    fn releasing_a_window_keeps_its_workspaces_in_the_layout_while_another_is_open() {
+        let mut windows = Windows::default();
+        let (first, second) = (windows.open(()), windows.open(()));
+        for (key, id) in [(first, 1), (second, 2)] {
+            let added = windows.edit_tree(key, |tree| {
+                tree.add_empty_project(ProjectId(id), "api", Path::new("/api"))
+            });
+            assert!(added.is_ok());
+        }
+        let held = |windows: &Windows<()>| {
+            let trees = windows.layout_trees();
+            let projects = trees.iter().flat_map(|(_, tree)| tree.projects());
+            projects.map(|project| project.id.0).collect::<Vec<_>>()
+        };
+        windows.close(first);
+        assert_eq!(held(&windows), [2, 1]);
+        // A terminal of the released window has a place still, and is listed once when an open
+        // window takes it.
+        let (mut released, pane) = (Windows::default(), PaneId(9));
+        let (kept, gone) = (released.open(()), released.open(()));
+        let add = |tree: &mut WorkspaceTree| {
+            tree.add_project(ProjectId(3), "web", "/web", TabId(1), "sh", pane)
+        };
+        assert!(released.edit_tree(gone, add).is_ok());
+        released.close(gone);
+        assert!(released.is_placed(pane) && released.holder(pane).is_none());
+        assert!(released.edit_tree(kept, add).is_ok());
+        let trees = released.layout_trees();
+        let holding = trees.iter().filter(|(_, tree)| tree.contains_pane(pane));
+        assert_eq!(holding.count(), 1);
+        let third = windows.open(());
+        windows.close(third);
+        assert_eq!(held(&windows), [2, 1]);
+        windows.close(second);
+        assert!(held(&windows).is_empty());
     }
 }

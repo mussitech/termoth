@@ -32,6 +32,7 @@ use super::{
     resume_takes_focus, sanitize_local_cwd,
 };
 use crate::agent_panes::agent_of;
+use crate::app_model::{ModelEvent, WindowKey};
 use crate::chrome::UNKNOWN_EXIT;
 use crate::chrome::agent_view::resume_refusal_text;
 use crate::chrome::resume_header::{ResumeButton, ResumeHeader};
@@ -65,6 +66,11 @@ struct PendingTab {
 }
 
 impl PendingTab {
+    /// All its terminals are open; a split also needs a list, `listed`, that showed them alive.
+    fn is_ready(&self, listed: bool) -> bool {
+        self.missing() == 0 && (listed || self.tab.pane_ids.len() == 1)
+    }
+
     fn missing(&self) -> usize {
         self.tab
             .pane_ids
@@ -101,6 +107,8 @@ pub(super) struct ResumeState {
     tags_written: Option<LayoutWrite>,
     /// The tab and saved terminal a shell was asked for, until it arrives.
     spawning: Option<(u64, u64)>,
+    /// The tab each workspace, of any window, shows while its saved one waits.
+    pub(super) standing_in: HashMap<ProjectId, TabId>,
     /// Held while this window has tabs to open.
     claim: Option<RecallClaim>,
     /// The file may say more than this window knows: see the module's text.
@@ -136,8 +144,7 @@ pub(super) struct ResumeState {
 #[derive(Default)]
 pub(super) struct ResumeView {
     hidden: bool,
-    /// The tab each workspace shows while its saved one waits, and the presses at that moment.
-    pub(super) standing_in: HashMap<ProjectId, TabId>,
+    /// The presses when a tab of this window last started to stand in for a saved one.
     presses: u64,
     _visibility: Option<Subscription>,
 }
@@ -217,6 +224,7 @@ impl ResumeState {
         self.relist = false;
         self.fresh.clear();
         self.queue.clear();
+        self.standing_in.clear();
         self.seen = None;
     }
 
@@ -459,6 +467,26 @@ impl ResumeState {
             .collect()
     }
 
+    /// For a window that went without closing its workspaces: gives up the terminals opened
+    /// for its waiting tabs that nothing ran in, and returns them. The tabs stay waiting.
+    pub(super) fn release_shells(&mut self, projects: &[ProjectId]) -> Vec<PaneId> {
+        let mut unused = Vec::new();
+        let shells = &mut self.shells;
+        for waiting in self.pending.iter_mut().chain(&mut self.failed) {
+            if projects.contains(&waiting.project) {
+                waiting.tab.opened.retain(|_, pane| {
+                    let ours = shells.get(&PaneId(*pane)).is_some_and(|shell| shell.ours);
+                    if ours {
+                        shells.remove(&PaneId(*pane));
+                        unused.push(PaneId(*pane));
+                    }
+                    !ours
+                });
+            }
+        }
+        unused
+    }
+
     /// Keeps the terminal opened for the place `asked`. `false` when its tab waits no longer.
     fn keep_shell(
         &mut self,
@@ -498,6 +526,7 @@ impl ResumeState {
             .collect();
         self.pending.retain(|pending| pending.project != project);
         self.failed.retain(|pending| pending.project != project);
+        self.standing_in.remove(&project);
         for pane in &panes {
             self.shells.remove(pane);
         }
@@ -505,12 +534,28 @@ impl ResumeState {
     }
 }
 
+/// Takes a workspace out of its window. Returns the terminals that end with it.
+pub(super) fn take_workspace(
+    tree: &mut WorkspaceTree,
+    resume: &mut ResumeState,
+    project: ProjectId,
+) -> Option<Vec<PaneId>> {
+    let mut panes = tree.close_project(project).ok()?;
+    panes.extend(resume.drop_workspace(project, tree));
+    Some(panes)
+}
+
 impl WorkspaceView {
-    /// Adds the records, folders and the tabs still to be opened to a snapshot of the tree.
-    pub(super) fn write_sessions(&self, snapshot: &mut PersistedUiState, cx: &App) {
+    /// Adds the records, folders and the tabs still to be opened to a snapshot of `tree`.
+    pub(super) fn write_sessions(
+        &self,
+        snapshot: &mut PersistedUiState,
+        tree: &WorkspaceTree,
+        cx: &App,
+    ) {
         let shared = self.shared.read(cx);
         // The snapshot lists workspaces and tabs in the tree's order.
-        for (saved, project) in snapshot.workspaces.iter_mut().zip(self.tree(cx).projects()) {
+        for (saved, project) in snapshot.workspaces.iter_mut().zip(tree.projects()) {
             for tab in &mut saved.tabs {
                 for &pane in &tab.pane_ids {
                     if let Some(session) = shared.resume.memory.record(PaneId(pane)) {
@@ -531,7 +576,7 @@ impl WorkspaceView {
             // One selected tab: the waiting one, until the person leaves the tab standing in.
             if saved.recall.iter().any(|tab| tab.selected) {
                 let stands_in =
-                    self.win.resume.standing_in.get(&project.id) == Some(&project.active_tab);
+                    shared.resume.standing_in.get(&project.id) == Some(&project.active_tab);
                 let losing = if stands_in {
                     &mut saved.tabs
                 } else {
@@ -547,17 +592,16 @@ impl WorkspaceView {
     /// Saves the layout when the shown tab or a folder changed: neither has an event of its own.
     fn save_moved_layout(&mut self, cx: &mut App) {
         let mut hasher = DefaultHasher::new();
-        self.tree(cx).active_project_id().hash(&mut hasher);
-        for project in self.tree(cx).projects() {
-            project.active_tab.hash(&mut hasher);
-            for pane in project.tabs.iter().flat_map(|tab| tab.root.pane_ids()) {
-                let cwd = self
-                    .shared
-                    .read(cx)
-                    .panes
-                    .get(&pane)
-                    .and_then(|entry| entry.cwd.as_deref());
-                cwd.hash(&mut hasher);
+        // Every window's, or two windows would find a change in turn.
+        for (_, tree) in self.app.model.read(cx).windows().layout_trees() {
+            tree.active_project_id().hash(&mut hasher);
+            for project in tree.projects() {
+                project.active_tab.hash(&mut hasher);
+                for pane in project.tabs.iter().flat_map(|tab| tab.root.pane_ids()) {
+                    let panes = &self.shared.read(cx).panes;
+                    let cwd = panes.get(&pane).and_then(|entry| entry.cwd.as_deref());
+                    cwd.hash(&mut hasher);
+                }
             }
         }
         let now = hasher.finish();
@@ -579,14 +623,21 @@ impl WorkspaceView {
         tabs: Vec<PersistedTab>,
         cx: &mut App,
     ) {
+        let windows = self.app.model.read(cx).windows();
+        let shown = windows
+            .projects()
+            .find(|p| p.id == project)
+            .map(|p| p.active_tab);
+        let own = windows.window_of(project) == Some(self.win.key);
         if tabs.iter().any(|tab| tab.selected)
-            && let Some(shown) = self.tree(cx).projects().iter().find(|p| p.id == project)
+            && let Some(shown) = shown
         {
-            self.win
-                .resume
-                .standing_in
-                .insert(project, shown.active_tab);
-            self.win.resume.presses = self.win.presses;
+            self.shared.update(cx, |shared, _| {
+                shared.resume.standing_in.insert(project, shown)
+            });
+            if own {
+                self.win.resume.presses = self.win.presses;
+            }
         }
         self.shared
             .update(cx, |shared, _| shared.resume.queue(project, tabs));
@@ -602,9 +653,13 @@ impl WorkspaceView {
             .waiting()
             .map(|tab| tab.project)
             .collect();
-        self.edit_tree(cx, |tree| {
-            tree.keep_when_empty(|project| waiting.contains(&project))
-        });
+        let windows = self.app.model.read(cx).windows();
+        let keys: Vec<WindowKey> = windows.iter().map(|(key, _)| key).collect();
+        for key in keys {
+            self.edit_tree_of(key, cx, |tree| {
+                tree.keep_when_empty(|project| waiting.contains(&project))
+            });
+        }
     }
 
     /// For a window that follows: asks for the turn and then for the terminals. The answer comes
@@ -662,20 +717,19 @@ impl WorkspaceView {
         cx: &mut App,
     ) {
         let mut saved = file.workspaces;
-        let tree = self.tree(cx);
-        let projects = tree.projects();
-        let own: Vec<(&str, &Path)> = projects
-            .iter()
+        let trees = self.app.model.read(cx).windows().layout_trees();
+        let projects = || trees.iter().flat_map(|(_, tree)| tree.projects());
+        let own: Vec<(&str, &Path)> = projects()
             .map(|project| (project.name.as_str(), project.root_path.as_path()))
             .collect();
         let mut followed = Vec::new();
-        for (project, at) in projects.iter().zip(match_workspaces(&own, &saved)) {
+        for (project, at) in projects().zip(match_workspaces(&own, &saved)) {
             // One not in the file keeps the tabs this window has for it.
             let Some(workspace) = at.and_then(|at| saved.get_mut(at)).map(std::mem::take) else {
                 continue;
             };
             let model = self.app.model.read(cx);
-            let in_tree = |pane| model.windows().holder(pane).is_some();
+            let in_tree = |pane| model.windows().is_placed(pane);
             let tabs = self
                 .shared
                 .read(cx)
@@ -717,10 +771,17 @@ impl WorkspaceView {
         }
     }
 
-    /// The last chance of a save that waits, and of the saver's last write. Without the turn the
-    /// first is given up: the file then belongs to the window opening tabs. Runs when the app
-    /// quits and when the window goes, whichever is first; the second time nothing is left.
+    /// The saver's last write, when the app quits: after it nothing more reaches the file.
     pub(super) fn save_before_quit(&mut self, cx: &mut App) {
+        self.save_waiting(cx);
+        if let Some(saver) = self.ui_state_saver.as_deref() {
+            saver.finish();
+        }
+    }
+
+    /// The last chance of a save that waits. Without the turn it is given up: the file then
+    /// belongs to the process opening tabs.
+    pub(super) fn save_waiting(&mut self, cx: &mut App) {
         self.record_highlighted_font();
         if self.shared.read(cx).resume.save_due.get() {
             self.shared.update(cx, |shared, _| {
@@ -730,9 +791,6 @@ impl WorkspaceView {
             // next start drops the others.
             self.follow_file(|_| true, cx);
             self.save_if_due(cx);
-        }
-        if let Some(saver) = self.ui_state_saver.as_deref() {
-            saver.finish();
         }
     }
 
@@ -775,10 +833,9 @@ impl WorkspaceView {
     /// The waiting tab to open next: a half open one, then what the person is looking at.
     fn next_recall(&self, cx: &App) -> Option<usize> {
         let shared = self.shared.read(cx);
-        let tree = self.tree(cx);
-        let projects = tree.projects();
-        let shown: usize = projects
-            .iter()
+        let windows = self.app.model.read(cx).windows();
+        let shown: usize = windows
+            .projects()
             .flat_map(|project| &project.tabs)
             .map(|tab| tab.pane_count())
             .sum();
@@ -791,7 +848,7 @@ impl WorkspaceView {
             .iter()
             .enumerate()
             .filter(|(_, pending)| pending.missing() > 0)
-            .filter(|(_, pending)| projects.iter().any(|p| p.id == pending.project))
+            .filter(|(_, pending)| windows.window_of(pending.project).is_some())
             .filter(|(_, pending)| pending.missing() <= room || open == 0)
             .min_by_key(|(_, pending)| {
                 (
@@ -841,9 +898,11 @@ impl WorkspaceView {
             return;
         };
         let root = self
-            .tree(cx)
+            .app
+            .model
+            .read(cx)
+            .windows()
             .projects()
-            .iter()
             .find(|project| project.id == pending.project)
             .and_then(|project| sanitize_local_cwd(project.root_path.to_str()?))
             .unwrap_or_else(|| self.shared.read(cx).default_cwd.clone());
@@ -885,13 +944,15 @@ impl WorkspaceView {
             shared.resume.lists_after = Some(Instant::now());
             shared.resume.spawning.take()
         });
-        let holder = self.app.model.read(cx).windows().holder(pane_id);
-        if let Some(holder) = holder {
+        let windows = self.app.model.read(cx).windows();
+        let (holder, placed) = (windows.holder(pane_id), windows.is_placed(pane_id));
+        if placed {
             // The same tag was asked for before: this terminal got its tab meanwhile.
             if let Some((serial, old)) = asked {
                 if let Some(title) = self.shared.update(cx, |shared, _| {
                     shared.resume.already_in_a_tab(serial, old, pane_id)
-                }) {
+                }) && let Some(holder) = holder
+                {
                     let _ = self
                         .edit_tree_of(holder, cx, |tree| tree.rename_pane(pane_id, Some(title)));
                 }
@@ -939,7 +1000,7 @@ impl WorkspaceView {
         let placed: HashSet<PaneId> = live
             .keys()
             .copied()
-            .filter(|pane| model.windows().holder(*pane).is_some())
+            .filter(|pane| model.windows().is_placed(*pane))
             .collect();
         let free = |pane: PaneId| {
             live.get(&pane)
@@ -963,24 +1024,45 @@ impl WorkspaceView {
         })
     }
 
-    /// Shows every waiting tab whose terminals are all open. A split waits until a list of
-    /// terminals, `listed`, has shown them all alive.
+    /// [`Self::show_own_recalls`], and has each other window show its own.
     pub(super) fn show_ready_recalls(
         &mut self,
         listed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        while let Some(index) = self
+        self.show_own_recalls(listed, window, cx);
+        let windows = self.app.model.read(cx).windows();
+        let others: BTreeSet<WindowKey> = self
             .shared
             .read(cx)
             .resume
             .pending
             .iter()
-            .position(|pending| {
-                pending.missing() == 0 && (listed || pending.tab.pane_ids.len() == 1)
+            .filter(|pending| pending.is_ready(listed))
+            .filter_map(|pending| windows.window_of(pending.project))
+            .filter(|key| *key != self.win.key)
+            .collect();
+        for window in others {
+            self.tell_other_windows(ModelEvent::Recalls { window, listed }, cx);
+        }
+    }
+
+    /// Shows every waiting tab of this window whose terminals are all open. A split waits until
+    /// a list of terminals, `listed`, has shown them all alive.
+    pub(super) fn show_own_recalls(
+        &mut self,
+        listed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        while let Some(index) = {
+            let windows = self.app.model.read(cx).windows();
+            let pending = &self.shared.read(cx).resume.pending;
+            pending.iter().position(|pending| {
+                pending.is_ready(listed) && windows.window_of(pending.project) == Some(self.win.key)
             })
-        {
+        } {
             if let Some(pending) = self
                 .shared
                 .update(cx, |shared, _| shared.resume.pending.remove(index))
@@ -1043,7 +1125,7 @@ impl WorkspaceView {
             .iter()
             .find(|p| p.id == project)
             .map(|p| p.active_tab)
-            .filter(|shown| self.win.resume.standing_in.get(&project) == Some(shown));
+            .filter(|shown| self.shared.read(cx).resume.standing_in.get(&project) == Some(shown));
         let held = Selection::held(&self.tree(cx));
         let prev_pane = self.tree(cx).active_pane();
         let added = split_of(&pending.tab, &ids).is_some_and(|root| {
@@ -1101,7 +1183,8 @@ impl WorkspaceView {
         let active = self.tree(cx).active_project_id();
         if let Some(shown) = stood_in {
             if tab.selected {
-                self.win.resume.standing_in.remove(&project);
+                self.shared
+                    .update(cx, |shared, _| shared.resume.standing_in.remove(&project));
                 if active != Some(project) || self.win.presses == self.win.resume.presses {
                     let _ = self.edit_tree(cx, |tree| tree.select_tab(project, tab_id));
                 }
@@ -1110,7 +1193,9 @@ impl WorkspaceView {
                 }
             } else if shown == TabId(0) {
                 // The first tab of a workspace that had none.
-                self.win.resume.standing_in.insert(project, tab_id);
+                self.shared.update(cx, |shared, _| {
+                    shared.resume.standing_in.insert(project, tab_id)
+                });
             }
         }
         for (old, &pane) in &ids {
@@ -1572,7 +1657,10 @@ impl WorkspaceView {
         let now = self.person_at(cx);
         let follow = resume_takes_focus(pending.asked, now, self.has_modal_or_inline_focus());
         // One another window holds stays there, and the shell here stays too.
-        let elsewhere = self.show_where_held(new_pane, cx);
+        let elsewhere = self.is_held_elsewhere(new_pane, cx);
+        if elsewhere && follow && window.is_window_active() {
+            self.show_where_held(new_pane, cx);
+        }
         // A list of terminals may have been faster and given it a tab. One the person has named,
         // pinned or split stays, and is gone to instead.
         let arranged = self
@@ -1669,7 +1757,10 @@ impl SharedState {
 
 #[cfg(test)]
 mod tests {
+    use termoth_ui::layout::LayoutError;
+
     use super::*;
+    use crate::app_model::Windows;
     use crate::state_persist::{StatePersistError, load_ui_state, save_ui_state};
 
     fn tab(panes: &[u64]) -> PersistedTab {
@@ -1708,6 +1799,57 @@ mod tests {
         assert!(!state.has_recall(ProjectId(1)));
         // The tab itself still waits, whole.
         assert_eq!(state.recall_of(ProjectId(1)), [tab(&[1, 2])]);
+    }
+
+    /// What closing one window of two ends: its terminals and those opened for its waiting
+    /// tabs, and none of the other window's.
+    #[test]
+    fn closing_one_window_of_two_ends_only_its_terminals() -> Result<(), LayoutError> {
+        let mut windows = Windows::default();
+        let (kept, closed) = (windows.open(()), windows.open(()));
+        windows.edit_tree(kept, |tree| {
+            tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", PaneId(1))
+        })?;
+        windows.edit_tree(closed, |tree| {
+            tree.add_project(ProjectId(2), "web", "/web", TabId(2), "sh", PaneId(2))?;
+            tree.add_tab(ProjectId(2), TabId(3), "sh", PaneId(3))?;
+            tree.add_project(ProjectId(3), "db", "/db", TabId(4), "sh", PaneId(4))
+        })?;
+        let mut resume = ResumeState::default();
+        for (project, old, opened) in [(1, 90, 10), (3, 91, 30), (3, 92, 31)] {
+            let mut waiting = tab(&[old, old + 10]);
+            waiting.opened = BTreeMap::from([(old, opened)]);
+            resume.queue(ProjectId(project), vec![waiting]);
+            let shell = HiddenShell {
+                size: TerminalSize {
+                    cols: 80,
+                    rows: 24,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                cwd: None,
+                // Something already ran in the last one.
+                ours: opened != 31,
+            };
+            resume.shells.insert(PaneId(opened), shell);
+        }
+
+        // Released without being closed: only what nobody has seen or used ends.
+        assert_eq!(
+            resume.release_shells(&[ProjectId(2), ProjectId(3)]),
+            [PaneId(30)]
+        );
+
+        let mut ended = Vec::new();
+        for project in [ProjectId(2), ProjectId(3)] {
+            let panes =
+                windows.edit_tree(closed, |tree| take_workspace(tree, &mut resume, project));
+            ended.extend(panes.into_iter().flatten());
+        }
+        assert_eq!(ended, [PaneId(2), PaneId(3), PaneId(4), PaneId(31)]);
+        assert!(windows.tree(kept).contains_pane(PaneId(1)));
+        assert_eq!(resume.shells_of(ProjectId(1)), [(PaneId(10), true)]);
+        Ok(())
     }
 
     #[test]
