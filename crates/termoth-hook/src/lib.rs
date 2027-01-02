@@ -7,8 +7,9 @@
 //!   socket (`0600` in `0700` dir) or Windows named pipe (protected current-user-SID DACL).
 //! - **Never auto-approve**: Any transport outage, security validation failure,
 //!   oversized/malformed stdin payload, daemon `Error` or `Superseded` returns `{}` so the
-//!   invoking agent CLI applies its own permission rules. An ask Termoth held and nobody answered
-//!   tells the agent to ask the person, where it has such an answer.
+//!   invoking agent CLI applies its own permission rules. An ask Termoth held and nobody answered,
+//!   in time or before the daemon went away, tells the agent to ask the person, where it has such
+//!   an answer.
 //! - **A denial denies**: each agent gets the format it reads, see [`decision`].
 //! - **Redaction-first & CAS SHA-256**: Computes `payload_sha256` on the raw stdin bytes BEFORE
 //!   redaction so compare-and-swap binds the exact underlying payload, then redacts all text
@@ -51,14 +52,14 @@ pub struct HookRunOptions {
 
 impl HookRunOptions {
     /// Constructs default run options for `agent` using the platform's default owner-only IPC
-    /// endpoint and [`DEFAULT_HOOK_TIMEOUT_MS`].
+    /// endpoint and [`HookAgent::default_timeout_ms`].
     #[must_use]
     pub fn new(agent: HookAgent) -> Self {
         Self {
             agent,
             event_override: None,
             pane_id: None,
-            timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+            timeout_ms: agent.default_timeout_ms(),
             endpoint: None,
         }
     }
@@ -173,7 +174,7 @@ pub async fn run_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> HookA
                 &redactor,
             ),
             Err(HookIpcError::Unanswered) => {
-                tracing::debug!("no answer to the held ask in time");
+                tracing::debug!("the held ask got no answer");
                 hook_answer_with_redactor(agent, &event, ApprovalOutcome::TimedOut, None, &redactor)
             }
             Err(err) => {

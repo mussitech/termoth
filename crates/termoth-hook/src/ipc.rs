@@ -1,7 +1,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use termoth_daemon::{DaemonError, IpcEndpoint, connect_endpoint, read_framed, write_framed};
+use termoth_daemon::{
+    DaemonError, IpcEndpoint, SHUTDOWN_SUPERSEDE_REASON, SHUTTING_DOWN_CODE, connect_endpoint,
+    read_framed, write_framed,
+};
 use termoth_protocol::{
     ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DaemonMessage, Envelope,
     ExactCommand, HookDetail, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
@@ -38,7 +41,8 @@ impl fmt::Debug for ApprovalSubmissionResult {
 
 /// Errors encountered while exchanging framed messages with `termothd` over owner-only local IPC.
 ///
-/// Every error variant is converted to `{}` (fail-closed passthrough) by the hook runner.
+/// The hook runner converts every variant but [`HookIpcError::Unanswered`] to `{}` (fail-closed
+/// passthrough).
 #[derive(Debug, thiserror::Error)]
 pub enum HookIpcError {
     #[error("local IPC transport error: {0}")]
@@ -47,8 +51,9 @@ pub enum HookIpcError {
     Disconnected,
     #[error("approval exchange timed out")]
     TimedOut,
-    /// The ask was sent and no answer came in time, unlike a daemon that could not be reached.
-    #[error("no answer to the submitted approval in time")]
+    /// The ask was sent and nobody can answer it any more: the time ran out, or the daemon went
+    /// away. A daemon that could not be reached is not this.
+    #[error("the submitted approval got no answer")]
     Unanswered,
     #[error("daemon returned error code `{code}`")]
     Remote { code: String },
@@ -94,13 +99,11 @@ pub async fn submit_approval(
 
     let mut unsolicited_seen: usize = 0;
     loop {
-        let maybe_frame =
-            tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream))
-                .await
-                .map_err(|_| HookIpcError::Unanswered)??;
-
-        let Some((_lane, env)) = maybe_frame else {
-            return Err(HookIpcError::Disconnected);
+        // The time running out, a closed connection and a reply cut short all leave it unanswered.
+        let Ok(Ok(Some((_lane, env)))) =
+            tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream)).await
+        else {
+            return Err(HookIpcError::Unanswered);
         };
 
         if env.req_id == 0 {
@@ -119,6 +122,14 @@ pub async fn submit_approval(
         }
 
         return match env.payload {
+            DaemonMessage::ApprovalSubmissionOutcome {
+                outcome: ApprovalOutcome::Superseded,
+                reason: Some(reason),
+                ..
+            } if reason == SHUTDOWN_SUPERSEDE_REASON => Err(HookIpcError::Unanswered),
+            DaemonMessage::Error { code, .. } if code == SHUTTING_DOWN_CODE => {
+                Err(HookIpcError::Unanswered)
+            }
             DaemonMessage::ApprovalSubmissionOutcome {
                 approval_id,
                 outcome,

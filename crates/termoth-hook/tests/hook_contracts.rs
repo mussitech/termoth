@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener, StoreConfig,
-    read_framed, write_framed,
+    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener,
+    SHUTDOWN_SUPERSEDE_REASON, SHUTTING_DOWN_CODE, StoreConfig, read_framed, write_framed,
 };
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookPayloadError,
@@ -151,14 +151,40 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         "expected --version output to identify termoth-hook"
     );
 
-    // 2. Daemon disconnects mid-wait after receiving SubmitApproval -> `{}`.
-    {
-        let endpoint = IpcEndpoint::from_path(tmp.path().join("d").join("h.sock"));
+    // 2. A daemon that takes the ask and goes away (connection lost, or stopping) -> Claude is
+    // told to ask the person itself. Unlike the missing daemon above, which decides nothing.
+    let held =
+        br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    let ask = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"No answer in Termoth"}}"#;
+    let goodbyes = [
+        None,
+        Some(DaemonMessage::ApprovalSubmissionOutcome {
+            approval_id: ApprovalId(1),
+            outcome: ApprovalOutcome::Superseded,
+            reason: Some(SHUTDOWN_SUPERSEDE_REASON.to_owned()),
+        }),
+        Some(DaemonMessage::Error {
+            code: SHUTTING_DOWN_CODE.to_owned(),
+            message: "daemon is shutting down".to_owned(),
+        }),
+    ];
+    for (index, goodbye) in goodbyes.into_iter().enumerate() {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join(format!("d{index}")).join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let _ = read_framed::<_, ClientRequest>(&mut stream).await?;
-            drop(stream);
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            if let Some(reply) = goodbye {
+                write_framed(
+                    &mut stream,
+                    reply.default_lane(),
+                    &Envelope::new(env.req_id, reply),
+                )
+                .await?;
+                let _ = read_framed::<_, ClientRequest>(&mut stream).await;
+            }
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });
 
@@ -169,10 +195,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 5_000,
             endpoint: Some(endpoint),
         };
-        assert_eq!(
-            execute_hook_bytes(payload, &opts).await,
-            FAIL_CLOSED_PASSTHROUGH_JSON
-        );
+        assert_eq!(execute_hook_bytes(held, &opts).await, ask);
         server_task
             .await
             .map_err(|err| format!("disconnect mock join failed: {err}"))?
@@ -261,11 +284,8 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             .map_err(|err| format!("mismatch mock failed: {err}"))?;
     }
 
-    // 5. An ask the daemon holds and nobody answers -> Claude is told to ask the person itself
-    // (no sleeps in test). Unlike the missing daemon above, which decides nothing.
+    // 5. An ask the daemon holds and nobody answers in time -> the same (no sleeps in test).
     {
-        let held =
-            br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
         let endpoint = IpcEndpoint::from_path(tmp.path().join("t").join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let (release_tx, release_rx) = oneshot::channel::<()>();
@@ -284,10 +304,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 500,
             endpoint: Some(endpoint),
         };
-        assert_eq!(
-            execute_hook_bytes(held, &opts).await,
-            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"No answer in Termoth"}}"#
-        );
+        assert_eq!(execute_hook_bytes(held, &opts).await, ask);
         let _ = release_tx.send(());
         server_task
             .await
@@ -2515,6 +2532,11 @@ fn every_agent_gets_the_answer_it_reads() -> Result<(), Box<dyn Error>> {
             blocks.then_some("no"),
             "{row}"
         );
+    }
+
+    // Without `--timeout-ms` the wait ends before the agent stops the hook.
+    for (agent, wait_ms) in [(Claude, 120_000), (Codex, 120_000), (Agy, 25_000)] {
+        assert_eq!(HookRunOptions::new(agent).timeout_ms, wait_ms, "{agent:?}");
     }
 
     // A superseded ask, and an event that is no ask, decide nothing for anyone.

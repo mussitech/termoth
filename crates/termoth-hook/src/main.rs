@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use clap::{Parser, error::ErrorKind as ClapErrorKind};
 use termoth_daemon::{IpcEndpoint, PANE_ID_ENV, PANE_INSTANCE_ENV, default_ipc_endpoint};
 use termoth_hook::{
-    DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
-    HookRunOptions, MAX_HOOK_STDIN_BYTES, pane_of_daemon, read_bounded_stdin, run_hook_bytes,
+    FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookRunOptions, MAX_HOOK_STDIN_BYTES,
+    pane_of_daemon, read_bounded_stdin, run_hook_bytes,
 };
 use termoth_protocol::PaneId;
 
@@ -31,9 +31,10 @@ struct Cli {
     /// Optional Termoth pane ID that owns this agent session.
     #[arg(long = "pane-id")]
     pane_id: Option<u64>,
-    /// Maximum time to await user approval resolution in milliseconds.
-    #[arg(long = "timeout-ms", default_value_t = DEFAULT_HOOK_TIMEOUT_MS)]
-    timeout_ms: u64,
+    /// Maximum time to await user approval resolution in milliseconds [default: 120000, and
+    /// 25000 for agy]. Keep it below the time the agent gives its hooks.
+    #[arg(long = "timeout-ms")]
+    timeout_ms: Option<u64>,
     /// Override the Unix domain socket path or Windows named pipe endpoint.
     #[arg(long)]
     socket: Option<String>,
@@ -111,7 +112,9 @@ fn main() -> ExitCode {
         agent: cli.agent,
         event_override,
         pane_id,
-        timeout_ms: cli.timeout_ms,
+        timeout_ms: cli
+            .timeout_ms
+            .unwrap_or_else(|| cli.agent.default_timeout_ms()),
         endpoint,
     };
 

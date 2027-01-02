@@ -72,7 +72,7 @@ use tracing_subscriber::EnvFilter;
 pub use client::{DaemonClient, DaemonEventStream, DaemonIdentity};
 pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
-    sanitize_ipc_error_message,
+    SHUTDOWN_SUPERSEDE_REASON, SHUTTING_DOWN_CODE, sanitize_ipc_error_message,
 };
 pub use mthop_dismiss::MTHOP_DISMISS_UNCONFIRMED;
 pub use pane_actor::{

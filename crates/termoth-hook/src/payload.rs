@@ -25,6 +25,8 @@ pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 
 /// Default approval wait timeout in milliseconds when `--timeout-ms` is omitted (2 minutes).
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 120_000;
+/// The wait for `agy`, which stops a hook after 30 s by default and then runs the tool.
+const AGY_HOOK_TIMEOUT_MS: u64 = 25_000;
 
 pub(crate) const COMMAND_KEYS: [&str; 5] =
     ["command", "cmd", "script", "bash_command", "shell_command"];
@@ -312,6 +314,16 @@ pub enum HookAgent {
 }
 
 impl HookAgent {
+    /// How long to wait for an answer when no timeout is given: it must end before the agent
+    /// stops the hook. Claude Code and Codex give 600 s by default.
+    #[must_use]
+    pub const fn default_timeout_ms(self) -> u64 {
+        match self {
+            Self::Agy => AGY_HOOK_TIMEOUT_MS,
+            Self::Claude | Self::Codex | Self::Generic => DEFAULT_HOOK_TIMEOUT_MS,
+        }
+    }
+
     /// Returns the canonical lowercase protocol tag for this agent.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

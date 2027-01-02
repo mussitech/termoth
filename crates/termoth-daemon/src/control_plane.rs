@@ -81,6 +81,11 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
 
 const ANSWERED_IN_PANE: &str = "superseded by direct terminal input";
 
+/// Why an ask is superseded when the daemon stops before anyone answers it.
+pub const SHUTDOWN_SUPERSEDE_REASON: &str = "daemon shutting down";
+/// The error code for an ask a stopping daemon refuses.
+pub const SHUTTING_DOWN_CODE: &str = "shutting_down";
+
 /// Whether the agent shows its own question for this ask while its hook waits, so that the person
 /// can answer it in the pane. Anything else, an unknown agent or event included, does not.
 ///
@@ -206,7 +211,7 @@ impl BrokerInner {
 fn shutdown_refusal(resolved_at_ms: u64) -> ApprovalResolution {
     ApprovalResolution {
         outcome: ApprovalOutcome::Superseded,
-        reason: Some("daemon shutting down".to_owned()),
+        reason: Some(SHUTDOWN_SUPERSEDE_REASON.to_owned()),
         resolved_at_ms,
     }
 }
@@ -1268,7 +1273,7 @@ impl ControlPlane {
             let mut inner = self.lock_broker();
             if inner.shutting_down {
                 return DaemonMessage::Error {
-                    code: "shutting_down".to_owned(),
+                    code: SHUTTING_DOWN_CODE.to_owned(),
                     message: "daemon is shutting down".to_owned(),
                 };
             }
@@ -1363,7 +1368,7 @@ impl ControlPlane {
                 } else if inner.shutting_down {
                     Some((
                         ApprovalOutcome::Superseded,
-                        "daemon shutting down".to_owned(),
+                        SHUTDOWN_SUPERSEDE_REASON.to_owned(),
                     ))
                 } else if *disconnect_rx.borrow() {
                     Some((
@@ -2103,7 +2108,7 @@ impl ControlPlane {
             if inner.persisting.contains(&id) {
                 inner
                     .superseded_during_persist
-                    .insert(id, "daemon shutting down".to_owned());
+                    .insert(id, SHUTDOWN_SUPERSEDE_REASON.to_owned());
             } else if inner.resolving.insert(id) {
                 inner.refuse_claimed(id);
             }
@@ -2167,7 +2172,7 @@ impl ControlPlane {
             self.broadcast(DaemonMessage::ApprovalResolved {
                 approval_id,
                 applied: false,
-                reason: Some("daemon shutting down".to_owned()),
+                reason: Some(SHUTDOWN_SUPERSEDE_REASON.to_owned()),
             });
         }
     }

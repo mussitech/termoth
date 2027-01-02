@@ -792,7 +792,7 @@ async fn handle_connection(
                                         "refused an approval still unanswered at shutdown"
                                     );
                                     DaemonMessage::Error {
-                                        code: "shutting_down".to_owned(),
+                                        code: crate::control_plane::SHUTTING_DOWN_CODE.to_owned(),
                                         message: "daemon is shutting down".to_owned(),
                                     }
                                 }
