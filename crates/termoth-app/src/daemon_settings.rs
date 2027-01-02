@@ -137,6 +137,13 @@ impl DaemonSettingsFiles {
     #[must_use]
     pub fn approval_level(&self) -> ApprovalLevel {
         let path = self.ui_state_path.with_file_name(APPROVAL_LEVEL_FILE);
+        // No file is no choice, even in a folder the checked read would refuse, as on a first
+        // start before the folder is made private.
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return ApprovalLevel::default();
+        }
         match read_state_file_if_present(&path) {
             Ok(None) => ApprovalLevel::default(),
             Ok(Some(raw)) => ApprovalLevel::ALL
@@ -184,9 +191,14 @@ mod tests {
     #[test]
     fn a_level_that_cannot_be_read_asks_the_person() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("termoth-level-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
         let files = DaemonSettingsFiles::beside(dir.join("ui.json"));
+        // Before the folder exists, and once it does.
         assert_eq!(files.approval_level(), ApprovalLevel::RiskyOnly);
+        std::fs::create_dir_all(&dir)?;
+        assert_eq!(files.approval_level(), ApprovalLevel::RiskyOnly);
+        // Saving makes the folder private, as the reader requires.
+        files.save_approval_level(ApprovalLevel::Full)?;
+        assert_eq!(files.approval_level(), ApprovalLevel::Full);
         std::fs::write(dir.join(APPROVAL_LEVEL_FILE), "everything")?;
         let unreadable = files.approval_level();
         std::fs::remove_dir_all(&dir)?;
