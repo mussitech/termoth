@@ -373,6 +373,7 @@ impl WorkspaceView {
 
     pub(super) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
+        self.leave_settings(window, cx);
         self.find_bar.open();
         self.find_changed(When::Now, cx);
         self.sync_focus(window, cx);

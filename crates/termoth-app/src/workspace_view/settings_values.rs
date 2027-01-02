@@ -1,0 +1,409 @@
+//! What each row of Settings shows now.
+
+use std::fmt::Display;
+use std::path::Path;
+
+use gpui::{App, SharedString};
+use termoth_ui::MONO_FONT_FAMILY;
+
+use super::WorkspaceView;
+use super::new_terminals::shown_path;
+use super::terminal_font::found_fonts;
+use crate::chrome::footer::DaemonConnectionState;
+use crate::chrome::peer_actions::ForgetAge;
+use crate::chrome::settings::registry::Setting;
+use crate::chrome::settings::{
+    AttentionCommand, RowState, SettingId, SettingOption, SettingsCommand,
+};
+use crate::chrome::{collapse_home_prefix, current_home_dir, is_disallowed_ui_char};
+use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
+use crate::new_terminals::{NewTerminalCommand, ShellChoice, StartFolder};
+use crate::reduced_motion::MotionChoice;
+use crate::state_persist::{Choice, default_ui_state_path};
+use crate::system::Permission;
+use crate::terminal_font::{FontCommand, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE};
+
+/// How many lines a list shows at most.
+const LIST_ROWS: usize = 5;
+
+const UNSAVED: &str = "Could not save. Holds in this window; trying again.";
+const NOWHERE: &str = "No folder to save to. Lasts until you quit.";
+const OLD_DAEMON: &str = "Needs a restart of the daemon, which closes every terminal.";
+
+fn history_lines(mib: u16) -> &'static str {
+    // Measured with libghostty-vt at 80 columns.
+    match mib {
+        8 => "11,000",
+        16 => "23,000",
+        64 => "96,000",
+        128 => "190,000",
+        _ => "47,000",
+    }
+}
+
+fn wait_label(secs: u16) -> SharedString {
+    match secs {
+        30 => "30 s".into(),
+        _ => format!("{} min", secs / 60).into(),
+    }
+}
+
+fn only(value: impl Into<SharedString>) -> RowState {
+    RowState {
+        options: vec![SettingOption::shown(value.into())],
+        ..RowState::default()
+    }
+}
+
+/// The options of a switch or a segmented choice, and which one is in effect.
+fn one_of<T: Copy + PartialEq>(
+    values: &[T],
+    now: T,
+    label: impl Fn(T) -> SharedString,
+    command: impl Fn(T) -> SettingsCommand,
+) -> RowState {
+    RowState {
+        options: values
+            .iter()
+            .map(|&value| SettingOption::new(label(value), command(value)))
+            .collect(),
+        selected: values.iter().position(|&value| value == now),
+        ..RowState::default()
+    }
+}
+
+fn on_off(on: bool, command: impl Fn(bool) -> SettingsCommand) -> RowState {
+    one_of(
+        &[false, true],
+        on,
+        |on| if on { "On" } else { "Off" }.into(),
+        command,
+    )
+}
+
+/// A value the daemon applies that was not saved is not in force: say which one is.
+fn not_saved<T: Copy + Display>(chosen: Option<T>, now: T, unit: &str) -> Option<SharedString> {
+    chosen.map(|chosen| {
+        format!("Could not save {chosen} {unit}. Still {now} {unit}; trying again.").into()
+    })
+}
+
+/// The folder Termoth keeps its files in.
+fn state_folder() -> SharedString {
+    default_ui_state_path()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .map_or_else(
+            || "Not found".into(),
+            |dir| {
+                let shown: String =
+                    collapse_home_prefix(&dir.to_string_lossy(), current_home_dir().as_deref())
+                        .chars()
+                        .filter(|&ch| !is_disallowed_ui_char(ch))
+                        .collect();
+                shown.into()
+            },
+        )
+}
+
+impl WorkspaceView {
+    fn unsaved(&self, choice: Choice) -> Option<SharedString> {
+        match &self.ui_state_saver {
+            Some(saver) => saver.choice_unsaved(choice).then(|| UNSAVED.into()),
+            None => Some(NOWHERE.into()),
+        }
+    }
+
+    /// The row of `setting`. `Reset` is offered while what it shows is not the default.
+    pub(super) fn setting_state(&self, setting: &Setting, cx: &App) -> RowState {
+        let mut state = match setting.id {
+            SettingId::StartFolder => self.start_folder_state(),
+            SettingId::Shell => self.shell_state(),
+            SettingId::UpdateChecks => RowState {
+                problem: self.update.switch.problem().map(SharedString::from),
+                ..on_off(self.update_checks_enabled(), SettingsCommand::Updates)
+            },
+            SettingId::DaemonConnection => only(match self.daemon_state {
+                DaemonConnectionState::Connected if self.daemon_embedded => "Embedded",
+                DaemonConnectionState::Connected => "Connected",
+                DaemonConnectionState::Connecting => "Connecting",
+                DaemonConnectionState::Reconnecting => "Reconnecting",
+                DaemonConnectionState::Disconnected => "Disconnected",
+            }),
+            SettingId::ShellIntegration | SettingId::AgentEnv => only(
+                if matches!(self.daemon_state, DaemonConnectionState::Connected) {
+                    "Active"
+                } else {
+                    "Waiting for daemon"
+                },
+            ),
+            SettingId::Font => self.font_state(cx),
+            SettingId::TextSize => self.text_size_state(),
+            SettingId::ReducedMotion => self.motion_state(),
+            SettingId::History => {
+                let mib = self.daemon_settings.history();
+                RowState {
+                    info: Some(
+                        format!(
+                            "About {} lines at 80 columns, up to {mib} MB of memory.",
+                            history_lines(mib)
+                        )
+                        .into(),
+                    ),
+                    ..self.daemon_state_of(
+                        one_of(
+                            &HISTORY_SIZES,
+                            mib,
+                            |size| format!("{size} MB").into(),
+                            |size| SettingsCommand::Daemon(DaemonSettingsCommand::History(size)),
+                        ),
+                        not_saved(self.daemon_unsaved.history(), mib, "MB"),
+                    )
+                }
+            }
+            SettingId::ApprovalWait => RowState {
+                info: Some(
+                    "For hooks with no --timeout-ms. An agent's own time limit can end it \
+                     sooner; Antigravity waits 25 s at most."
+                        .into(),
+                ),
+                ..self.daemon_state_of(
+                    one_of(
+                        &APPROVAL_WAITS,
+                        self.daemon_settings.approval_wait(),
+                        wait_label,
+                        |secs| SettingsCommand::Daemon(DaemonSettingsCommand::ApprovalWait(secs)),
+                    ),
+                    self.daemon_unsaved.approval_wait().map(|chosen| {
+                        let now = wait_label(self.daemon_settings.approval_wait());
+                        format!(
+                            "Could not save {}. Still {now}; trying again.",
+                            wait_label(chosen)
+                        )
+                        .into()
+                    }),
+                )
+            },
+            SettingId::ForgetAge => RowState {
+                problem: self.unsaved(Choice::ForgetAge),
+                ..one_of(
+                    &ForgetAge::ALL,
+                    self.forget_age.age,
+                    |age| age.label().into(),
+                    SettingsCommand::ForgetAge,
+                )
+            },
+            SettingId::Notify => self.notify_state(),
+            SettingId::DataLayout => only(state_folder()),
+            SettingId::DataHistory => only("Same folder"),
+            SettingId::DataCommands => only("Never stored"),
+            SettingId::DataNetwork => only("Update check only"),
+        };
+        let shown = state
+            .selected
+            .and_then(|at| state.options.get(at))
+            .and_then(|option| option.command.as_ref());
+        state.reset = match (&setting.default, setting.id) {
+            // The value of a stepper is not a button, and its default is its own command.
+            (Some(default), SettingId::TextSize) => {
+                (!self.text_size_is_default()).then(|| default.clone())
+            }
+            // Where the system is not asked, following it is not offered.
+            (_, SettingId::ReducedMotion) if self.reduced_motion.system.is_none() => {
+                let off = SettingsCommand::Attention(AttentionCommand::Motion(MotionChoice::Off));
+                (shown != Some(&off)).then_some(off)
+            }
+            // A saved font that is not installed shows as the default, and is still saved.
+            (Some(default), SettingId::Font) if self.terminal_font.missing.is_some() => {
+                Some(default.clone())
+            }
+            (Some(default), _) => (shown != Some(default)).then(|| default.clone()),
+            (None, _) => None,
+        };
+        state
+    }
+
+    fn start_folder_state(&self) -> RowState {
+        RowState {
+            problem: self.unsaved(Choice::StartFolder),
+            ..one_of(
+                &StartFolder::ALL,
+                self.new_terminals.saved.choice.folder(),
+                |folder| folder.label().into(),
+                |folder| SettingsCommand::NewTerminal(NewTerminalCommand::Folder(folder)),
+            )
+        }
+    }
+
+    fn shell_state(&self) -> RowState {
+        let rows = &self.new_terminals;
+        let shells = rows.shells.as_deref();
+        // Nothing is called missing before it was looked for.
+        let (chosen, missing) = shells.map_or((None, None), |shells| {
+            rows.saved.choice.resolve_shell(shells)
+        });
+        let system: SharedString = match &rows.system_shell {
+            Some(name) => format!("System default ({name})").into(),
+            None => "System default".into(),
+        };
+        let command = |shell| SettingsCommand::NewTerminal(NewTerminalCommand::Shell(shell));
+        let mut options = vec![SettingOption::new(system, command(ShellChoice::System))];
+        options.extend(
+            shells
+                .unwrap_or_default()
+                .iter()
+                .map(|shell| SettingOption {
+                    detail: Some(shown_path(&shell.path)),
+                    ..SettingOption::new(
+                        shell.name.clone(),
+                        command(ShellChoice::Path(shell.path.clone())),
+                    )
+                }),
+        );
+        let selected = match (&chosen, &missing) {
+            (_, Some(_)) => None,
+            (None, None) => Some(0),
+            (Some(path), None) => shells
+                .unwrap_or_default()
+                .iter()
+                .position(|shell| &shell.path == path)
+                .map(|at| at + 1),
+        };
+        RowState {
+            list_rows: options.len().min(LIST_ROWS),
+            list_scroll: Some(rows.scroll.clone()),
+            warning: missing.map(|path| {
+                format!(
+                    "{} is not installed. Using System default.",
+                    shown_path(&path)
+                )
+                .into()
+            }),
+            problem: self.unsaved(Choice::TerminalShell),
+            options,
+            selected,
+            ..RowState::default()
+        }
+    }
+
+    fn font_state(&self, cx: &App) -> RowState {
+        let font = &self.terminal_font;
+        let installed = found_fonts(cx);
+        let default = [SharedString::new_static(MONO_FONT_FAMILY)];
+        let families: &[SharedString] = installed.as_deref().unwrap_or(&default);
+        let chosen = font.highlight.as_ref().unwrap_or(&font.family);
+        RowState {
+            options: families
+                .iter()
+                .map(|family| SettingOption {
+                    detail: (family.as_ref() == MONO_FONT_FAMILY).then(|| "Default".into()),
+                    own_font: true,
+                    ..SettingOption::new(
+                        family.clone(),
+                        SettingsCommand::Font(FontCommand::Pick(family.clone())),
+                    )
+                })
+                .collect(),
+            selected: families.iter().position(|family| family == chosen),
+            loading: installed
+                .is_none()
+                .then(|| "Looking for monospaced fonts…".into()),
+            warning: font.missing.as_ref().map(|missing| {
+                format!("{missing} is not installed. Using {MONO_FONT_FAMILY}.").into()
+            }),
+            problem: self.unsaved(Choice::FontFamily),
+            // The list keeps this height while it loads, so that nothing moves.
+            list_rows: LIST_ROWS,
+            list_scroll: Some(font.scroll.clone()),
+            ..RowState::default()
+        }
+    }
+
+    fn text_size_is_default(&self) -> bool {
+        self.terminal_font.saved.choice.size() == crate::terminal_font::DEFAULT_TERMINAL_TEXT_SIZE
+    }
+
+    fn text_size_state(&self) -> RowState {
+        let size = self.terminal_font.saved.choice.size();
+        let step = |label: &'static str, command: FontCommand, enabled: bool| SettingOption {
+            command: enabled.then_some(SettingsCommand::Font(command)),
+            ..SettingOption::shown(label)
+        };
+        RowState {
+            options: vec![
+                step("−", FontCommand::Smaller, size > MIN_TERMINAL_TEXT_SIZE),
+                SettingOption::shown(format!("{size}px")),
+                step("+", FontCommand::Bigger, size < MAX_TERMINAL_TEXT_SIZE),
+            ],
+            selected: Some(1),
+            problem: self.unsaved(Choice::FontSize),
+            ..RowState::default()
+        }
+    }
+
+    fn motion_state(&self) -> RowState {
+        let system = self.reduced_motion.system;
+        let shown = MotionChoice::shown(self.reduced_motion.saved.choice, system);
+        let info = match (shown, system) {
+            (MotionChoice::System, Some(true)) => Some("Follows the system, where it is on."),
+            (MotionChoice::System, _) => Some("Follows the system, where it is off."),
+            (_, Some(_)) => Some("Chosen here, whatever the system says."),
+            (_, None) => None,
+        };
+        RowState {
+            info: info.map(SharedString::from),
+            problem: self.unsaved(Choice::ReducedMotion),
+            ..one_of(
+                MotionChoice::options(system),
+                shown,
+                |choice| {
+                    match choice {
+                        MotionChoice::System => "System",
+                        MotionChoice::On => "On",
+                        MotionChoice::Off => "Off",
+                    }
+                    .into()
+                },
+                |choice| SettingsCommand::Attention(AttentionCommand::Motion(choice)),
+            )
+        }
+    }
+
+    fn notify_state(&self) -> RowState {
+        let notifications = &self.notifications;
+        let refused = match notifications.permission.filter(|_| notifications.on) {
+            Some(Permission::Refused) => {
+                Some("Refused by macOS. Allow Termoth in System Settings, Notifications.")
+            }
+            Some(Permission::Unavailable) => {
+                Some("Not available in this copy of Termoth, which is not an app bundle.")
+            }
+            Some(Permission::Allowed) | None => None,
+        };
+        let problem = if notifications.unsaved {
+            Some("Could not save the choice. It holds in this window only.")
+        } else if notifications.unreadable {
+            Some("Could not read the saved choice. Termoth keeps trying.")
+        } else {
+            refused
+        };
+        RowState {
+            problem: problem.map(SharedString::from),
+            ..on_off(notifications.on, |on| {
+                SettingsCommand::Attention(AttentionCommand::Notify(on))
+            })
+        }
+    }
+
+    /// Adds what a setting the daemon applies has to say.
+    fn daemon_state_of(&self, state: RowState, unsaved: Option<SharedString>) -> RowState {
+        let nowhere = (!self.daemon.saves_settings()).then(|| NOWHERE.into());
+        RowState {
+            problem: unsaved.or(nowhere),
+            warning: (self.daemon.daemon_takes_settings() == Some(false))
+                .then(|| OLD_DAEMON.into()),
+            ..state
+        }
+    }
+}

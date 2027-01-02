@@ -1,0 +1,572 @@
+//! The view's side of the Settings screen: opening it, its model and what its rows ask for.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
+    WeakEntity, Window, div, px,
+};
+use termoth_protocol::HookDetailKind;
+use termoth_ui::TermothTheme;
+
+use super::WorkspaceView;
+use crate::chrome::is_disallowed_ui_char;
+use crate::chrome::palette::PaletteCommand;
+use crate::chrome::settings::entry::{SettingsEntry, SettingsEntryActions, render_settings_entry};
+use crate::chrome::settings::keyboard::shortcut_groups;
+use crate::chrome::settings::registry::{SETTINGS, Setting, matches_query};
+use crate::chrome::settings::{
+    AboutModel, AttentionCommand, SettingId, SettingKind, SettingsActions, SettingsCommand,
+    SettingsHit, SettingsHookEventItem, SettingsScreenModel, SettingsSection,
+    TERMOTH_HOOK_SETUP_COMMAND, about, render_settings_screen,
+};
+use crate::control_plane_state::DEFAULT_HOOK_EVENTS_LIMIT;
+
+const MAX_QUERY_CHARS: usize = 60;
+/// Under this width the sections go above the page instead of beside it.
+const COMPACT_BELOW: f32 = 600.0;
+
+/// What the screen holds while its tab is open; the section is kept in the control plane.
+#[derive(Default)]
+pub(super) struct SettingsScreen {
+    /// The row the keyboard is on; `None` while it is on the sections and the search.
+    pub(super) focus: Option<SettingId>,
+    pub(super) query: String,
+    /// The search result the keyboard is on.
+    pub(super) cursor: usize,
+    pub(super) scroll: ScrollHandle,
+    /// The row of sections of a narrow window.
+    sections: ScrollHandle,
+    /// The section and width it was last brought to, so that the wheel is not undone.
+    sections_shown: Cell<Option<(SettingsSection, u32)>>,
+    generation: u64,
+    pub(super) animate: bool,
+}
+
+impl SettingsScreen {
+    /// Readies the screen to be shown: a new tab starts clean, an open one is as it was left.
+    fn reveal(&mut self, fresh: bool, animate: bool) {
+        if fresh {
+            *self = Self {
+                generation: self.generation,
+                ..Self::default()
+            };
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.animate = animate;
+    }
+
+    pub(super) fn clear_search(&mut self) {
+        self.query.clear();
+        self.cursor = 0;
+    }
+
+    pub(super) fn type_text(&mut self, text: &str) {
+        let room = MAX_QUERY_CHARS.saturating_sub(self.query.chars().count());
+        let added: String = text
+            .chars()
+            .filter(|&ch| !ch.is_control() && !is_disallowed_ui_char(ch))
+            .take(room)
+            .collect();
+        // A space alone starts no search: it belongs to the control the keyboard is on.
+        if added.is_empty() || (self.query.is_empty() && added.trim().is_empty()) {
+            return;
+        }
+        self.query.push_str(&added);
+        self.focus = None;
+        self.cursor = 0;
+        self.scroll = ScrollHandle::new();
+    }
+}
+
+pub(super) fn rows_of(section: SettingsSection) -> impl Iterator<Item = &'static Setting> {
+    SETTINGS
+        .iter()
+        .filter(move |setting| setting.section == section)
+}
+
+/// Settings first, then shortcuts.
+pub(super) fn search(query: &str) -> Vec<SettingsHit> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let settings = SETTINGS
+        .iter()
+        .filter(|setting| setting.matches(query))
+        .map(|setting| SettingsHit {
+            title: setting.name.into(),
+            section: setting.section,
+            setting: Some(setting.id),
+            shortcut: None,
+        });
+    let shortcuts = shortcut_groups()
+        .into_iter()
+        .flat_map(|(_, entries)| entries)
+        .filter(|(label, _)| matches_query(query, &[label, "keyboard shortcut"]))
+        .map(|(label, shortcut)| SettingsHit {
+            title: label.into(),
+            section: SettingsSection::Keyboard,
+            setting: None,
+            shortcut: Some(shortcut),
+        });
+    settings.chain(shortcuts).collect()
+}
+
+impl WorkspaceView {
+    /// Shows Settings as its tab was left, opening the tab if there is none.
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_inline_rename_if_active(window, cx);
+        self.close_transient_overlays(cx);
+        let animate = !cx.global::<TermothTheme>().source.reduced_motion;
+        // An open tab comes back as it was left, its lists too.
+        let fresh = !self.control_plane.settings_open;
+        if !self.control_plane.settings_shown {
+            self.settings.reveal(fresh, animate);
+        }
+        let active_before = self.control_plane.is_control_plane_active();
+        self.control_plane
+            .open_settings(self.control_plane.settings_section);
+        self.enter_settings_section(active_before, fresh, cx);
+        self.sync_focus(window, cx);
+    }
+
+    /// Opens Settings on About, for the application menu.
+    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        self.select_settings_section(SettingsSection::About, cx);
+        cx.notify();
+    }
+
+    /// Goes back from Settings to what is under it and gives that the keyboard; the tab stays
+    /// open. Only what the person does calls it, never a background event; what opens over
+    /// Settings leaves it on screen.
+    pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.control_plane.settings_shown {
+            return;
+        }
+        self.control_plane.hide_settings();
+        self.after_settings_left(window, cx);
+    }
+
+    /// Closes the Settings tab. Nothing runs in it, so nothing is asked.
+    pub(super) fn close_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.control_plane.settings_open {
+            return;
+        }
+        self.control_plane.close_settings();
+        self.after_settings_left(window, cx);
+    }
+
+    fn after_settings_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.animate = false;
+        self.copied_command = None;
+        self._copy_reset_task = None;
+        self.sync_control_plane_active();
+        self.sync_focus(window, cx);
+    }
+
+    /// The palette commands that act on a terminal Settings covers.
+    pub(super) fn leave_settings_for(
+        &mut self,
+        command: &PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            command,
+            PaletteCommand::TogglePaneZoom
+                | PaletteCommand::FocusLeft
+                | PaletteCommand::FocusRight
+                | PaletteCommand::FocusUp
+                | PaletteCommand::FocusDown
+                | PaletteCommand::RestartShell
+                | PaletteCommand::ResumeHere
+                | PaletteCommand::ResumeAll
+        ) {
+            self.leave_settings(window, cx);
+        }
+    }
+
+    pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control_plane.settings_shown {
+            self.leave_settings(window, cx);
+        } else {
+            self.open_settings(window, cx);
+        }
+    }
+
+    pub(super) fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.clear_search();
+        self.settings.focus = None;
+        self.settings.scroll = ScrollHandle::new();
+        let active_before = self.control_plane.is_control_plane_active();
+        self.control_plane.settings_section = section;
+        self.enter_settings_section(active_before, true, cx);
+    }
+
+    /// Reads what the rows of the section shown need. `rewind` brings its lists back to the
+    /// chosen line.
+    fn enter_settings_section(
+        &mut self,
+        active_before: bool,
+        rewind: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let section = self.control_plane.settings_section;
+        match section {
+            SettingsSection::General => self.open_new_terminal_rows(rewind, cx),
+            SettingsSection::Appearance => {
+                self.open_terminal_font_rows(rewind, cx);
+                self.refresh_system_motion(cx);
+            }
+            SettingsSection::Notifications => self.open_notification_row(cx),
+            _ => {}
+        }
+        self.read_daemon_settings();
+        self.sync_control_plane_active();
+        if active_before && section == SettingsSection::Agents {
+            self.daemon
+                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+        }
+    }
+
+    /// Goes to what the search found.
+    pub(super) fn jump_to_setting(&mut self, hit: &SettingsHit, cx: &mut Context<Self>) {
+        self.select_settings_section(hit.section, cx);
+        let Some(id) = hit.setting else {
+            return;
+        };
+        if let Some(index) = rows_of(hit.section).position(|setting| setting.id == id) {
+            let focusable = rows_of(hit.section)
+                .nth(index)
+                .is_some_and(|setting| setting.kind != SettingKind::ReadOnly);
+            self.settings.focus = focusable.then_some(id);
+            // The page starts with its title.
+            self.settings.scroll.scroll_to_item(index + 1);
+        }
+    }
+
+    pub(super) fn run_settings_command(
+        &mut self,
+        command: SettingsCommand,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            SettingsCommand::Font(command) => self.run_font_command(command, cx),
+            SettingsCommand::NewTerminal(command) => self.run_new_terminal_command(command, cx),
+            SettingsCommand::Attention(AttentionCommand::Notify(on)) => {
+                self.set_notifications(on, cx);
+            }
+            SettingsCommand::Attention(AttentionCommand::Motion(choice)) => {
+                self.choose_motion(choice, cx);
+            }
+            SettingsCommand::Daemon(command) => self.run_daemon_settings_command(command, cx),
+            SettingsCommand::ForgetAge(age) => self.choose_forget_age(age),
+            SettingsCommand::Updates(on) => {
+                if on != self.update_checks_enabled() {
+                    self.toggle_update_checks(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Tries again what could not be saved.
+    pub(super) fn retry_unsaved_settings(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self
+            .ui_state_saver
+            .as_ref()
+            .is_some_and(|saver| saver.retry_choices());
+        // Reads files, so only while something waits.
+        let waiting = |view: &Self| {
+            (
+                view.daemon_unsaved.history(),
+                view.daemon_unsaved.approval_wait(),
+            )
+        };
+        let before = waiting(self);
+        if before != (None, None) {
+            for command in self.daemon_unsaved.due() {
+                self.run_daemon_settings_command(command, cx);
+            }
+            if before != waiting(self) {
+                self.read_daemon_settings();
+                changed = true;
+            }
+        }
+        let was = self.update_checks_enabled();
+        if self.update.switch.retry() {
+            if was != self.update_checks_enabled() {
+                if was {
+                    self.update.updates.switched_off();
+                } else {
+                    self.check_for_updates(false, cx);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn settings_hook_events(&self) -> Vec<SettingsHookEventItem> {
+        self.control_plane
+            .hook_events
+            .iter()
+            .take(usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX))
+            .map(|entry| {
+                let ev = &entry.event;
+                let or = |raw: &str, otherwise: &'static str| {
+                    let shown = self.sanitize(raw);
+                    if shown.trim().is_empty() {
+                        SharedString::from(otherwise)
+                    } else {
+                        SharedString::from(shown)
+                    }
+                };
+                let mut detail = self.sanitize(&ev.detail);
+                if entry.detail_kind == HookDetailKind::Description && !detail.is_empty() {
+                    detail.insert_str(0, "Agent's description: ");
+                }
+                SettingsHookEventItem {
+                    hook_event_id: ev.hook_event_id,
+                    agent_kind: or(&ev.agent_kind, "agent"),
+                    hook_name: or(&ev.hook_name, "hook"),
+                    detail: detail.into(),
+                    outcome: ev
+                        .outcome
+                        .as_deref()
+                        .map(|raw| self.sanitize(raw))
+                        .filter(|s| !s.trim().is_empty())
+                        .map(SharedString::from),
+                    exit_code: ev.exit_code,
+                    duration_ms: ev.duration_ms,
+                    created_at_ms: ev.created_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    fn settings_model(&self, content_width: f32, cx: &Context<Self>) -> SettingsScreenModel {
+        let section = self.control_plane.settings_section;
+        let enabled = self.update_checks_enabled();
+        SettingsScreenModel {
+            open_generation: self.settings.generation,
+            animate_enter: self.settings.animate,
+            compact: content_width < COMPACT_BELOW,
+            section,
+            query: self.settings.query.clone().into(),
+            hits: search(&self.settings.query),
+            cursor: self.settings.cursor,
+            focus: self.settings.focus,
+            rows: rows_of(section)
+                .map(|setting| (setting, self.setting_state(setting, cx)))
+                .collect(),
+            hook_events: if section == SettingsSection::Agents {
+                self.settings_hook_events()
+            } else {
+                Vec::new()
+            },
+            hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
+            about: AboutModel {
+                daemon_state: self.daemon_state.clone(),
+                daemon_embedded: self.daemon_embedded,
+                daemon_build: self.daemon_build.clone(),
+                details_copied: self.copied_command == Some(about::DETAILS_COPIED),
+                update_line: self.update.updates.status_line(enabled).into(),
+                update_found: self.update.updates.notice().is_some(),
+                update_checking: self.update.updates.is_checking(),
+            },
+            scroll: self.settings.scroll.clone(),
+            sections_scroll: self.settings.sections.clone(),
+        }
+    }
+
+    /// The app's sidebar with Settings at its foot.
+    pub(super) fn with_settings_entry(
+        &self,
+        theme: &TermothTheme,
+        sidebar: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> Div {
+        let view = cx.weak_entity();
+        let actions = SettingsEntryActions {
+            on_show: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_settings(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_close: Rc::new(move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.close_settings_tab(window, cx);
+                    cx.notify();
+                });
+            }),
+        };
+        let entry = render_settings_entry(
+            theme,
+            SettingsEntry {
+                open: self.control_plane.settings_open,
+                shown: self.control_plane.settings_shown,
+                section: self.control_plane.settings_section,
+            },
+            &actions,
+        );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h(px(0.0)).child(sidebar))
+            .child(entry)
+    }
+
+    pub(super) fn settings_element(
+        &self,
+        theme: &TermothTheme,
+        content_width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view: WeakEntity<Self> = cx.weak_entity();
+        let actions = SettingsActions {
+            on_close: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        // The terminal shows under the pointer: a second click is not for it.
+                        this.swallow_repeat_clicks = true;
+                        this.close_settings_tab(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_select_section: {
+                let view = view.clone();
+                Rc::new(move |section, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.select_settings_section(section, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_jump: {
+                let view = view.clone();
+                Rc::new(move |hit: SettingsHit, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.jump_to_setting(&hit, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_command: {
+                let view = view.clone();
+                Rc::new(move |command, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.run_settings_command(command, cx);
+                    });
+                })
+            },
+            on_search: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.settings.focus = None;
+                        cx.notify();
+                    });
+                })
+            },
+            on_copy_hook_command: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.copy_command(TERMOTH_HOOK_SETUP_COMMAND, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_refresh_hooks: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.daemon
+                            .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+                        cx.notify();
+                    });
+                })
+            },
+            on_open_inspector: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_hook_inspector(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_copy_details: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        let daemon = about::daemon_report(
+                            &this.daemon_state,
+                            this.daemon_embedded,
+                            &this.daemon_build,
+                        );
+                        this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_open_link: Rc::new(|url, _, cx| cx.open_url(url)),
+            on_check_updates: {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.check_for_updates(true, cx);
+                        cx.notify();
+                    });
+                })
+            },
+        };
+        self.show_chosen_section(content_width);
+        render_settings_screen(theme, &self.settings_model(content_width, cx), &actions)
+    }
+
+    /// Keeps the chosen section of a narrow window in view.
+    fn show_chosen_section(&self, content_width: f32) {
+        let section = self.control_plane.settings_section;
+        let shown = (content_width < COMPACT_BELOW).then(|| (section, content_width.to_bits()));
+        if self.settings.sections_shown.replace(shown) != shown
+            && shown.is_some()
+            && let Some(at) = SettingsSection::listed().position(|other| other == section)
+        {
+            self.settings.sections.scroll_to_item(at);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsScreen;
+
+    #[test]
+    fn an_open_tab_comes_back_as_left_and_a_new_one_starts_clean() {
+        let mut screen = SettingsScreen::default();
+        screen.type_text("font");
+
+        screen.reveal(false, false);
+        assert_eq!(screen.query, "font");
+
+        screen.reveal(true, false);
+        assert!(screen.query.is_empty());
+    }
+}

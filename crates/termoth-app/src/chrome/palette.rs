@@ -123,7 +123,7 @@ impl PaletteCommand {
             Self::PendingAsksHub => "Pending Asks Hub",
             Self::HookInspector => "Hook Inspector",
             Self::ToggleAgentView => "Toggle Agent View",
-            Self::SettingsAndTools => "Settings & Tools",
+            Self::SettingsAndTools => "Settings",
             Self::RefreshControlPlane => "Refresh Control Plane",
             Self::FindInTerminal => "Find in Terminal",
             Self::RestartShell => "Restart Shell",

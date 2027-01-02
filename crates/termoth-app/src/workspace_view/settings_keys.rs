@@ -1,0 +1,253 @@
+//! The keyboard of the Settings screen.
+
+use std::time::Instant;
+
+use gpui::{Context, Keystroke, Modifiers, Window, px};
+
+use super::settings_screen::{rows_of, search};
+use super::{
+    WorkspaceView, font_zoom_command, is_chrome_primary_modifier,
+    is_chrome_secondary_shift_modifier, is_hook_inspector_shortcut, is_settings_shortcut_key,
+    is_text_paste_shortcut, parse_tab_shortcut_index,
+};
+use crate::chrome::settings::registry::SETTINGS;
+use crate::chrome::settings::{RowState, SettingId, SettingKind, SettingsCommand};
+use crate::terminal_font::FontCommand;
+
+/// The option `key` goes to from `at`, stopping at the ends.
+fn next_option(key: &str, at: Option<usize>, count: usize) -> usize {
+    let last = count.saturating_sub(1);
+    match (key, at) {
+        ("home", _) => 0,
+        ("end", _) => last,
+        (_, None) => 0,
+        ("left" | "up", Some(at)) => at.saturating_sub(1),
+        (_, Some(at)) => at.saturating_add(1).min(last),
+    }
+}
+
+impl WorkspaceView {
+    /// A key while Settings is on screen. `false` leaves it to the window's shortcuts.
+    pub(super) fn handle_settings_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = keystroke.key.as_str();
+        let mods = keystroke.modifiers;
+        let primary = is_chrome_primary_modifier(&mods);
+
+        if primary && is_settings_shortcut_key(key) {
+            self.leave_settings(window, cx);
+            return true;
+        }
+        if primary && key.eq_ignore_ascii_case("w") {
+            self.close_settings_tab(window, cx);
+            return true;
+        }
+        if key == "escape" {
+            if self.settings.query.is_empty() {
+                self.leave_settings(window, cx);
+            } else {
+                self.settings.clear_search();
+                // Held, it must not go on to leave Settings.
+                self.enter_repeat_guard
+                    .arm_pressed(key, Instant::now(), cx.compositor_name());
+            }
+            return true;
+        }
+        if is_hook_inspector_shortcut(&mods, key) {
+            self.open_hook_inspector(window, cx);
+            return true;
+        }
+        if let Some(command) = font_zoom_command(&mods, key) {
+            self.run_font_command(command, cx);
+            return true;
+        }
+        // The window's own shortcuts. One that opens over Settings leaves it open, and one that
+        // shows a terminal closes it itself, so a tab number with no tab does nothing.
+        let any = |keys: &[&str]| keys.iter().any(|other| key.eq_ignore_ascii_case(other));
+        if (primary && (parse_tab_shortcut_index(key).is_some() || any(&["n", "t", "k", "j", "b"])))
+            || (is_chrome_secondary_shift_modifier(&mods) && any(&["n", "v", "u", "m"]))
+        {
+            return false;
+        }
+        if primary && key.eq_ignore_ascii_case("f") {
+            self.settings.focus = None;
+            return true;
+        }
+        if is_text_paste_shortcut(&mods, key) {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.settings.type_text(&text);
+            }
+            return true;
+        }
+        if mods.control || mods.platform || mods.alt {
+            return true;
+        }
+        self.handle_plain_settings_key(keystroke, &mods, cx);
+        true
+    }
+
+    fn handle_plain_settings_key(
+        &mut self,
+        keystroke: &Keystroke,
+        mods: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let key = keystroke.key.as_str();
+        if key == "tab" {
+            self.tab_through_settings(mods.shift);
+            return;
+        }
+        if let Some(id) = self.settings.focus {
+            if self.handle_setting_row_key(id, key, cx) {
+                return;
+            }
+        } else if !self.settings.query.is_empty() {
+            let hits = search(&self.settings.query);
+            match key {
+                "up" => self.settings.cursor = self.settings.cursor.saturating_sub(1),
+                "down" => {
+                    self.settings.cursor =
+                        (self.settings.cursor + 1).min(hits.len().saturating_sub(1));
+                }
+                "enter" => {
+                    if let Some(hit) = hits.get(self.settings.cursor) {
+                        self.jump_to_setting(hit, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            if matches!(key, "up" | "down") {
+                // The page starts with its title.
+                self.settings
+                    .scroll
+                    .scroll_to_item(self.settings.cursor + 1);
+                return;
+            }
+        } else if matches!(key, "up" | "down" | "left" | "right") {
+            // The sections are a column, or a row in a narrow window.
+            let by = if matches!(key, "up" | "left") { -1 } else { 1 };
+            let next = self.control_plane.settings_section.step(by);
+            if next != self.control_plane.settings_section {
+                self.select_settings_section(next, cx);
+            }
+            return;
+        }
+        match key {
+            "pageup" | "pagedown" => {
+                let page = self.settings.scroll.bounds().size.height;
+                let by = if key == "pageup" { page } else { -page };
+                let mut offset = self.settings.scroll.offset();
+                offset.y = (offset.y + by)
+                    .max(-self.settings.scroll.max_offset().y)
+                    .min(px(0.0));
+                self.settings.scroll.set_offset(offset);
+            }
+            "backspace" => {
+                if self.settings.query.pop().is_some() {
+                    self.settings.cursor = 0;
+                }
+                self.settings.focus = None;
+            }
+            _ => {
+                let typed = keystroke.key_char.as_deref();
+                if let Some(text) = typed {
+                    self.settings.type_text(text);
+                }
+            }
+        }
+    }
+
+    /// From the sections through the rows that can be changed, and back.
+    fn tab_through_settings(&mut self, back: bool) {
+        if !self.settings.query.is_empty() {
+            return;
+        }
+        let section = self.control_plane.settings_section;
+        let stops: Vec<(usize, SettingId)> = rows_of(section)
+            .enumerate()
+            .filter(|(_, setting)| setting.kind != SettingKind::ReadOnly)
+            .map(|(index, setting)| (index, setting.id))
+            .collect();
+        let at = self
+            .settings
+            .focus
+            .and_then(|id| stops.iter().position(|&(_, stop)| stop == id));
+        let next = match (at, back) {
+            (None, false) => stops.first(),
+            (None, true) => stops.last(),
+            (Some(at), false) => stops.get(at + 1),
+            (Some(at), true) => at.checked_sub(1).and_then(|at| stops.get(at)),
+        };
+        self.settings.focus = next.map(|&(_, id)| id);
+        // The page starts with its title.
+        let item = next.map_or(0, |&(index, _)| index + 1);
+        self.settings.scroll.scroll_to_item(item);
+    }
+
+    /// A key on the row of `id`. `false` leaves it to the page.
+    fn handle_setting_row_key(&mut self, id: SettingId, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(setting) = SETTINGS.iter().find(|setting| setting.id == id) else {
+            return false;
+        };
+        let state = self.setting_state(setting, cx);
+        let step = |at: usize| state.options.get(at).and_then(|o| o.command.clone());
+        match (setting.kind, key) {
+            (_, "backspace" | "delete") => self.run_optional(state.reset.clone(), cx),
+            (SettingKind::Switch, "space" | "enter") => {
+                self.run_optional(step(usize::from(state.selected != Some(1))), cx);
+            }
+            (
+                SettingKind::Switch | SettingKind::Segmented,
+                "left" | "right" | "up" | "down" | "home" | "end",
+            ) => {
+                let next = next_option(key, state.selected, state.options.len());
+                if state.selected != Some(next) {
+                    self.run_optional(step(next), cx);
+                }
+            }
+            (SettingKind::Stepper, "left" | "down" | "-") => self.run_optional(step(0), cx),
+            (SettingKind::Stepper, "right" | "up" | "+" | "=") => self.run_optional(step(2), cx),
+            (SettingKind::Stepper, "0") => self.run_optional(state.reset.clone(), cx),
+            (SettingKind::Select, "up" | "down" | "home" | "end") => {
+                self.step_list(&state, key, cx);
+            }
+            (SettingKind::Select, "enter") if id == SettingId::Font => {
+                self.apply_highlighted_font(cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn run_optional(&mut self, command: Option<SettingsCommand>, cx: &mut Context<Self>) {
+        if let Some(command) = command {
+            self.run_settings_command(command, cx);
+        }
+    }
+
+    fn step_list(&mut self, state: &RowState, key: &str, cx: &mut Context<Self>) {
+        // Without the list an arrow would only drop the saved choice.
+        if state.loading.is_some() || state.options.len() < 2 {
+            return;
+        }
+        let next = next_option(key, state.selected, state.options.len());
+        if state.selected == Some(next) {
+            return;
+        }
+        if let Some(list) = &state.list_scroll {
+            list.scroll_to_item(next);
+        }
+        match state.options.get(next).and_then(|o| o.command.clone()) {
+            // A font is loaded and saved once the keys rest.
+            Some(SettingsCommand::Font(FontCommand::Pick(family))) => {
+                self.highlight_font(family, cx);
+            }
+            command => self.run_optional(command, cx),
+        }
+    }
+}

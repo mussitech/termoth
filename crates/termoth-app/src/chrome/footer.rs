@@ -40,8 +40,8 @@ pub struct FooterModel {
     pub daemon_state: DaemonConnectionState,
     pub cwd_display: SharedString,
     pub git: Option<SanitizedGitSummary>,
-    pub cols: u16,
-    pub rows: u16,
+    /// Columns and rows of the terminal on screen, if one is.
+    pub size: Option<(u16, u16)>,
     pub pane_status: Option<PaneStatus>,
     /// Why the pane waits for the person, in the words its sidebar row uses.
     pub waiting_label: Option<&'static str>,
@@ -265,7 +265,7 @@ pub fn render_footer(
             segment = segment.tooltip(text_tooltip(theme, vec![error.clone()]));
         }
         left = left.child(sep()).child(segment);
-    } else if !compact_chrome {
+    } else if !compact_chrome && !model.cwd_display.is_empty() {
         left = left.child(sep()).child(
             div()
                 .max_w(px(260.0))
@@ -436,14 +436,14 @@ pub fn render_footer(
         .gap(px(8.0))
         .child(telemetry_pill);
 
-    if !crowded {
+    if let Some((cols, rows)) = model.size.filter(|_| !crowded) {
         right = right.child(v_sep()).child(
             div()
                 .font(metric_font)
                 .text_size(metric_size)
                 .line_height(metric_lh)
                 .text_color(theme.colors.apagado)
-                .child(SharedString::from(format!("{}×{}", model.cols, model.rows))),
+                .child(SharedString::from(format!("{cols}×{rows}"))),
         );
     }
 

@@ -25,6 +25,7 @@
 pub mod agent_panes;
 pub mod ask_before_closing;
 pub mod attention;
+pub mod before_save;
 pub mod chrome;
 pub mod control_plane_state;
 pub mod daemon_settings;

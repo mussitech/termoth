@@ -1,15 +1,12 @@
-pub mod about;
 pub mod accordion;
 pub mod agent_header;
 pub mod agent_view;
 pub mod ask_decision;
 pub mod ask_dismiss;
 pub mod asks_hub;
-pub mod attention_rows;
 pub mod click_sequence;
 pub mod context_menu;
 pub mod daemon_restart;
-pub mod daemon_rows;
 pub mod drag_preview;
 pub mod exact_command;
 pub mod find_bar;
@@ -17,7 +14,6 @@ pub mod footer;
 pub mod hook_inspector;
 pub mod monitor_modal;
 pub mod mthop_notice;
-pub mod new_terminal_rows;
 pub mod palette;
 pub mod panel_resize;
 pub mod peer_actions;
@@ -25,11 +21,11 @@ pub mod quota;
 pub mod resume_header;
 pub mod scroll_hint;
 pub mod segmented;
-pub mod settings_sheet;
+pub mod settings;
 pub mod sidebar;
 pub mod split_view;
 pub mod steady_press;
-pub mod terminal_font_rows;
+pub(crate) mod tab_row;
 pub mod titlebar;
 pub mod update_pill;
 
@@ -1374,22 +1370,14 @@ fn session_badge(
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
-        .child(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme.geometry.radius_pill)
-                .bg(fill)
-                .border_1()
-                .border_color(border)
-                .font(mono_font(FontWeight::SEMIBOLD))
-                .text_size(px(glyph_size))
-                .line_height(px(glyph_size + 1.0))
-                .text_color(fg)
-                .child(kind.glyph()),
-        )
+        .child(badge_disc(
+            theme,
+            kind.glyph(),
+            glyph_size,
+            fill,
+            border,
+            fg,
+        ))
         .child(
             div()
                 .absolute()
@@ -1410,6 +1398,54 @@ fn session_badge(
                         .bg(dot),
                 ),
         )
+}
+
+/// The round ground of a badge with its glyph.
+fn badge_disc(
+    theme: &TermothTheme,
+    glyph: &'static str,
+    glyph_size: f32,
+    fill: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme.geometry.radius_pill)
+        .bg(fill)
+        .border_1()
+        .border_color(border)
+        .font(mono_font(FontWeight::SEMIBOLD))
+        .text_size(px(glyph_size))
+        .line_height(px(glyph_size + 1.0))
+        .text_color(fg)
+        .child(glyph)
+}
+
+/// The quiet disc of a row that is not a session: a glyph and no status dot.
+pub(crate) fn quiet_glyph_badge(
+    theme: &TermothTheme,
+    glyph: &'static str,
+    ring_bg: Hsla,
+    size_px: f32,
+    fg: Hsla,
+) -> Div {
+    let fill = blend_hsla(ring_bg, theme.colors.papel, BADGE_DISC_LIFT);
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .child(badge_disc(
+            theme,
+            glyph,
+            size_px * 0.52,
+            fill,
+            gpui::transparent_black(),
+            fg,
+        ))
 }
 
 /// Formats a compact 1..=9 tab shortcut hint (`⌘1`..`⌘9` on macOS, `Ctrl+1`..`Ctrl+9` elsewhere).
