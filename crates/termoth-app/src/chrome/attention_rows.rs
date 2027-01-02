@@ -49,10 +49,9 @@ pub(crate) fn notify_row(
     on_command: &UiCallback<AttentionCommand>,
 ) -> Div {
     let refused = match model.permission.filter(|_| model.notify) {
-        Some(Permission::Refused) => Some(
-            "macOS refuses notifications from Termoth. Allow them in System Settings, \
-             Notifications.",
-        ),
+        Some(Permission::Refused) => {
+            Some("Refused by macOS. Allow Termoth in System Settings, Notifications.")
+        }
         Some(Permission::Unavailable) => {
             Some("Not available in this copy of Termoth, which is not an app bundle.")
         }

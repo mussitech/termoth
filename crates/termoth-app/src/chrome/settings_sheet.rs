@@ -458,7 +458,8 @@ pub(crate) fn settings_row(
     settings_row_with_problem(theme, title, note, None)
 }
 
-/// A `problem` is drawn over the note, which keeps its room so that nothing below moves.
+/// A `problem` is drawn over the note, which keeps its room so that nothing below moves. It gets no
+/// room of its own, so its text must take no more lines than the note.
 pub(crate) fn settings_row_with_problem(
     theme: &TermothTheme,
     title: impl Into<SharedString>,
