@@ -20,6 +20,7 @@ mod notice_panel;
 mod notices;
 mod paste;
 mod path_drop;
+mod peer_results;
 mod quota;
 mod resume;
 mod settings_keys;
@@ -914,7 +915,6 @@ impl WorkspaceView {
     fn reset_peer_list_state(&mut self) {
         self.win.agent_peer_filter_focused = false;
         self.win.agent_peer_cursor = None;
-        self.win.peer_notice = None;
     }
 
     fn leave_agent_view_surface(&mut self, cx: &mut App) {
@@ -3192,7 +3192,7 @@ impl WorkspaceView {
     /// footer, which stays until dismissed.
     fn say_about_resume(&mut self, text: impl Into<SharedString>, cx: &App) {
         let text = text.into();
-        if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
+        if self.peers_on_screen() {
             self.win.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
             self.shared.read(cx).daemon.list_mthop_peers();
@@ -3342,7 +3342,12 @@ impl WorkspaceView {
                 .timer(PEER_CLOSED_NOTICE_LINGER)
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.win.peer_notice = None;
+                // Off the list it is read in the footer, until its `×`.
+                if view.peers_on_screen() {
+                    view.win.peer_notice = None;
+                } else if let Some(notice) = view.win.peer_notice.as_mut() {
+                    notice.expiry = None;
+                }
                 cx.notify();
             });
         }));
@@ -5903,7 +5908,10 @@ impl WorkspaceView {
                     return;
                 }
                 "v" => {
-                    self.toggle_surface_mode(window, cx);
+                    // A held chord would flip the screen back and forth.
+                    if !event.is_held {
+                        self.toggle_surface_mode(window, cx);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -6051,13 +6059,13 @@ impl WorkspaceView {
             }
         }
 
-        // The peer list keys work from the filter too, never from the composer.
         if in_agent_view && self.handle_agents_page_key(&event.keystroke, cx) {
             cx.stop_propagation();
             cx.notify();
             return;
         }
 
+        // The peer list keys work from the filter too, never from the composer.
         if in_agent_view
             && self.win.agents_page == AgentsPage::Peers
             && !self.win.agent_composer_focused
@@ -6943,7 +6951,7 @@ impl WorkspaceView {
                 || self.win.workspace_close.is_some()
                 || self.win.quota.sheet_open()
                 || self.notices_open(),
-            notices: self.win.notices.list(),
+            notices: self.footer_notices(),
         }
     }
 
@@ -8400,6 +8408,7 @@ impl Render for WorkspaceView {
                 width: px(agent_content_w),
                 height: px(agent_content_h),
             };
+            self.let_go_of_hidden_filter(agent_content_w, cx);
             let agent_model = self.build_agent_view_model(cx);
             let roster_border = PanelBorder {
                 panel: Panel::AgentRoster,

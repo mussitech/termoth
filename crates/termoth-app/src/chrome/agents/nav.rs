@@ -170,6 +170,7 @@ fn filter_box(
         text,
         empty,
         model.peer_filter_focused,
+        model.peer_filter_focused,
         None,
     )
     .on_mouse_down(MouseButton::Left, move |_, window, cx| {

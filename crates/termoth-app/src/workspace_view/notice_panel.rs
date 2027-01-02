@@ -21,7 +21,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn open_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(first) = self.win.notices.list().into_iter().next() else {
+        let Some(first) = self.footer_notices().into_iter().next() else {
             return;
         };
         // The `Enter` that opened it from the palette must not dismiss as it repeats.
@@ -37,14 +37,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.win.notices.dismiss(notice);
+        self.dismiss_footer_notice(notice);
         self.close_empty_notices(window, cx);
         cx.notify();
     }
 
     /// The last one can also leave by itself, as once connected.
     pub(super) fn close_empty_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.notices_open() && self.win.notices.list().is_empty() {
+        if self.notices_open() && self.footer_notices().is_empty() {
             self.dismiss_context_menu(window, cx);
         }
     }
@@ -61,7 +61,7 @@ impl WorkspaceView {
         if !self.notices_open() {
             return false;
         }
-        let list = self.win.notices.list();
+        let list = self.footer_notices();
         let at = self
             .win
             .notices
@@ -86,8 +86,8 @@ impl WorkspaceView {
                 let Some(at) = at else {
                     return true;
                 };
-                self.win.notices.dismiss(&list[at]);
-                let left = self.win.notices.list();
+                self.dismiss_footer_notice(&list[at]);
+                let left = self.footer_notices();
                 self.win.notices.focused = left.get(at.min(left.len().saturating_sub(1))).cloned();
                 // X11 does not say that a key is held, and the repeat of the press that closed
                 // the panel must not reach the terminal.
@@ -126,7 +126,7 @@ impl WorkspaceView {
                 cx.notify();
             });
         });
-        let notices = self.win.notices.list();
+        let notices = self.footer_notices();
         let model = NoticePanelModel {
             notices: &notices,
             focused: self.win.notices.focused.as_ref(),

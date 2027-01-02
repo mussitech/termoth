@@ -4,7 +4,7 @@ use gpui::{App, Keystroke, point, px};
 use termoth_protocol::PaneId;
 
 use super::WorkspaceView;
-use crate::chrome::agents::AgentsPage;
+use crate::chrome::agents::{AgentsPage, hides_peer_filter};
 
 impl WorkspaceView {
     /// Opens a page of Agents at its top.
@@ -26,6 +26,14 @@ impl WorkspaceView {
             self.arm_approval_surface_mount_guard(cx);
         } else {
             self.win.agent_view_expanded_ask_id = None;
+        }
+    }
+
+    /// A menu that became a rail with no session to list draws no filter, so it keeps no keys.
+    pub(super) fn let_go_of_hidden_filter(&mut self, region: f32, cx: &App) {
+        let peers = self.shared.read(cx).control_plane.mthop_peers.len();
+        if hides_peer_filter(region, peers) {
+            self.win.agent_peer_filter_focused = false;
         }
     }
 

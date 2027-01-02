@@ -25,13 +25,15 @@ pub(crate) const LABEL_HEIGHT: f32 = 21.0;
 pub(crate) const ITEM_HEIGHT: f32 = 38.0;
 pub(crate) const ITEM_GAP: f32 = 2.0;
 
-/// A search box with the magnifier, a caret when it takes the typing and an optional shortcut.
+/// A search box with the magnifier, a caret when it takes the typing, an accent border when `lit`
+/// and an optional shortcut.
 pub(crate) fn search_box(
     theme: &TermothTheme,
     id: &'static str,
     text: SharedString,
     empty: bool,
     caret: bool,
+    lit: bool,
     keycap: Option<String>,
 ) -> Stateful<Div> {
     let caret = caret.then(|| {
@@ -91,12 +93,12 @@ pub(crate) fn search_box(
                 .text_color(theme.colors.apagado)
                 .child(keycap)
         }));
-    if empty {
+    if lit {
+        search.border_color(theme.colors.asa)
+    } else {
         search
             .border_color(chrome_hairline(theme))
             .hover(move |s| s.border_color(hover_border))
-    } else {
-        search.border_color(theme.colors.asa)
     }
 }
 

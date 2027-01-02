@@ -92,6 +92,7 @@ pub(super) fn search_field(
         text,
         empty,
         model.focus.is_none(),
+        !empty,
         Some(format_primary_shortcut("F").to_string()),
     )
     .on_mouse_down(MouseButton::Left, move |_, window, cx| {

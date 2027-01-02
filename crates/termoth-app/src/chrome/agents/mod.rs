@@ -105,6 +105,12 @@ impl fmt::Debug for AgentViewFrame<'_> {
     }
 }
 
+/// Whether neither the menu nor the Peers page has a filter to draw, `region` wide.
+#[must_use]
+pub fn hides_peer_filter(region: f32, peers: usize) -> bool {
+    region < RAIL_BELOW_PX && peers == 0
+}
+
 /// Renders Agents inside the main workspace region, between the command header and the status
 /// footer.
 #[must_use]
