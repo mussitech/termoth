@@ -999,7 +999,7 @@ impl WorkspaceView {
             pastes: Pastes::new(choices.paste_warning),
             copy_on_select: crate::state_persist::SavedSwitch::new(choices.copy_on_select),
             clipboard_write: crate::state_persist::SavedSwitch::new(choices.clipboard_write),
-            update: UpdateFlow::start(cx),
+            update: UpdateFlow::default(),
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -7215,7 +7215,12 @@ impl WorkspaceView {
         )
     }
 
-    fn build_titlebar_state(&self, is_fullscreen: bool, window_width: f32) -> TitlebarState {
+    fn build_titlebar_state(
+        &self,
+        is_fullscreen: bool,
+        window_width: f32,
+        cx: &App,
+    ) -> TitlebarState {
         let (active_workspace, active_tab) = match self.workspace.active_project() {
             Some(project) => {
                 let ws_name = SharedString::from(self.sanitize(&project.name));
@@ -7246,7 +7251,7 @@ impl WorkspaceView {
             highest_ask_priority: self.control_plane.highest_priority(),
             asks_hub_open: self.control_plane.asks_hub.open,
             settings_shown: self.control_plane.settings_shown,
-            update: self.update.updates.notice(),
+            update: self.app.model.read(cx).updates().notice(),
         }
     }
 
@@ -8536,7 +8541,7 @@ impl Render for WorkspaceView {
         };
 
         // Window Command Header wiring (`40px`, sidebar-only tabs, fullscreen gutter aware).
-        let titlebar_state = self.build_titlebar_state(is_fullscreen, window_width);
+        let titlebar_state = self.build_titlebar_state(is_fullscreen, window_width, cx);
         let titlebar_actions = TitlebarActions {
             on_dismiss_rename: Rc::clone(&on_dismiss_rename),
             on_toggle_sidebar: {

@@ -26,6 +26,7 @@ use crate::terminal_font::TerminalFontChoice;
 mod daemon_settings;
 mod live;
 mod shows;
+mod update;
 pub(crate) use shows::{ChoiceFields, ShowsChoices};
 #[cfg(test)]
 mod tests;
@@ -132,6 +133,7 @@ pub struct AppModel {
     ids: Rc<Ids>,
     daemon: DaemonSettingsState,
     live: live::Live,
+    update: update::UpdateState,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -162,6 +164,7 @@ impl AppModel {
         let model = cx.new(|cx| {
             let mut model = Self::new(path);
             model.start_live(cx);
+            model.start_update_checks(cx);
             model
         });
         cx.set_global(AppModelGlobal(model.clone()));
@@ -171,6 +174,7 @@ impl AppModel {
     /// `path` is the layout file; `None` keeps nothing.
     fn new(path: Option<PathBuf>) -> Self {
         let daemon = DaemonSettingsState::new(path.as_deref());
+        let update = update::UpdateState::new(path.as_deref());
         let (opened, saver) =
             path.map_or_else(|| (PersistedUiState::default(), None), UiStateSaver::open);
         let choices = saver.as_ref().map_or_else(
@@ -196,6 +200,7 @@ impl AppModel {
             ids: Rc::default(),
             daemon,
             live: live::Live::default(),
+            update,
         }
     }
 
