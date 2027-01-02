@@ -73,8 +73,10 @@ pub(crate) struct SharedState {
     pub(super) agent_bar: AgentBar,
     pub(super) persisted_ui: PersistedUiState,
     pub(super) persisted_hydrated: bool,
-    /// A quit was confirmed and is under way.
+    /// A quit was confirmed and is under way: nothing more is saved.
     pub(super) leaving: bool,
+    /// The layout of every window, taken before their terminals of a gone daemon are dropped.
+    pub(super) kept_layout: Option<PersistedUiState>,
     pub(super) notifications: Notifications,
     pub(super) default_cwd: PathBuf,
     pub(super) home_dir: Option<String>,
@@ -126,6 +128,7 @@ impl SharedState {
             persisted_ui,
             persisted_hydrated: false,
             leaving: false,
+            kept_layout: None,
             notifications: Notifications::new(),
             default_cwd,
             home_dir,

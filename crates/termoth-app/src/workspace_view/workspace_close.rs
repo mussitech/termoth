@@ -32,6 +32,8 @@ pub(super) enum CloseTarget {
     Workspace(ProjectId),
     /// The shell of this pane, replaced by a new one.
     Restart(PaneId),
+    /// One window of several, with everything in it.
+    Window,
     Quit,
 }
 
@@ -42,6 +44,7 @@ impl CloseTarget {
             Self::Tab(_) => "Close tab?",
             Self::Workspace(_) => "Close workspace?",
             Self::Restart(_) => "Restart shell?",
+            Self::Window => "Close window?",
             Self::Quit => "Quit Termoth?",
         }
     }
@@ -52,6 +55,7 @@ impl CloseTarget {
             Self::Tab(_) => "Close tab",
             Self::Workspace(_) => "Close workspace",
             Self::Restart(_) => "Restart shell",
+            Self::Window => "Close window",
             Self::Quit => "Quit Termoth",
         }
     }
@@ -60,6 +64,7 @@ impl CloseTarget {
         match self {
             Self::Pane(_) | Self::Tab(_) | Self::Workspace(_) => "What runs in it ends.",
             Self::Restart(_) => "What runs in it ends and a new shell starts.",
+            Self::Window => "Its terminals end, with what runs in them. Other windows stay.",
             Self::Quit => {
                 "Every terminal ends, with what runs in it. The layout comes back at the next start."
             }
@@ -123,9 +128,11 @@ impl WorkspaceView {
     /// The terminals of a workspace.
     fn terminals_of(&self, project_id: ProjectId, cx: &App) -> Vec<Terminal> {
         let mut panes: Vec<Terminal> = self
-            .tree(cx)
+            .app
+            .model
+            .read(cx)
+            .windows()
             .projects()
-            .iter()
             .filter(|project| project.id == project_id)
             .flat_map(|project| project.tabs.iter())
             .flat_map(|tab| tab.root.pane_ids())
@@ -154,11 +161,19 @@ impl WorkspaceView {
                 .map(|pane| (pane, false))
                 .collect(),
             CloseTarget::Workspace(project) => self.terminals_of(project, cx),
+            CloseTarget::Window => self
+                .tree(cx)
+                .projects()
+                .iter()
+                .flat_map(|project| self.terminals_of(project.id, cx))
+                .collect(),
             CloseTarget::Quit => {
                 let mut all: Vec<Terminal> = self
-                    .tree(cx)
+                    .app
+                    .model
+                    .read(cx)
+                    .windows()
                     .projects()
-                    .iter()
                     .flat_map(|project| self.terminals_of(project.id, cx))
                     .collect();
                 let known: BTreeSet<PaneId> = all.iter().map(|&(pane, _)| pane).collect();
@@ -442,15 +457,18 @@ impl WorkspaceView {
                 };
                 self.spawn_pane_request(cwd, None, purpose, cx);
             }
+            CloseTarget::Window => self.close_this_window(window, cx),
             CloseTarget::Quit => self.leave(true, cx),
         }
     }
 
     /// The workspace of a terminal, as a person knows it.
     fn workspace_name_of(&self, pane: PaneId, cx: &App) -> Option<SharedString> {
-        self.tree(cx)
+        self.app
+            .model
+            .read(cx)
+            .windows()
             .projects()
-            .iter()
             .find(|project| {
                 self.terminals_of(project.id, cx)
                     .iter()
@@ -559,7 +577,7 @@ impl WorkspaceView {
             }
             CloseTarget::Tab(id) => !tabs().any(|tab| tab.id == id),
             CloseTarget::Workspace(id) => !projects.iter().any(|project| project.id == id),
-            CloseTarget::Quit => false,
+            CloseTarget::Window | CloseTarget::Quit => false,
         };
         if self
             .win
@@ -593,6 +611,31 @@ impl WorkspaceView {
             .workspace_close_check
             .as_ref()
             .is_some_and(|check| check.target == CloseTarget::Quit)
+    }
+
+    /// Whether closing this window is being looked at or asked about.
+    pub(super) fn is_asking_to_close_window(&self) -> bool {
+        let dialog = self.win.workspace_close.as_ref().map(|d| d.target);
+        let check = self.win.workspace_close_check.as_ref().map(|c| c.target);
+        dialog == Some(CloseTarget::Window) || check == Some(CloseTarget::Window)
+    }
+
+    /// Ends the terminals of this window, drops it from the layout and closes it. The other
+    /// windows stay. The last one is the quit.
+    fn close_this_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.model.read(cx).windows().len() <= 1 {
+            return self.quit_from_window(window, cx);
+        }
+        let tree = self.tree(cx);
+        for project in tree.projects() {
+            self.close_workspace(project.id, window, cx);
+        }
+        let key = self.win.key;
+        self.app
+            .model
+            .update(cx, |model, _| model.close_window(key));
+        self.schedule_ui_state_save(cx);
+        window.remove_window();
     }
 
     /// Whether a quit is being looked at or asked about.

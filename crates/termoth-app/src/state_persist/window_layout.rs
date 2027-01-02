@@ -173,6 +173,36 @@ impl PersistedUiState {
         }
     }
 
+    /// One layout of the captures of several windows, each with its id and place from the
+    /// front; `None` for what a closed window left. With one window it is that capture as it is.
+    #[must_use]
+    pub fn of_windows(parts: Vec<(Option<(u32, u32)>, Self)>) -> Self {
+        let several = parts.iter().filter(|(slot, _)| slot.is_some()).count() > 1;
+        let mut all = Self::default();
+        for (slot, mut part) in parts {
+            match slot {
+                Some((id, order)) if several => {
+                    all.windows.push(PersistedWindow {
+                        id,
+                        order,
+                        active_workspace: part.workspaces.iter().position(|ws| ws.active),
+                        ..PersistedWindow::default()
+                    });
+                    for workspace in &mut part.workspaces {
+                        workspace.window = Some(id);
+                    }
+                }
+                Some(_) => {}
+                None => part.workspaces.iter_mut().for_each(|ws| ws.active = false),
+            }
+            all.workspaces.append(&mut part.workspaces);
+        }
+        if several {
+            all.settle_windows();
+        }
+        all
+    }
+
     /// Forgets the window layout, leaving every workspace.
     pub(super) fn drop_windows(&mut self) {
         self.windows.clear();
@@ -184,6 +214,8 @@ impl PersistedUiState {
 
 #[cfg(test)]
 mod tests {
+    use termoth_ui::layout::{ProjectId, WorkspaceTree};
+
     use super::super::{UI_STATE_SCHEMA_VERSION, parse_ui_state};
     use super::*;
 
@@ -244,6 +276,45 @@ mod tests {
         let flat = vec![("a".to_owned(), false), ("b".to_owned(), true)];
         assert_eq!(older(&state), (UI_STATE_SCHEMA_VERSION, flat));
         assert_eq!(parse_ui_state(&serde_json::to_vec(&state)?)?, state);
+        Ok(())
+    }
+
+    /// What one window holds: a workspace for each name, the first selected.
+    fn captured(
+        names: &[&str],
+    ) -> Result<PersistedUiState, crate::state_persist::StatePersistError> {
+        let mut tree = WorkspaceTree::new();
+        for (id, name) in (1..).zip(names) {
+            let added =
+                tree.add_empty_project(ProjectId(id), *name, std::path::PathBuf::from(name));
+            assert!(added.is_ok(), "{added:?}");
+        }
+        assert!(tree.select_project(ProjectId(1)).is_ok());
+        let redactor = crate::state_persist::shared_redactor()?;
+        Ok(PersistedUiState::capture(&tree, Some(redactor)))
+    }
+
+    #[test]
+    fn one_window_is_written_as_before_and_two_are_read_back()
+    -> Result<(), crate::state_persist::StatePersistError> {
+        let alone = captured(&["a", "b"])?;
+        let one = PersistedUiState::of_windows(vec![(Some((1, 0)), alone.clone())]);
+        assert_eq!(serde_json::to_vec(&one)?, serde_json::to_vec(&alone)?);
+
+        // The second window is in front.
+        let two = PersistedUiState::of_windows(vec![
+            (Some((1, 1)), captured(&["a", "b"])?),
+            (Some((2, 0)), captured(&["c"])?),
+        ]);
+        let read = parse_ui_state(&serde_json::to_vec(&two)?)?;
+        assert_eq!(read, two);
+        let expected = [("a", Some(1)), ("b", Some(1)), ("c", Some(2))];
+        assert_eq!(held(&read), expected);
+        let shown: Vec<_> = read.windows.iter().map(|w| w.active_workspace).collect();
+        assert_eq!(shown, [Some(0), Some(0)]);
+        let flat = [("a", false), ("b", false), ("c", true)];
+        let flat = flat.map(|(name, active)| (name.to_owned(), active));
+        assert_eq!(older(&read), (UI_STATE_SCHEMA_VERSION, flat.to_vec()));
         Ok(())
     }
 
