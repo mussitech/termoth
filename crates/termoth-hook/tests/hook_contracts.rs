@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use termoth_daemon::{
     DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener,
-    MAX_BROKER_APPROVAL_TIMEOUT_MS, StoreConfig, read_framed, write_framed,
+    MAX_BROKER_APPROVAL_TIMEOUT_MS, PANE_ID_ENV, StoreConfig, read_framed, write_framed,
 };
 use termoth_hook::{
     Cause, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookRunOptions,
@@ -20,9 +20,10 @@ use termoth_hook::{
     prepare_hook_action, read_bounded_stdin, run_hook_bytes, run_hook_bytes_from,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, ClientRequest,
-    DaemonMessage, DaemonSettings, Envelope, Lane, MAX_APPROVAL_TIMEOUT_MS,
-    MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PaneStatus, PaneStatusUpdate,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
+    ClientMessage, ClientRequest, DaemonMessage, DaemonSettings, Envelope, Lane,
+    MAX_APPROVAL_TIMEOUT_MS, MAX_PROTOCOL_TEXT_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId,
+    PaneStatus, PaneStatusUpdate,
 };
 use termoth_redact::{Redactor, RiskClassifier, sha256_prefix4};
 use tokio::sync::oneshot;
@@ -264,15 +265,46 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             .map_err(|err| format!("mismatch mock failed: {err}"))?;
     }
 
-    // 5. An ask the daemon holds and nobody answers in time -> the same (no sleeps in test).
-    {
-        let endpoint = IpcEndpoint::from_path(tmp.path().join("t").join("h.sock"));
+    // 5. The time runs out (no sleeps in test). Only an ask the daemon showed is one nobody
+    // answered; a daemon that hangs with it is a failure.
+    for (dir, shown, expected) in [("s", true, ask), ("t", false, failed)] {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join(dir).join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let _ = read_framed::<_, ClientRequest>(&mut stream).await?;
-            // The ask arrived: let the hook's time run out without waiting for it.
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let ClientMessage::SubmitApproval(request) = env.payload.message else {
+                return Err("expected ClientMessage::SubmitApproval".into());
+            };
+            if shown {
+                let proof = DaemonMessage::ApprovalRequest(ApprovalRequest {
+                    approval_id: ApprovalId(1),
+                    pane_id: PaneId(5),
+                    summary: String::new(),
+                    redacted_command: String::new(),
+                    payload_sha256: request.payload_sha256,
+                    risk_level: request.risk_level,
+                    reason: String::new(),
+                });
+                // The frames behind the proof are larger than a socket's buffer, so that once
+                // they are written the hook has read it.
+                let filler = DaemonMessage::PaneStatusUpdate(PaneStatusUpdate {
+                    pane_id: PaneId(5),
+                    status: PaneStatus::NeedsYou,
+                    title: Some("x".repeat(4 * 1024 * 1024)),
+                    cwd: None,
+                    last_exit_code: None,
+                });
+                // Twice: a Windows pipe takes a write before the one ahead of it is read.
+                for message in [proof, filler.clone(), filler] {
+                    let lane = message.default_lane();
+                    write_framed(&mut stream, lane, &Envelope::new(0, message)).await?;
+                }
+            }
+            // Let the hook's time run out without waiting for it.
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(120)).await;
             tokio::time::resume();
@@ -288,7 +320,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 60_000,
             endpoint: Some(endpoint),
         };
-        assert_eq!(execute_hook_bytes(held, &opts).await, ask);
+        assert_eq!(execute_hook_bytes(held, &opts).await, expected);
         let _ = release_tx.send(());
         server_task
             .await
@@ -309,7 +341,13 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
     );
     let post_tool = br#"{"hook_event_name":"PostToolUse","tool_input":"#;
     let endpoint = IpcEndpoint::from_path(tmp.path().join("o").join("h.sock"));
-    let _listener = IpcListener::bind(endpoint.clone()).await?;
+    let listener = IpcListener::bind(endpoint.clone()).await?;
+    // Takes each probe, so that a Windows pipe is free for the next one at once.
+    let probes = tokio::spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            drop(stream);
+        }
+    });
     for (raw, cause) in [
         (oversized.as_slice(), Some(Cause::TooLarge)),
         (deep.as_bytes(), Some(Cause::Unreadable)),
@@ -331,6 +369,41 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             assert_eq!(run_hook_bytes(raw, &opts).await, expected, "{agent:?}");
         }
     }
+
+    // 6b. The binary blocks with exit code 2 and the reason on stderr.
+    let socket = endpoint.to_string();
+    let blocked = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_termoth-hook"))
+            .args([
+                "--agent",
+                "codex",
+                "--event",
+                "PreToolUse",
+                "--socket",
+                &socket,
+            ])
+            .env_remove(PANE_ID_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(b"not-valid-json")?;
+        }
+        child.wait_with_output()
+    })
+    .await??;
+    probes.abort();
+    let expected = answer_for(
+        HookAgent::Codex,
+        &HookEventKind::PreToolUse,
+        Cause::Unreadable,
+    );
+    assert_eq!(blocked.status.code(), Some(2));
+    assert_eq!(
+        Some(String::from_utf8_lossy(&blocked.stderr).trim()),
+        expected.block_reason.as_deref()
+    );
 
     // 7. Unsolicited `req_id == 0` broadcast flood past MAX_UNSOLICITED_FRAMES is a failure
     // even if an Approved reply is queued afterwards.
@@ -2852,7 +2925,18 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
 async fn the_wait_set_on_the_daemon_is_capped_and_asked_on_the_approval_connection()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDirGuard::new("wait")?;
-    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    // `agy` stops its hook at 30 s and then runs the tool, so no setting makes it wait longer.
+    wait_is_capped(&tmp, "c", HookAgent::Claude, MAX_BROKER_APPROVAL_TIMEOUT_MS).await?;
+    wait_is_capped(&tmp, "a", HookAgent::Agy, 25_000).await
+}
+
+async fn wait_is_capped(
+    tmp: &TempDirGuard,
+    dir: &str,
+    agent: HookAgent,
+    cap_ms: u64,
+) -> Result<(), Box<dyn Error>> {
+    let endpoint = IpcEndpoint::from_path(tmp.path().join(dir).join("d.sock"));
     let listener = IpcListener::bind(endpoint.clone()).await?;
 
     // One connection only: a second one would find nobody accepting it.
@@ -2879,8 +2963,8 @@ async fn the_wait_set_on_the_daemon_is_capped_and_asked_on_the_approval_connecti
                 ),
                 ClientMessage::SubmitApproval(request) => {
                     // The cap, less the time the hook has run.
-                    assert!(request.timeout_ms <= MAX_BROKER_APPROVAL_TIMEOUT_MS);
-                    assert!(request.timeout_ms > MAX_BROKER_APPROVAL_TIMEOUT_MS / 2);
+                    assert!(request.timeout_ms <= cap_ms);
+                    assert!(request.timeout_ms > cap_ms / 2);
                     let reply = DaemonMessage::ApprovalSubmissionOutcome {
                         approval_id: ApprovalId(1),
                         outcome: ApprovalOutcome::TimedOut,
@@ -2902,7 +2986,7 @@ async fn the_wait_set_on_the_daemon_is_capped_and_asked_on_the_approval_connecti
         }
     });
 
-    let mut options = HookRunOptions::new(HookAgent::Claude);
+    let mut options = HookRunOptions::new(agent);
     options.event_override = Some(HookEventKind::parse("PermissionRequest"));
     options.endpoint = Some(endpoint);
     let input = br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
@@ -2913,7 +2997,8 @@ async fn the_wait_set_on_the_daemon_is_capped_and_asked_on_the_approval_connecti
     )
     .await;
 
-    assert_eq!(output, FAIL_CLOSED_PASSTHROUGH_JSON);
+    let answer = answer_for(agent, &HookEventKind::PermissionRequest, Cause::Unanswered);
+    assert_eq!(output, answer.stdout);
     server_task
         .await
         .map_err(|err| format!("wait mock join failed: {err}"))?

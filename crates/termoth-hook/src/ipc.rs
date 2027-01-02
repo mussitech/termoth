@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::ErrorKind;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use termoth_daemon::{
     DaemonError, IpcEndpoint, IpcStream, connect_endpoint, read_framed, write_framed,
@@ -53,7 +53,7 @@ pub enum HookIpcError {
     Disconnected,
     #[error("approval exchange timed out")]
     TimedOut,
-    /// The ask was sent and the time to answer it ran out.
+    /// The daemon showed the ask and the time to answer it ran out.
     #[error("the submitted approval got no answer")]
     Unanswered,
     /// Nothing listens at the endpoint: the daemon is not running, or Termoth is not installed.
@@ -90,6 +90,10 @@ pub(crate) struct Exchange {
     stream: IpcStream,
     last_request_id: u64,
     unsolicited_seen: usize,
+    /// The digest of the approval asked on this connection.
+    awaited: Option<[u8; 32]>,
+    /// Whether the daemon broadcast that approval, the proof that it took it and showed it.
+    shown: bool,
 }
 
 impl Exchange {
@@ -104,6 +108,8 @@ impl Exchange {
             })?,
             last_request_id: 0,
             unsolicited_seen: 0,
+            awaited: None,
+            shown: false,
         })
     }
 
@@ -113,6 +119,9 @@ impl Exchange {
         self.last_request_id += 1;
         let request_id = self.last_request_id;
         let lane = request.message.default_lane();
+        if let ClientMessage::SubmitApproval(approval) = &request.message {
+            self.awaited = Some(approval.payload_sha256);
+        }
         let envelope = Envelope::new(request_id, request);
         write_framed(&mut self.stream, lane, &envelope).await?;
 
@@ -123,6 +132,11 @@ impl Exchange {
             };
 
             if env.req_id == 0 {
+                // shortcut: another connection's ask with the very same payload bytes counts
+                // too; carry the approval id in the protocol if agents come to repeat them.
+                if let DaemonMessage::ApprovalRequest(approval) = &env.payload {
+                    self.shown |= self.awaited == Some(approval.payload_sha256);
+                }
                 self.unsolicited_seen += 1;
                 if self.unsolicited_seen > MAX_UNSOLICITED_FRAMES {
                     return Err(HookIpcError::TooManyUnsolicitedFrames);
@@ -183,25 +197,32 @@ pub(crate) async fn ask_approval_wait(
 /// Submits a redacted [`SubmitApprovalRequest`] to `termothd` over the owner-only local IPC
 /// endpoint (Unix domain socket `0600` in `0700` dir or Windows owner-only DACL named pipe) and
 /// waits strictly up to `request.timeout_ms` for the correlated [`ApprovalSubmissionResult`].
+///
+/// A time that runs out is [`HookIpcError::Unanswered`] only after the daemon broadcast the ask to
+/// this connection too, else [`HookIpcError::TimedOut`]: a daemon that hangs, or a broadcast it
+/// dropped, is a failure and never taken for a person who did not answer.
 pub async fn submit_approval(
     endpoint: &IpcEndpoint,
     request: SubmitApprovalRequest,
     hook_detail: Option<HookDetail>,
     exact: Option<ExactCommand>,
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
-    submit_approval_on(None, endpoint, request, hook_detail, exact).await
+    let wait = Duration::from_millis(request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS));
+    let deadline = Instant::now() + wait;
+    submit_approval_on(None, endpoint, request, hook_detail, exact, deadline).await
 }
 
-/// [`submit_approval`], on `open` when there is a connection already.
+/// [`submit_approval`], on `open` when there is a connection already, until `deadline`. The daemon
+/// is given what is left of it when the request is sent.
 pub(crate) async fn submit_approval_on(
     open: Option<Exchange>,
     endpoint: &IpcEndpoint,
-    request: SubmitApprovalRequest,
+    mut request: SubmitApprovalRequest,
     hook_detail: Option<HookDetail>,
     exact: Option<ExactCommand>,
+    deadline: Instant,
 ) -> Result<ApprovalSubmissionResult, HookIpcError> {
-    let clamped_ms = request.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+    let deadline = tokio::time::Instant::now() + deadline.saturating_duration_since(Instant::now());
 
     let mut exchange = match open {
         Some(exchange) => exchange,
@@ -209,14 +230,20 @@ pub(crate) async fn submit_approval_on(
             .await
             .map_err(|_| HookIpcError::TimedOut)??,
     };
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    request.timeout_ms = u64::try_from(left.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, MAX_APPROVAL_TIMEOUT_MS);
     let ask = exchange.ask(ClientRequest {
         message: ClientMessage::SubmitApproval(request),
         hook_detail,
         exact,
     });
-    let reply = tokio::time::timeout_at(deadline, ask)
-        .await
-        .map_err(|_| HookIpcError::Unanswered)??;
+    let reply = match tokio::time::timeout_at(deadline, ask).await {
+        Ok(reply) => reply?,
+        Err(_) if exchange.shown => return Err(HookIpcError::Unanswered),
+        Err(_) => return Err(HookIpcError::TimedOut),
+    };
 
     match reply {
         DaemonMessage::ApprovalSubmissionOutcome {

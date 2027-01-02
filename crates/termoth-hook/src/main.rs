@@ -109,7 +109,8 @@ fn main() -> ExitCode {
         }
     };
     let Ok(raw_stdin) = raw_stdin else {
-        return finish(runtime.block_on(unsent_answer(&[], &options, Cause::Failed)));
+        let answer = runtime.block_on(unsent_answer(&[], &options, Cause::Failed));
+        return finish_on(runtime, answer);
     };
 
     // `--pane-id` is taken as given; the environment's pane only from the daemon that set it.
@@ -130,13 +131,21 @@ fn main() -> ExitCode {
     let pane_check = asked.elapsed();
 
     let daemon_wait = cli.timeout_ms.is_none().then_some(DAEMON_WAIT_TIMEOUT);
-    finish(runtime.block_on(run_hook_bytes_from(
+    let answer = runtime.block_on(run_hook_bytes_from(
         &raw_stdin,
         &options,
         started,
         pane_check,
         daemon_wait,
-    )))
+    ));
+    finish_on(runtime, answer)
+}
+
+/// On Windows a connect to a busy pipe waits on a blocking thread, which dropping the runtime would
+/// wait for, so the process would not exit.
+fn finish_on(runtime: tokio::runtime::Runtime, answer: HookAnswer) -> ExitCode {
+    runtime.shutdown_background();
+    finish(answer)
 }
 
 fn finish(answer: HookAnswer) -> ExitCode {

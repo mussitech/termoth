@@ -1164,16 +1164,28 @@ fn prepare_reading(
     {
         extracted.omissions.hide("CommandLine");
     }
-    if serde_json::from_slice::<RepeatedKeys>(text).is_ok_and(|found| found.0) {
+    let repeated_keys = serde_json::from_slice::<RepeatedKeys>(text).is_ok_and(|found| found.0);
+    if repeated_keys {
         extracted.omissions.hide("duplicate keys");
     }
     extracted.omissions.altered_text = mended.is_some();
     let event = match event_override {
         Some(ev) => ev.clone(),
-        None => match extracted.json_event_name.as_deref() {
-            Some(name) if !name.is_empty() => HookEventKind::parse(name),
-            _ => HookEventKind::PermissionRequest,
-        },
+        None => {
+            let parsed = match extracted.json_event_name.as_deref() {
+                Some(name) if !name.is_empty() => HookEventKind::parse(name),
+                _ => HookEventKind::PermissionRequest,
+            };
+            // The parser keeps the last of a repeated key, which must not turn an ask into none.
+            match sniff_event(text) {
+                Some(held)
+                    if repeated_keys && !parsed.requires_approval() && held.requires_approval() =>
+                {
+                    held
+                }
+                _ => parsed,
+            }
+        }
     };
 
     // The command text with nothing dropped, cut or announced. Rated below if the sent one differs,

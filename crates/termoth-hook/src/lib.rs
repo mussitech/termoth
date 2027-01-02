@@ -203,14 +203,15 @@ pub async fn run_hook_bytes_from(
                     open = Some(exchange);
                 }
             }
-            let left = Duration::from_millis(request.timeout_ms).saturating_sub(started.elapsed());
-            request.timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
-            // Nothing left to show it in: the time went before it could be sent.
-            if request.timeout_ms == 0 {
-                return unsent_answer(raw_stdin, options, Cause::Failed).await;
-            }
             let exact = exact::exact_command(raw_stdin);
-            match ipc::submit_approval_on(open, &endpoint, request, Some(detail), exact).await {
+            let wait = request.timeout_ms.min(MAX_APPROVAL_TIMEOUT_MS);
+            let deadline = started + Duration::from_millis(wait);
+            // Nothing left to show it in: the time went before it could be sent.
+            if deadline <= Instant::now() {
+                return unsent_event_answer(options, &event, Cause::Failed).await;
+            }
+            let detail = Some(detail);
+            match ipc::submit_approval_on(open, &endpoint, request, detail, exact, deadline).await {
                 Ok(result) => hook_answer_with_redactor(
                     agent,
                     &event,
@@ -245,6 +246,15 @@ pub async fn unsent_answer(
         .clone()
         .or_else(|| payload::sniff_event(raw_stdin))
         .unwrap_or(HookEventKind::PreToolUse);
+    unsent_event_answer(options, &event, cause).await
+}
+
+/// [`unsent_answer`] for an event that is already known.
+async fn unsent_event_answer(
+    options: &HookRunOptions,
+    event: &HookEventKind,
+    cause: Cause<'_>,
+) -> HookAnswer {
     if !event.requires_approval() {
         return HookAnswer::passthrough();
     }
@@ -253,7 +263,7 @@ pub async fn unsent_answer(
     {
         return HookAnswer::passthrough();
     }
-    answer_for(options.agent, &event, cause)
+    answer_for(options.agent, event, cause)
 }
 
 fn endpoint_of(options: &HookRunOptions) -> Option<IpcEndpoint> {
