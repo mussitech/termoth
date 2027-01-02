@@ -858,7 +858,15 @@ mod tests {
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
         // The next free one, with bytes enough that only the discriminant can be refused.
-        assert!(postcard::from_bytes::<ClientMessage>(&[45, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[46, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        let join = ClientMessage::AppPresence(AppPresence::Join);
+        assert_eq!(postcard::to_allocvec(&join)?, [45, 0]);
+        let presence = DaemonMessage::AppPresence {
+            others: 0,
+            shutting_down: false,
+        };
+        assert_eq!(postcard::to_allocvec(&presence)?.first(), Some(&39));
+        assert_eq!(APP_PRESENCE_MIN_MINOR, 22);
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;

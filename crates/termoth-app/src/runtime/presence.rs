@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use termoth_daemon::DaemonClient;
+use termoth_daemon::{DaemonClient, DaemonError};
 use termoth_protocol::{AppPresence, PanePidInfo};
 use tokio::sync::oneshot;
 
@@ -24,9 +24,20 @@ pub struct Apps {
     pub panes: Vec<PanePidInfo>,
 }
 
+/// What the daemon answered when a quit asked.
+#[derive(Debug)]
+pub enum Look {
+    Apps(Apps),
+    /// Too old to count apps, so it must be left running.
+    TooOld,
+    /// Not connected, late or failed: nothing is known.
+    NoAnswer,
+}
+
 /// Counts this connection as an app. Whether the daemon is on its way out, so that it must not be
 /// used.
 pub(super) async fn join(client: &DaemonClient) -> bool {
+    // A daemon that ends closes what connects to it.
     match run_rpc(client.app_presence(AppPresence::Join)).await {
         Ok(reply) => reply.is_some_and(|(_, shutting_down)| shutting_down),
         Err(err) => {
@@ -34,25 +45,29 @@ pub(super) async fn join(client: &DaemonClient) -> bool {
                 kind = safe_daemon_error_kind(&err),
                 "could not tell the daemon that an app connected"
             );
-            false
+            matches!(err, DaemonError::Disconnected | DaemonError::Io(_))
         }
     }
 }
 
-async fn look(client: &DaemonClient) -> Option<Apps> {
-    let (others, _) = client.app_presence(AppPresence::Look).await.ok()??;
-    let (daemon_pid, panes) = client.list_pane_pids().await.ok()?;
-    Some(Apps {
-        others,
-        daemon_pid,
-        panes,
-    })
+async fn look(client: &DaemonClient) -> Look {
+    let others = match client.app_presence(AppPresence::Look).await {
+        Ok(Some((others, _))) => others,
+        Ok(None) => return Look::TooOld,
+        Err(_) => return Look::NoAnswer,
+    };
+    match client.list_pane_pids().await {
+        Ok((daemon_pid, panes)) => Look::Apps(Apps {
+            others,
+            daemon_pid,
+            panes,
+        }),
+        Err(_) => Look::NoAnswer,
+    }
 }
 
 impl DaemonBridge {
-    /// `None` when not connected, when the answer is late, and from a daemon too old to count
-    /// apps. Such a daemon must be left running.
-    pub fn look_for_apps(&self) -> oneshot::Receiver<Option<Apps>> {
+    pub fn look_for_apps(&self) -> oneshot::Receiver<Look> {
         let (reply, answer) = oneshot::channel();
         let client = self
             .state
@@ -61,14 +76,13 @@ impl DaemonBridge {
             .client
             .clone();
         self.rt.spawn(async move {
-            let apps = match client {
+            let found = match client {
                 Some(client) => tokio::time::timeout(QUIT_TIMEOUT, look(&client))
                     .await
-                    .ok()
-                    .flatten(),
-                None => None,
+                    .unwrap_or(Look::NoAnswer),
+                None => Look::NoAnswer,
             };
-            let _ = reply.send(apps);
+            let _ = reply.send(found);
         });
         answer
     }
@@ -110,10 +124,8 @@ impl DaemonBridge {
 
 async fn end_detached(client: Arc<DaemonClient>) {
     let asked = client.app_presence(AppPresence::ShutdownIfLast);
-    if !matches!(
-        tokio::time::timeout(QUIT_TIMEOUT, asked).await,
-        Ok(Ok(Some(_)))
-    ) {
+    // `Ok(None)` is a daemon too old to be asked, which the person was told stays.
+    if !matches!(tokio::time::timeout(QUIT_TIMEOUT, asked).await, Ok(Ok(_))) {
         tracing::warn!("the daemon did not answer the quit; it may still be running");
     }
 }

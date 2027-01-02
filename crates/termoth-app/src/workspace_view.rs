@@ -3298,8 +3298,14 @@ impl WorkspaceView {
         self.dismiss_on_connection_change(cx);
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
+        let quitting = self.is_quit_under_way();
         let close = self.workspace_close.take();
         self.workspace_close_check = None;
+        if quitting {
+            // It asks again, or goes on without a connection. An unanswered question is dropped
+            // below and the app stays.
+            cx.defer_in(window, Self::quit_from_window);
+        }
         if self.daemon_restart_dialog.take().is_some()
             || forget.is_some()
             || app_restart.is_some()

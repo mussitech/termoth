@@ -933,6 +933,30 @@ impl ProjectState {
         let active_id = self.active_tab;
         self.tabs.iter_mut().find(|t| t.id == active_id)
     }
+
+    /// Takes out the tab at `index`. If it was active, the tab now in its place takes over.
+    fn remove_tab(&mut self, index: usize) -> TabState {
+        let tab = self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active_tab = TabId(0);
+        } else if self.active_tab == tab.id
+            && let Some(next) = self.tabs.get(index.min(self.tabs.len() - 1))
+        {
+            self.active_tab = next.id;
+        }
+        tab
+    }
+
+    /// Puts `tab` as close to `index` as pinned-first allows.
+    fn insert_tab(&mut self, tab: TabState, index: usize) {
+        let pinned_count = self.pinned_tab_count();
+        let index = if tab.pinned {
+            index.min(pinned_count)
+        } else {
+            index.clamp(pinned_count, self.tabs.len())
+        };
+        self.tabs.insert(index, tab);
+    }
 }
 
 /// Top-level workspace tree managing projects, tabs, and binary pane split trees.
@@ -1431,18 +1455,134 @@ impl WorkspaceTree {
             .iter()
             .position(|p| p.id == project_id)
             .ok_or(LayoutError::ProjectNotFound(project_id))?;
-        let project = self.projects.remove(p_idx);
+        let project = self.remove_project(p_idx);
         let mut panes = Vec::new();
         for tab in &project.tabs {
             panes.extend(tab.root.pane_ids());
         }
+        Ok(panes)
+    }
+
+    /// Takes out the project at `index`. If it was active, the nearest one takes over.
+    fn remove_project(&mut self, index: usize) -> ProjectState {
+        let project = self.projects.remove(index);
         if self.projects.is_empty() {
             self.active_project = None;
-        } else if self.active_project == Some(project_id) {
-            let fallback_idx = p_idx.min(self.projects.len().saturating_sub(1));
+        } else if self.active_project == Some(project.id) {
+            let fallback_idx = index.min(self.projects.len() - 1);
             self.active_project = self.projects.get(fallback_idx).map(|p| p.id);
         }
-        Ok(panes)
+        project
+    }
+
+    /// Refuses a tab whose tab or pane ids are already used in this tree.
+    fn accepts_tab(&self, tab: &TabState) -> Result<(), LayoutError> {
+        if self.contains_tab(tab.id) {
+            return Err(LayoutError::DuplicateTab(tab.id));
+        }
+        match tab
+            .root
+            .pane_ids()
+            .into_iter()
+            .find(|pane| self.contains_pane(*pane))
+        {
+            Some(pane) => Err(LayoutError::DuplicatePane(pane)),
+            None => Ok(()),
+        }
+    }
+
+    /// Moves `tab_id` into `destination`, as it is, and makes it active there.
+    ///
+    /// It joins the first workspace of the same folder, or else a new one with `new_project_id`
+    /// and the name, colour and folder of the one it left. That one stays, even when empty. Returns
+    /// the workspace the tab is now in. On error neither tree changes.
+    pub fn move_tab_to(
+        &mut self,
+        tab_id: TabId,
+        destination: &mut Self,
+        new_project_id: ProjectId,
+    ) -> Result<ProjectId, LayoutError> {
+        let (p_idx, t_idx, source, tab) = self
+            .projects
+            .iter()
+            .enumerate()
+            .find_map(|(p_idx, project)| {
+                let t_idx = project.tabs.iter().position(|t| t.id == tab_id)?;
+                Some((p_idx, t_idx, project, project.tabs.get(t_idx)?))
+            })
+            .ok_or(LayoutError::TabNotFound(tab_id))?;
+        destination.accepts_tab(tab)?;
+        let joined = destination
+            .projects
+            .iter()
+            .position(|p| p.root_path == source.root_path);
+        let taken_id = |tree: &Self| tree.projects.iter().any(|p| p.id == new_project_id);
+        if joined.is_none() && (taken_id(self) || taken_id(destination)) {
+            return Err(LayoutError::DuplicateProject(new_project_id));
+        }
+        let d_idx = joined.unwrap_or_else(|| {
+            destination.projects.push(ProjectState {
+                id: new_project_id,
+                name: source.name.clone(),
+                root_path: source.root_path.clone(),
+                color: source.color,
+                collapsed: false,
+                tabs: Vec::new(),
+                active_tab: TabId(0),
+                kept_when_empty: false,
+            });
+            destination.projects.len() - 1
+        });
+        // Nothing can fail from here on, so the tab is never outside both trees.
+        let Some(target) = destination.projects.get_mut(d_idx) else {
+            return Err(LayoutError::ProjectNotFound(new_project_id));
+        };
+
+        let source_id = source.id;
+        let Some(source) = self.projects.get_mut(p_idx) else {
+            return Err(LayoutError::TabNotFound(tab_id));
+        };
+        let tab = source.remove_tab(t_idx);
+        if source.tabs.is_empty() && self.active_project == Some(source_id) {
+            // Show something that has tabs, the nearest after it first.
+            let after = self.projects.iter().skip(p_idx + 1);
+            let before = self.projects.iter().take(p_idx).rev();
+            if let Some(next) = after.chain(before).find(|p| !p.tabs.is_empty()) {
+                self.active_project = Some(next.id);
+            }
+        }
+
+        target.insert_tab(tab, usize::MAX);
+        target.active_tab = tab_id;
+        target.collapsed = false;
+        destination.active_project = Some(target.id);
+        Ok(target.id)
+    }
+
+    /// Moves a whole workspace to the end of `destination`, as it is, and makes it active there.
+    /// It stays a workspace of its own even if one there has the same folder. On error neither
+    /// tree changes.
+    pub fn move_project_to(
+        &mut self,
+        project_id: ProjectId,
+        destination: &mut Self,
+    ) -> Result<(), LayoutError> {
+        let (p_idx, project) = self
+            .projects
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.id == project_id)
+            .ok_or(LayoutError::ProjectNotFound(project_id))?;
+        if destination.projects.iter().any(|p| p.id == project_id) {
+            return Err(LayoutError::DuplicateProject(project_id));
+        }
+        for tab in &project.tabs {
+            destination.accepts_tab(tab)?;
+        }
+        let project = self.remove_project(p_idx);
+        destination.projects.push(project);
+        destination.active_project = Some(project_id);
+        Ok(())
     }
 
     /// Sets or clears a custom title on `tab_id` (empty/whitespace clears to `None`).
@@ -1555,13 +1695,7 @@ impl WorkspaceTree {
                 .get_mut(src_p_idx)
                 .ok_or(LayoutError::ProjectNotFound(target_project_id))?;
             let tab = project.tabs.remove(src_t_idx);
-            let pinned_count = project.pinned_tab_count();
-            let insert_idx = if tab.pinned {
-                target_index.min(pinned_count)
-            } else {
-                target_index.clamp(pinned_count, project.tabs.len())
-            };
-            project.tabs.insert(insert_idx, tab);
+            project.insert_tab(tab, target_index);
             return Ok(());
         }
 
@@ -1580,16 +1714,7 @@ impl WorkspaceTree {
                 .projects
                 .get_mut(src_p_idx)
                 .ok_or(LayoutError::TabNotFound(tab_id))?;
-            let tab = src.tabs.remove(src_t_idx);
-            if src.tabs.is_empty() {
-                src.active_tab = TabId(0);
-            } else if was_source_active_tab {
-                let fallback_idx = src_t_idx.min(src.tabs.len().saturating_sub(1));
-                if let Some(fallback_tab) = src.tabs.get(fallback_idx) {
-                    src.active_tab = fallback_tab.id;
-                }
-            }
-            tab
+            src.remove_tab(src_t_idx)
         };
 
         {
@@ -1598,13 +1723,7 @@ impl WorkspaceTree {
                 .get_mut(dst_p_idx)
                 .ok_or(LayoutError::ProjectNotFound(target_project_id))?;
             let dst_was_empty = dst.tabs.is_empty();
-            let pinned_count = dst.pinned_tab_count();
-            let insert_idx = if tab.pinned {
-                target_index.min(pinned_count)
-            } else {
-                target_index.clamp(pinned_count, dst.tabs.len())
-            };
-            dst.tabs.insert(insert_idx, tab);
+            dst.insert_tab(tab, target_index);
             if dst_was_empty || was_workspace_active_tab {
                 dst.active_tab = tab_id;
             }
@@ -1793,4 +1912,108 @@ pub(crate) fn sanitize_label_text(raw: &str, max_chars: usize) -> Option<String>
     let trimmed_len = out.trim_end().len();
     out.truncate(trimmed_len);
     if out.is_empty() { None } else { Some(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: ProjectId = ProjectId(1);
+    const OTHER: ProjectId = ProjectId(2);
+
+    /// Two workspaces; tab 1 is pinned, split, zoomed and named, tab 2 is plain.
+    fn source() -> Result<WorkspaceTree, LayoutError> {
+        let mut tree = WorkspaceTree::new();
+        tree.add_project(WORK, "work", "/work", TabId(1), "one", PaneId(1))?;
+        tree.set_project_color(WORK, WorkspaceColor::Teal)?;
+        tree.split_pane(PaneId(1), SplitAxis::Vertical, PaneId(2))?;
+        tree.set_tab_split_ratio(TabId(1), &[], 0.3)?;
+        tree.rename_pane(PaneId(2), Some("logs".into()))?;
+        tree.toggle_zoom_pane(TabId(1), PaneId(2))?;
+        tree.toggle_pin_tab(TabId(1))?;
+        tree.add_tab(WORK, TabId(2), "two", PaneId(3))?;
+        tree.add_project(OTHER, "other", "/other", TabId(3), "three", PaneId(4))?;
+        tree.select_tab(WORK, TabId(1))?;
+        Ok(tree)
+    }
+
+    fn tabs(trees: [&WorkspaceTree; 2]) -> Vec<TabState> {
+        let mut tabs: Vec<TabState> = trees
+            .iter()
+            .flat_map(|tree| tree.projects())
+            .flat_map(|project| project.tabs.clone())
+            .collect();
+        tabs.sort_by_key(|tab| tab.id);
+        tabs
+    }
+
+    #[test]
+    fn a_moved_tab_or_workspace_is_neither_lost_nor_doubled() -> Result<(), LayoutError> {
+        let mut from = source()?;
+        let mut to = WorkspaceTree::new();
+        let before = tabs([&from, &to]);
+
+        // A new window: the workspace is made there, with the same name, colour and folder.
+        assert_eq!(
+            from.move_tab_to(TabId(2), &mut to, ProjectId(7))?,
+            ProjectId(7)
+        );
+        // The same folder: the pinned tab joins it, ahead of the unpinned one.
+        assert_eq!(
+            from.move_tab_to(TabId(1), &mut to, ProjectId(8))?,
+            ProjectId(7)
+        );
+        assert_eq!(tabs([&from, &to]), before);
+        assert!(from.invariants_hold() && to.invariants_hold());
+        let joined = to.active_project().ok_or(LayoutError::NoActiveTab)?;
+        assert_eq!(
+            (joined.name.as_str(), joined.color),
+            ("work", WorkspaceColor::Teal)
+        );
+        assert_eq!(joined.root_path, PathBuf::from("/work"));
+        assert_eq!((joined.tabs[0].id, joined.active_tab), (TabId(1), TabId(1)));
+        // The emptied workspace stays, and the window shows the one that still has a tab.
+        assert_eq!(from.projects().len(), 2);
+        assert_eq!(from.active_project_id(), Some(OTHER));
+
+        // Whole workspaces, until the source has none.
+        from.move_project_to(WORK, &mut to)?;
+        from.move_project_to(OTHER, &mut to)?;
+        assert_eq!(tabs([&from, &to]), before);
+        assert!(from.projects().is_empty() && from.invariants_hold() && to.invariants_hold());
+        assert_eq!(to.active_project_id(), Some(OTHER));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_move_changes_neither_tree() -> Result<(), LayoutError> {
+        let mut from = source()?;
+        let mut to = WorkspaceTree::new();
+        // Takes a pane of tab 1, the id of tab 3 and the id of the other workspace.
+        to.add_project(OTHER, "x", "/x", TabId(3), "x", PaneId(2))?;
+        let before = (from.clone(), to.clone());
+
+        assert_eq!(
+            from.move_tab_to(TabId(1), &mut to, ProjectId(7)),
+            Err(LayoutError::DuplicatePane(PaneId(2)))
+        );
+        assert_eq!(
+            from.move_tab_to(TabId(3), &mut to, ProjectId(7)),
+            Err(LayoutError::DuplicateTab(TabId(3)))
+        );
+        assert_eq!(
+            from.move_tab_to(TabId(2), &mut to, OTHER),
+            Err(LayoutError::DuplicateProject(OTHER))
+        );
+        assert_eq!(
+            from.move_project_to(WORK, &mut to),
+            Err(LayoutError::DuplicatePane(PaneId(2)))
+        );
+        assert_eq!(
+            from.move_project_to(OTHER, &mut to),
+            Err(LayoutError::DuplicateProject(OTHER))
+        );
+        assert_eq!((from, to), before);
+        Ok(())
+    }
 }

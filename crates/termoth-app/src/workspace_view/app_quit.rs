@@ -6,7 +6,6 @@ use gpui::{App, Context, Window};
 
 use super::WorkspaceView;
 use super::workspace_close::CloseTarget;
-use crate::ask_before_closing::AskBeforeClosing;
 
 /// Quits for a person: the shortcut, the menu, the close buttons and, on macOS, the Dock's Quit
 /// and a scripted quit.
@@ -51,7 +50,7 @@ impl WorkspaceView {
         });
     }
 
-    fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.leaving || self.is_quit_pending() {
             // Asked again while the question waits, maybe out of sight.
             if !self.leaving && self.workspace_close.is_some() {
@@ -59,12 +58,11 @@ impl WorkspaceView {
             }
             return;
         }
+        self.dismiss_inline_rename_if_active(window, cx);
         self.workspace_close = None;
         self.workspace_close_check = None;
         if !self.daemon.accepts_pane_ops() {
             self.leave(false, cx);
-        } else if self.ask_before_closing() == AskBeforeClosing::Never {
-            self.leave(true, cx);
         } else {
             self.check_close(CloseTarget::Quit, window, cx);
         }
