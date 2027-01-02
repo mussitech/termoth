@@ -2,14 +2,22 @@
 //! or leaves.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{App, Context, Window};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::WorkspaceTree;
 
-use super::WorkspaceView;
+use super::{Selection, WorkspaceView};
 use crate::app_model::{ModelEvent, WindowKey};
+
+/// The workspace a window showed, by what outlives its ids.
+pub(super) struct Shown {
+    name: String,
+    root: PathBuf,
+    /// A terminal was shown without the keyboard.
+    bare: bool,
+}
 
 impl WorkspaceView {
     pub(super) fn is_held_elsewhere(&self, pane: PaneId, cx: &App) -> bool {
@@ -88,12 +96,28 @@ impl WorkspaceView {
         });
     }
 
+    /// Takes up again what this window showed before [`Self::drop_tree`]. The terminal to
+    /// show without the keyboard, when it had none there.
+    pub(super) fn reselect_dropped(&mut self, cx: &mut Context<Self>) -> Option<PaneId> {
+        let shown = self.win.reselect.take()?;
+        let reselected = self.reselect_workspace(&shown.name, &shown.root, cx);
+        (reselected && shown.bare)
+            .then(|| self.tree(cx).active_pane())
+            .flatten()
+    }
+
     /// Empties a window whose terminals are of a daemon that is gone: their images and bindings
     /// go through this window.
     pub(super) fn drop_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         self.win.live_drag = None;
         let tree = self.tree(cx);
+        let bare = Selection::held(&tree).is_some_and(|selected| selected.bare);
+        self.win.reselect = tree.active_project().map(|project| Shown {
+            name: project.name.clone(),
+            root: project.root_path.clone(),
+            bare,
+        });
         let tabs = tree.projects().iter().flat_map(|project| &project.tabs);
         for pane in tabs.flat_map(|tab| tab.root.pane_ids()) {
             self.discard_pane(pane, window, cx);

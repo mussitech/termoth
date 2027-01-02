@@ -87,11 +87,34 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Takes where every other window is, before any of them goes.
+    fn observe_other_places(&mut self, cx: &mut Context<Self>) {
+        let windows = self.app.model.read(cx).windows();
+        let others: Vec<_> = windows
+            .iter()
+            .filter(|&(key, _)| key != self.win.key)
+            .map(|(_, address)| (address.handle, address.view.clone()))
+            .collect();
+        for (handle, view) in others {
+            let observed = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.observe_place(window, cx))
+            });
+            if let Err(err) = observed.and_then(|view| view) {
+                tracing::warn!(error = %err, "could not read where a window is");
+            }
+        }
+    }
+
     /// Saves the layout of every window and quits. With `end_terminals`, they and the daemon end
     /// first, unless another app uses it.
     pub(super) fn leave(&mut self, end_terminals: bool, cx: &mut Context<Self>) {
         self.win.workspace_close = None;
         self.win.workspace_close_check = None;
+        // A second confirmation, in this window or another, ends nothing again.
+        if self.shared.read(cx).leaving {
+            return;
+        }
+        self.observe_other_places(cx);
         self.autosave_layout(cx);
         self.save_waiting(cx);
         // From here on terminals end and windows go, and none of that may reach the file. The

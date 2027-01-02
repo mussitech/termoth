@@ -19,11 +19,11 @@ pub(super) struct SavedActive {
 }
 
 impl SavedActive {
-    /// Whether the window of `saved`, restored as `key`, showed it. Asked once for each
-    /// workspace, in the order of the file.
+    /// Whether the window of `saved`, restored under the file's id `own`, showed it. Asked once
+    /// for each workspace, in the order of the file.
     pub(super) fn shows(
         &mut self,
-        key: WindowKey,
+        own: Option<u32>,
         layout: &PersistedUiState,
         saved: &PersistedWorkspace,
     ) -> bool {
@@ -32,7 +32,7 @@ impl SavedActive {
         let this = Some(*at);
         *at += 1;
         let said = |w: &crate::state_persist::PersistedWindow| w.active_workspace == this;
-        id == Windows::<()>::saved_id(key) && layout.windows.iter().any(|w| w.id == id && said(w))
+        own == Some(id) && layout.windows.iter().any(|w| w.id == id && said(w))
     }
 
     /// `active` is the front window's, and wins over what another merged into it showed.
@@ -125,12 +125,15 @@ impl WorkspaceView {
     pub(super) fn window_for(&self, saved: Option<u32>, cx: &App) -> WindowKey {
         let windows = self.app.model.read(cx).windows();
         let mut keys = windows.iter().map(|(key, _)| key);
-        keys.find(|&key| saved == Some(Windows::<()>::saved_id(key)))
+        keys.find(|&key| saved.is_some() && saved == windows.saved_id(key))
             .unwrap_or(self.win.key)
     }
 
     /// Selects what each window showed, and has the others take up their terminals.
     pub(super) fn show_restored(&mut self, saved: SavedActive, cx: &mut Context<Self>) {
+        self.app
+            .model
+            .update(cx, |model, _| model.forget_unclaimed());
         for (key, project) in saved.chosen {
             let _ = self.edit_tree_of(key, cx, |tree| tree.select_project(project));
         }
@@ -171,7 +174,7 @@ mod tests {
             tree.add_empty_project(ProjectId(1), "api", std::path::PathBuf::from("api"))
         })?;
         let place = PersistedWindow {
-            id: Windows::<()>::saved_id(key),
+            id: 1,
             frame: Some([80, 60, 900, 600].into()),
             display: Some("0a-1b".to_owned()),
             sidebar_open: Some(false),

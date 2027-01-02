@@ -220,6 +220,14 @@ impl PanelResize {
         self.dragged.take().is_some() && self.moved
     }
 
+    /// Takes the widths another window chose. One being moved here stays.
+    pub fn take(&mut self, mut widths: PanelWidths) {
+        if let Some(panel) = self.dragged.filter(|_| self.moved) {
+            widths.set(panel, self.widths.get(panel));
+        }
+        self.widths = widths;
+    }
+
     /// Makes the next [`Self::load`] keep the widths, for a choice that could not be saved yet.
     pub fn keep_over_load(&mut self) {
         self.keep_over_load = true;
@@ -380,5 +388,19 @@ mod tests {
             assert_eq!(state.workspaces.len(), 1, "{bad}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_drag_keeps_only_its_own_width_over_another_windows_choice() {
+        let mut resize = PanelResize::default();
+        assert!(resize.drag_to(Panel::Sidebar, 300.0, 240.0, 1200.0));
+        let theirs = PanelWidths {
+            sidebar_width: Some(420),
+            agent_roster_width: Some(260),
+            settings_nav_width: None,
+        };
+        resize.take(theirs);
+        assert_eq!(resize.widths.sidebar_width, Some(300));
+        assert_eq!(resize.widths.agent_roster_width, Some(260));
     }
 }

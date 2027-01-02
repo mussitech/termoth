@@ -92,7 +92,9 @@ impl WorkspaceView {
             .model
             .update(cx, |model, cx| model.restart_into_update(cx));
         match restart {
-            Ok(true) => cx.quit(),
+            // As a quit that ends no terminal: every window is saved, and none that goes takes
+            // its waiting shells with it.
+            Ok(true) => self.leave(false, cx),
             Ok(false) => {}
             Err(refusal) => self.win.notices.update = Some(refusal.to_string()),
         }

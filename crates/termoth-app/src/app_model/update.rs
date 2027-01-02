@@ -9,7 +9,8 @@ use super::AppModel;
 use crate::state_persist::update_choice_path;
 use crate::updates::{
     BUNDLE_EVERY, BUNDLE_SETTLE, BundleBuild, BundleLook, CHECK_EVERY, CheckSwitch, FIRST_CHECK,
-    Updates, fetch_latest, look_at_bundle, running_bundle, settled, start_relauncher,
+    RELAUNCHER_WAIT, Updates, fetch_latest, look_at_bundle, running_bundle, settled,
+    start_relauncher,
 };
 
 #[derive(Debug)]
@@ -233,6 +234,13 @@ impl AppModel {
         };
         let Some(refusal) = refusal else {
             self.update.restarting = true;
+            // Still running by then, the helper has gone: a new confirmation starts another.
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(RELAUNCHER_WAIT).await;
+                // A model that is gone restarts nothing.
+                let _ = this.update(cx, |model, _| model.update.restarting = false);
+            })
+            .detach();
             return Ok(true);
         };
         self.update.updates.installed_newer = false;

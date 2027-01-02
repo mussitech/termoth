@@ -135,6 +135,8 @@ pub(super) struct WindowState {
     pub(super) sidebar_clicks: Rc<Cell<ClickSequence>>,
     /// Whether sidebar rows were sliding at the latest press on the sidebar.
     pub(super) pressed_while_moving: bool,
+    /// What the window showed when its terminals were dropped for a rebuild.
+    pub(super) reselect: Option<super::window_panes::Shown>,
     pub(super) section_motion: HashMap<ProjectId, SectionMotion>,
     /// The Settings row, which moves rows as a section does.
     pub(super) settings_motion: SectionMotion,

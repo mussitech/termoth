@@ -446,6 +446,10 @@ impl WorkspaceView {
 
     /// Ends it; whoever calls has asked where asking was due.
     fn perform_close(&mut self, target: CloseTarget, window: &mut Window, cx: &mut Context<Self>) {
+        // The quit under way ends it: nothing is ended twice.
+        if self.shared.read(cx).leaving {
+            return;
+        }
         match target {
             CloseTarget::Pane(pane) => self.close_pane_local_and_remote(pane, window, cx),
             CloseTarget::Tab(tab) => self.close_tab(tab, window, cx),

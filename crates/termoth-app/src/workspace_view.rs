@@ -666,11 +666,10 @@ impl WorkspaceView {
             handle: window.window_handle(),
             view: cx.weak_entity(),
         };
-        let (key, shared) = model.update(cx, |model, cx| {
+        let ((key, saved_window), shared) = model.update(cx, |model, cx| {
             (model.open_window(address), model.shared_state(cx))
         });
         shared.update(cx, |shared, _| shared.join_window(key));
-        let saved_window = model.read(cx).opened().front_window().cloned();
         let place = WindowPlace::watch(saved_window.as_ref(), window, cx);
         let app = model.read(cx);
         let (git, git_snapshots) = (app.git(), app.git_snapshots());
@@ -809,6 +808,7 @@ impl WorkspaceView {
                 last_drag_end: None,
                 sidebar_clicks: Rc::default(),
                 pressed_while_moving: false,
+                reselect: None,
                 section_motion: HashMap::new(),
                 settings_motion: SectionMotion::new(false),
                 _focus_sub: focus_sub,
@@ -4035,7 +4035,8 @@ impl WorkspaceView {
             let mut saved_active = SavedActive::default();
             for ws in saved_workspaces {
                 let key = self.window_for(ws.window, cx);
-                let shown = saved_active.shows(key, &self.shared.read(cx).persisted_ui, &ws);
+                let own = self.app.model.read(cx).windows().saved_id(key);
+                let shown = saved_active.shows(own, &self.shared.read(cx).persisted_ui, &ws);
                 let ws_color = ws.resolved_color();
                 let ws_collapsed = ws.collapsed;
                 let mut matched_tabs: Vec<(crate::state_persist::PersistedTab, Vec<PaneId>)> =
