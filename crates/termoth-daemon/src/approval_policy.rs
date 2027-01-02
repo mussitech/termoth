@@ -8,17 +8,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::project::Checked;
 
 use termoth_protocol::{
-    ApprovalDecider, ApprovalDecision, ApprovalLevel, ApprovalRiskLevel, ExactCommand, HookDetail,
-    PaneId,
+    ASK_ME_REFUSAL, ApprovalDecider, ApprovalDecision, ApprovalLevel, ApprovalRiskLevel,
+    ExactCommand, HookDetail, PaneId, QUESTION_TOOLS,
 };
-
-/// The tools that ask the person something. No rule and no other agent answers them.
-const QUESTION_TOOLS: [&str; 4] = [
-    "AskUserQuestion",
-    "ExitPlanMode",
-    "ask_question",
-    "request_user_input",
-];
 
 /// Where a connected caller stands, from the ancestry of its process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,14 +177,13 @@ pub(crate) fn authorize(
         Resolver::Other(caller, declared) => (caller, declared),
     };
     if approving {
-        const ASK_ME: &str = "the approval level is \"Ask me\": approve it in the Termoth app (denying is allowed). If you are in the app, restart it: it is older than the Termoth service";
         let Some(origin) = origin else {
-            return Err(ASK_ME);
+            return Err(ASK_ME_REFUSAL);
         };
         // The stricter of then and now: tightening the level also covers what already waits.
         let level = origin.level.min(current);
         if level == ApprovalLevel::AskMe {
-            return Err(ASK_ME);
+            return Err(ASK_ME_REFUSAL);
         }
         if origin.question {
             return Err("this is a question for you: answer it in the Termoth app");

@@ -18,10 +18,11 @@ use termoth_daemon::{
     shutdown_daemon_runtime,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRiskLevel, HookEventSummary, MthopPeerStatus,
-    MthopPeerSummary, PaneId, PaneStatus, PaneSummary, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, SHA256_HEX_LEN, SpawnPaneRequest, TerminalSize, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    ASK_ME_REFUSAL, ASK_ME_REFUSAL_FOR_COMMAND_LINE, ApprovalDecision, ApprovalId,
+    ApprovalRiskLevel, HookEventSummary, MthopPeerStatus, MthopPeerSummary, PaneId, PaneStatus,
+    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SHA256_HEX_LEN,
+    SpawnPaneRequest, TerminalSize, TimelineActor, TimelineDiffOrigin, TimelineEventSummary,
+    decode_sha256_hex, encode_sha256_hex,
 };
 use termoth_redact::{Redactor, strip_terminal_escapes_and_invisibles};
 
@@ -221,6 +222,17 @@ enum CtlAction {
     },
     /// Request graceful shutdown of the running daemon and all its panes.
     Shutdown,
+}
+
+/// The command line is no old app, so it is not told to restart one.
+fn without_app_hint(error: DaemonError) -> DaemonError {
+    match error {
+        DaemonError::Remote { code, message } if message == ASK_ME_REFUSAL => DaemonError::Remote {
+            code,
+            message: ASK_ME_REFUSAL_FOR_COMMAND_LINE.to_owned(),
+        },
+        other => other,
+    }
 }
 
 fn parse_pane_id(raw: &str) -> Result<PaneId, String> {
@@ -432,7 +444,8 @@ async fn run_asks(args: AsksArgs) -> Result<(), DaemonError> {
             }
             let ack = client
                 .resolve_approval(approval_id, sha256, ApprovalDecision::Approve, None)
-                .await?;
+                .await
+                .map_err(without_app_hint)?;
             if args.json {
                 print_json(&ResolveAskJson {
                     ok: true,

@@ -2423,6 +2423,25 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
         ]
     );
 
+    // The agent is told that a command line refused it, not that the person did.
+    let third = ask("rm other.txt");
+    let req = loop {
+        let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        if req.redacted_command.contains("other") {
+            break req;
+        }
+    };
+    client
+        .resolve_approval(
+            req.approval_id,
+            req.payload_sha256,
+            ApprovalDecision::Deny,
+            None,
+        )
+        .await?;
+    let refusal = third.await?;
+    assert!(refusal.contains("Denied in Termoth by:"), "{refusal}");
+
     // Antigravity names its tool inside `toolCall`.
     assert!(client.set_approval_level(ApprovalLevel::Full).await?);
     let agy = run(

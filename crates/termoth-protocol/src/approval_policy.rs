@@ -137,3 +137,19 @@ impl fmt::Debug for AskContext {
             .finish()
     }
 }
+
+/// Why "Ask me" refuses an approval that is not the app's own. An app older than the levels sends
+/// the same message a command line does, so the daemon tells both to restart the app.
+pub const ASK_ME_REFUSAL: &str = "the approval level is \"Ask me\": approve it in the Termoth app (denying is allowed). If you are in the app, restart it: it is older than the Termoth service";
+
+/// [`ASK_ME_REFUSAL`] as `termoth` shows it.
+pub const ASK_ME_REFUSAL_FOR_COMMAND_LINE: &str =
+    "the approval level is \"Ask me\": approve it in the Termoth app (denying is allowed)";
+
+/// Tools that ask the person something, which no level answers for them.
+pub const QUESTION_TOOLS: [&str; 4] = [
+    "AskUserQuestion",
+    "ExitPlanMode",
+    "ask_question",
+    "request_user_input",
+];

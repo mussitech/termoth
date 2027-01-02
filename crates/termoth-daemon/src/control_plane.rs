@@ -1314,8 +1314,13 @@ impl ControlPlane {
                     project::file_title(&request.summary, tool, &edit.path, inside.as_deref());
             }
             let note = format!("content not seen, {} bytes", edit.bytes);
+            // A card previews the start of the command text, so the file leads it.
+            request.redacted_command = format!(
+                "{}\n{}\n{note}",
+                request.summary.replace(['\n', '\r'], " "),
+                request.redacted_command
+            );
             request.summary = format!("{} ({note})", request.summary);
-            request.redacted_command = format!("{}\n{note}", request.redacted_command);
         }
 
         // Run RiskClassifier + multi-pass redaction OUTSIDE both `submit_lock` and `lock_broker()`
@@ -2065,7 +2070,7 @@ impl ControlPlane {
                 };
                 let resolution = ApprovalResolution {
                     outcome,
-                    reason: redacted_reason,
+                    reason: reason_for_agent(outcome, decider, redacted_reason.as_deref()),
                     resolved_at_ms: now_ms,
                 };
 
@@ -2128,9 +2133,8 @@ impl ControlPlane {
                     Handoff::Settled(delivered) => delivered,
                     Handoff::Unsent(waiter) => waiter.send(resolution.clone()).is_ok(),
                 };
-                let reply_reason = resolution
-                    .reason
-                    .clone()
+                // The caller is told what it typed, not who it is.
+                let reply_reason = redacted_reason
                     .or_else(|| (!delivered).then(|| NOT_DELIVERED_REASON.to_owned()));
 
                 let stored_body = if delivered {
@@ -3230,6 +3234,23 @@ fn hook_record_to_summary(redactor: &Redactor, record: HookEventRecord) -> HookE
         duration_ms: record.duration_ms,
         created_at_ms: record.timestamp_ms,
     }
+}
+
+/// What the refused agent is told. Without a reason the hook says a person refused it, so anyone
+/// else is named here, ahead of what they typed.
+fn reason_for_agent(
+    outcome: ApprovalOutcome,
+    decider: ApprovalDecider,
+    typed: Option<&str>,
+) -> Option<String> {
+    if outcome != ApprovalOutcome::Denied || decider == ApprovalDecider::Person {
+        return typed.map(str::to_owned);
+    }
+    let who = format!("Denied in Termoth by: {}", decider.label());
+    Some(match typed {
+        Some(typed) => format!("{who}. {typed}"),
+        None => who,
+    })
 }
 
 fn map_store_decider(decider: ApprovalDecider) -> Decider {
