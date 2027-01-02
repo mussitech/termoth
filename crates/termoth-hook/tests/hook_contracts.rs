@@ -1019,13 +1019,10 @@ fn argv_command_risk_classification_bidi_and_target_path_preview() -> Result<(),
     else {
         return Err("expected PreparedHook::Approval for target_path spoof test".into());
     };
-    assert!(!spoof_req.redacted_command.contains('\n'));
-    assert!(
-        spoof_req
-            .redacted_command
-            .starts_with("[target: safe.rs ? echo hi] rm -rf /"),
-        "unexpected target prefix: {}",
-        spoof_req.redacted_command
+    // Only Termoth's own notice takes a line: the path stays inside its prefix.
+    assert_eq!(
+        spoof_req.redacted_command,
+        "[not shown: hidden characters]\n[target: safe.rs ? echo hi] rm -rf /"
     );
 
     // Secret-bearing `file_path` wrapped in `[target: ...]` must redact the secret while keeping
@@ -1353,7 +1350,86 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
     let option_body = format!("{header}\nGrep a pattern={option_kept}");
 
     // Every request's own cwd is `/repo`.
+    // A token split by a control character is shown as the redaction of the value as received.
+    let token_start = ["ghp_", "0123456789"].concat();
+    let token_end = "abcdefghij0123456789klmnop";
+    let hidden = "hidden text that may contain another command - read the exact command";
+    let split = |separator: &str| -> Result<(String, String), serde_json::Error> {
+        let raw = format!("https://h/{token_start}{separator}{token_end}");
+        let shown = redactor.redact_and_sanitize(&raw, false, usize::MAX);
+        assert!(!shown.contains(&token_start) && !shown.contains(token_end));
+        Ok((serde_json::to_string(&raw)?, shown))
+    };
+    let url_case = |separator: &str| -> Result<[String; 3], serde_json::Error> {
+        let (raw, shown) = split(separator)?;
+        let notice = format!("[not shown: {hidden}, hidden characters]");
+        Ok([
+            format!(r#"{{"url":{raw}}}"#),
+            format!("{notice} WebFetch {shown}"),
+            format!("{notice}\n{shown}"),
+        ])
+    };
+    let [lf_input, lf_summary, lf_body] = url_case("\n")?;
+    let [tab_input, tab_summary, tab_body] = url_case("\t")?;
+    let [bel_input, bel_summary, bel_body] = url_case("\u{7}")?;
+    let [esc_input, esc_summary, esc_body] = url_case("\u{1b}[31m")?;
+    // The same in an input shown as JSON.
+    let (json_raw, json_shown) = split("\n")?;
+    let json_input = format!(r#"{{"description":"Scan","prompt":{json_raw}}}"#);
+    let json_summary = format!("[not shown: {hidden}] Task: Scan");
+    let json_body =
+        format!("[not shown: {hidden}]\n{{\"description\":\"Scan\",\"prompt\":\"{json_shown}\"}}");
+
     for (agent, tool, input, summary, body, risk) in [
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            lf_input.as_str(),
+            lf_summary.as_str(),
+            lf_body.as_str(),
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            tab_input.as_str(),
+            tab_summary.as_str(),
+            tab_body.as_str(),
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            bel_input.as_str(),
+            bel_summary.as_str(),
+            bel_body.as_str(),
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            esc_input.as_str(),
+            esc_summary.as_str(),
+            esc_body.as_str(),
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "Task",
+            json_input.as_str(),
+            json_summary.as_str(),
+            json_body.as_str(),
+            Elevated,
+        ),
+        // A line of the agent's text never reads as another field.
+        (
+            HookAgent::Claude,
+            "ExitPlanMode",
+            r#"{"plan":"a\nplan file: /x","planFilePath":"/p"}"#,
+            "PermissionRequest ExitPlanMode",
+            "a\n\\plan file: /x\nplan file: /p",
+            Normal,
+        ),
         (
             HookAgent::Claude,
             "Bash",
