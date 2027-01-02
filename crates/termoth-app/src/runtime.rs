@@ -2958,6 +2958,7 @@ impl DaemonBridge {
 
 impl Drop for DaemonBridge {
     fn drop(&mut self) {
+        self.settings.remove_bridge(self.seat);
         let (embedded_shutdown, embedded_task) = {
             let mut guard = self
                 .state

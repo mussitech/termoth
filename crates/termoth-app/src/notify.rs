@@ -227,8 +227,8 @@ pub enum Look {
 
 /// What the windows of Termoth decide together, as each is a process of its own.
 pub trait Judge {
-    /// For a wait this window first saw at `since_ms`.
-    fn look(&mut self, since_ms: u64) -> Look;
+    /// For a wait of the terminal `pane` that this window first saw at `since_ms`.
+    fn look(&mut self, since_ms: u64, pane: Option<PaneId>) -> Look;
     /// What tells this window apart in the ledger.
     fn window(&self) -> u32;
     /// The time for the ledger, which the windows share.
@@ -419,7 +419,7 @@ impl Notifier {
             return (Posted::Pending(from), None);
         }
         let next = now + RETRY;
-        match judge.look(known.since_ms) {
+        match judge.look(known.since_ms, wait.pane) {
             Look::Seen => return (Posted::Seen, None),
             // Its start is worth waiting for: with it, the windows tell it once.
             Look::Send if known.began.is_some() || now >= known.first + NAMED => {}
@@ -611,7 +611,7 @@ mod tests {
     struct Alone(Ledger, u64, bool);
 
     impl Judge for Alone {
-        fn look(&mut self, _: u64) -> Look {
+        fn look(&mut self, _: u64, _: Option<PaneId>) -> Look {
             if self.2 { Look::Seen } else { Look::Send }
         }
 

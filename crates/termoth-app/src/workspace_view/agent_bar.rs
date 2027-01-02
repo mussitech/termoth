@@ -53,13 +53,7 @@ impl WorkspaceView {
 
     /// The agent of a terminal that still runs, which is what has a bar.
     pub(super) fn agent_kind(&self, pane_id: PaneId, cx: &App) -> Option<SessionBadgeKind> {
-        let shared = self.shared.read(cx);
-        let status = shared.panes.get(&pane_id)?.status;
-        shared
-            .agent_bar
-            .panes
-            .kind(pane_id)
-            .filter(|_| !matches!(status, PaneStatus::Exited { .. }))
+        self.shared.read(cx).agent_kind(pane_id)
     }
 
     /// The bar of a terminal that runs an agent.
@@ -184,5 +178,16 @@ impl SharedState {
                 clocks.insert(pane_id, (since_ms, clock));
             }
         }
+    }
+}
+
+impl SharedState {
+    /// The agent of a terminal that still runs, which is what has a bar.
+    pub(super) fn agent_kind(&self, pane_id: PaneId) -> Option<SessionBadgeKind> {
+        let status = self.panes.get(&pane_id)?.status;
+        self.agent_bar
+            .panes
+            .kind(pane_id)
+            .filter(|_| !matches!(status, PaneStatus::Exited { .. }))
     }
 }

@@ -6,6 +6,7 @@
 
 use gpui::{AnyWindowHandle, App, Entity, Task, WeakEntity, Window};
 
+use super::notifications::{in_clicked_window, sync_notifications};
 use super::shared_state::SharedState;
 use super::window_effects::WindowEffect;
 use super::{Context, DaemonConnectionState, PID_POLL_INTERVAL, WorkspaceView};
@@ -158,18 +159,15 @@ fn take_event(
             deliver(WindowEffect::SpawnNextRecall, model, windows, cx);
         }
     }
-    for open in &*windows {
-        // A window is entered only for a reason: most events are output, and ask nothing of it.
-        if shared.read(cx).notifications.awaits_click() {
-            open.update(cx, |view, window, cx| {
-                view.open_clicked_notification(window, cx)
-            });
-        }
-        open.view.update(cx, |view, cx| {
-            view.sync_notifications(cx);
-            view.note_dialog_gone(open.awaited);
-        });
+    // A window is entered only for a reason: most events are output, and ask nothing of it.
+    if shared.read(cx).notifications.awaits_click() {
+        in_clicked_window(shared, model, cx, WorkspaceView::open_clicked_notification);
     }
+    for open in &*windows {
+        open.view
+            .update(cx, |view, _| view.note_dialog_gone(open.awaited));
+    }
+    sync_notifications(shared, model, cx);
 }
 
 /// Hands `effect` to the windows it is for. `false` when no window took it.
