@@ -24,6 +24,10 @@ use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path
 use crate::terminal_font::TerminalFontChoice;
 
 mod daemon_settings;
+mod live;
+mod shows;
+mod update;
+pub(crate) use shows::{ChoiceFields, ShowsChoices};
 #[cfg(test)]
 mod tests;
 
@@ -112,6 +116,10 @@ impl From<&PersistedUiState> for Choices {
 pub enum ModelEvent {
     /// [`AppModel::choices`] changed.
     Choices,
+    /// New git information is in.
+    Git,
+    /// A new resource sample is in.
+    Monitor,
 }
 
 pub struct AppModel {
@@ -124,6 +132,8 @@ pub struct AppModel {
     redactor: Option<Rc<Redactor>>,
     ids: Rc<Ids>,
     daemon: DaemonSettingsState,
+    live: live::Live,
+    update: update::UpdateState,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -151,7 +161,12 @@ impl AppModel {
                 None
             }
         };
-        let model = cx.new(|_| Self::new(path));
+        let model = cx.new(|cx| {
+            let mut model = Self::new(path);
+            model.start_live(cx);
+            model.start_update_checks(cx);
+            model
+        });
         cx.set_global(AppModelGlobal(model.clone()));
         model
     }
@@ -159,6 +174,7 @@ impl AppModel {
     /// `path` is the layout file; `None` keeps nothing.
     fn new(path: Option<PathBuf>) -> Self {
         let daemon = DaemonSettingsState::new(path.as_deref());
+        let update = update::UpdateState::new(path.as_deref());
         let (opened, saver) =
             path.map_or_else(|| (PersistedUiState::default(), None), UiStateSaver::open);
         let choices = saver.as_ref().map_or_else(
@@ -183,6 +199,8 @@ impl AppModel {
             redactor,
             ids: Rc::default(),
             daemon,
+            live: live::Live::default(),
+            update,
         }
     }
 

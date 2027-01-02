@@ -47,11 +47,11 @@ use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate, PeerPlace,
     ResolutionFeedbackKind,
 };
-use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
+use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand};
 use crate::exact_view::{ExactReply, ExactTarget};
 use crate::quote_paths::dropped_paths;
 use crate::settings_link::SettingsLink;
-use crate::state_persist::{LayoutWrite, default_ui_state_path};
+use crate::state_persist::LayoutWrite;
 use crate::workspace_view::unix_now_ms;
 
 const UI_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -1430,6 +1430,8 @@ pub struct DaemonBridge {
     /// A [`Self::read_agent_reports`] has not answered yet.
     reading_agent_reports: Arc<AtomicBool>,
     settings: Arc<SettingsLink>,
+    /// This bridge's name in [`Self::settings`].
+    seat: u64,
 }
 
 impl fmt::Debug for DaemonBridge {
@@ -1448,13 +1450,11 @@ impl fmt::Debug for DaemonBridge {
 
 impl DaemonBridge {
     /// Starts the background daemon connection/bootstrap flow and returns the bounded receiver
-    /// to pump on GPUI's foreground executor.
+    /// to pump on GPUI's foreground executor. Nothing is saved: the app gives its own settings
+    /// link to [`Self::start_with`].
     #[must_use]
     pub fn start(rt: TokioHandle) -> (Self, async_channel::Receiver<DaemonUiEvent>) {
-        let files = default_ui_state_path()
-            .ok()
-            .map(DaemonSettingsFiles::beside);
-        Self::start_with(rt, Arc::new(SettingsLink::new(files)))
+        Self::start_with(rt, Arc::new(SettingsLink::new(None)))
     }
 
     /// [`Self::start`] over the app's settings link.
@@ -1479,6 +1479,7 @@ impl DaemonBridge {
             control_plane_refresh: Arc::new(ControlPlaneRefreshState::default()),
             redactor,
             reading_agent_reports: Arc::default(),
+            seat: settings.add_bridge(),
             settings,
         };
         bridge.connect(ConnectMode::Start);
@@ -1505,13 +1506,6 @@ impl DaemonBridge {
         known: DaemonSettingsChoice,
     ) -> Option<DaemonSettingsChoice> {
         self.settings.saved(known)
-    }
-
-    /// How much Termoth approves on its own, as chosen here. The default and the values offered
-    /// are [`ApprovalLevel::default`] and [`ApprovalLevel::ALL`].
-    #[must_use]
-    pub fn approval_level(&self) -> ApprovalLevel {
-        self.settings.approval_level()
     }
 
     /// The level the connected daemon says it is on, `None` while it has said none.
@@ -1632,6 +1626,7 @@ impl DaemonBridge {
         let cp_refresh = Arc::clone(&self.control_plane_refresh);
         let redactor = self.redactor.clone();
         let settings = Arc::clone(&self.settings);
+        let seat = self.seat;
 
         let mut guard = self
             .state
@@ -1728,7 +1723,7 @@ impl DaemonBridge {
             }
 
             // Before the client is installed, so ahead of any request that opens a terminal.
-            settings.connected(my_generation, &client);
+            settings.connected(seat, my_generation, &client);
             settings.send_saved(&client).await;
             settings.send_level(&client).await;
 
@@ -4572,6 +4567,7 @@ mod tests {
             redactor: None,
             reading_agent_reports: Arc::default(),
             settings: Arc::default(),
+            seat: 0,
         };
         let type_into_pane_1 = || bridge.send_input_async(PaneId(1), b"x".to_vec());
 
