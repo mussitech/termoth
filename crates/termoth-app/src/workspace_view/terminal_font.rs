@@ -99,22 +99,22 @@ impl WorkspaceView {
     /// Settings shows the font: looks for those installed.
     pub(super) fn open_terminal_font_rows(&mut self, rewind: bool, cx: &mut Context<Self>) {
         if rewind {
-            self.terminal_font.scroll = ScrollHandle::new();
+            self.win.terminal_font.scroll = ScrollHandle::new();
         }
-        if self.terminal_font._found.is_none() {
-            self.terminal_font._found = Some(cx.observe_global::<FontSearch>(|view, cx| {
-                view.terminal_font.reveal_selected(cx);
+        if self.win.terminal_font._found.is_none() {
+            self.win.terminal_font._found = Some(cx.observe_global::<FontSearch>(|view, cx| {
+                view.win.terminal_font.reveal_selected(cx);
                 cx.notify();
             }));
         }
         start_font_search(cx);
         if rewind {
-            self.terminal_font.reveal_selected(cx);
+            self.win.terminal_font.reveal_selected(cx);
         }
     }
 
     pub(super) fn apply_highlighted_font(&mut self, cx: &mut Context<Self>) {
-        if let Some(family) = self.terminal_font.highlight.take() {
+        if let Some(family) = self.win.terminal_font.highlight.take() {
             self.run_font_command(FontCommand::Pick(family), cx);
             cx.notify();
         }
@@ -122,8 +122,8 @@ impl WorkspaceView {
 
     /// Moves the highlight at once; the font is loaded and saved when the keys rest.
     pub(super) fn highlight_font(&mut self, family: SharedString, cx: &mut Context<Self>) {
-        self.terminal_font.highlight = Some(family);
-        self.terminal_font._apply = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+        self.win.terminal_font.highlight = Some(family);
+        self.win.terminal_font._apply = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor().timer(APPLY_AFTER).await;
             let _ = this.update(cx, Self::apply_highlighted_font);
         }));
@@ -132,15 +132,16 @@ impl WorkspaceView {
     /// Records the font the arrows are on before the keys have rested, for a window about to go:
     /// nothing is drawn with it.
     pub(super) fn record_highlighted_font(&mut self) {
-        let Some(family) = self.terminal_font.highlight.take() else {
+        let Some(family) = self.win.terminal_font.highlight.take() else {
             return;
         };
-        if family == self.terminal_font.family && self.terminal_font.missing.is_none() {
+        if family == self.win.terminal_font.family && self.win.terminal_font.missing.is_none() {
             return;
         }
         let family = String::from(family);
         let unsaved = self.save_choice(Choice::FontFamily, &family);
-        self.terminal_font
+        self.win
+            .terminal_font
             .saved
             .choose(|choice| choice.font_family = Some(family), unsaved);
     }
@@ -149,36 +150,41 @@ impl WorkspaceView {
     /// resizes that follow.
     pub(super) fn apply_terminal_font(&mut self, cx: &mut Context<Self>) {
         let (family, missing) = self
+            .win
             .terminal_font
             .saved
             .choice
             .resolve_family(|name| is_font_installed(cx.text_system(), name));
-        self.terminal_font.family = family;
-        self.terminal_font.missing = missing;
+        self.win.terminal_font.family = family;
+        self.win.terminal_font.missing = missing;
         let canvases: Vec<Entity<TerminalCanvas>> = self
+            .shared
             .panes
             .values()
             .map(|entry| entry.canvas.clone())
             .collect();
         for canvas in canvases {
-            canvas.update(cx, |canvas, cx| self.terminal_font.apply_to(canvas, cx));
+            canvas.update(cx, |canvas, cx| self.win.terminal_font.apply_to(canvas, cx));
         }
     }
 
     pub(super) fn run_font_command(&mut self, command: FontCommand, cx: &mut Context<Self>) {
-        let size = self.terminal_font.saved.choice.size();
+        let size = self.win.terminal_font.saved.choice.size();
         let next_size = match command {
             FontCommand::Bigger => size.saturating_add(1),
             FontCommand::Smaller => size.saturating_sub(1),
             FontCommand::DefaultSize => DEFAULT_TERMINAL_TEXT_SIZE,
             FontCommand::Pick(family) => {
-                self.terminal_font.highlight = None;
-                if family == self.terminal_font.family && self.terminal_font.missing.is_none() {
+                self.win.terminal_font.highlight = None;
+                if family == self.win.terminal_font.family
+                    && self.win.terminal_font.missing.is_none()
+                {
                     return;
                 }
                 let family = String::from(family);
                 let unsaved = self.save_choice(Choice::FontFamily, &family);
-                self.terminal_font
+                self.win
+                    .terminal_font
                     .saved
                     .choose(|choice| choice.font_family = Some(family), unsaved);
                 self.apply_terminal_font(cx);
@@ -190,7 +196,8 @@ impl WorkspaceView {
             return;
         }
         let unsaved = self.save_choice(Choice::FontSize, &next_size);
-        self.terminal_font
+        self.win
+            .terminal_font
             .saved
             .choose(|choice| choice.font_size = Some(next_size), unsaved);
         self.apply_terminal_font(cx);

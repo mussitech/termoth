@@ -256,20 +256,20 @@ impl QuotaState {
 impl WorkspaceView {
     /// Asks the daemon off the UI thread, unless a fresh answer or a read is already there.
     pub(super) fn read_quota(&mut self, refresh: bool) {
-        if self.quota.reading
-            || !matches!(self.daemon_state, DaemonConnectionState::Connected)
-            || (!refresh && !self.quota.is_stale())
+        if self.shared.quota.reading
+            || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
+            || (!refresh && !self.shared.quota.is_stale())
         {
             return;
         }
-        self.quota.reading = self.daemon.read_mthop_quota(refresh);
+        self.shared.quota.reading = self.shared.daemon.read_mthop_quota(refresh);
     }
 
     /// Another connection may be another daemon, with other accounts.
     pub(super) fn reset_quota(&mut self) {
-        self.quota = QuotaState::default();
+        self.shared.quota = QuotaState::default();
         if matches!(
-            self.control_plane.surface_mode,
+            self.shared.control_plane.surface_mode,
             super::SurfaceMode::AgentView
         ) {
             self.read_quota(false);
@@ -277,8 +277,8 @@ impl WorkspaceView {
     }
 
     pub(super) fn take_quota(&mut self, quota: Result<Option<MthopQuota>, String>) {
-        self.quota.reading = false;
-        self.quota.answered = Some(Instant::now());
+        self.shared.quota.reading = false;
+        self.shared.quota.answered = Some(Instant::now());
         let answer = match quota {
             Ok(Some(MthopQuota::Read {
                 read_at_ms,
@@ -307,13 +307,18 @@ impl WorkspaceView {
             }
             Ok(None) => QuotaAnswer::Unsupported,
         };
-        let before = self.quota.targets();
-        self.quota.answer = std::mem::take(&mut self.quota.answer).followed_by(answer);
-        let after = self.quota.targets();
-        let moved = self.quota.keys.follow(&before, &after, Instant::now());
+        let before = self.shared.quota.targets();
+        self.shared.quota.answer =
+            std::mem::take(&mut self.shared.quota.answer).followed_by(answer);
+        let after = self.shared.quota.targets();
+        let moved = self
+            .shared
+            .quota
+            .keys
+            .follow(&before, &after, Instant::now());
         // A reading moves the focused row into view, unless the person had scrolled off it.
-        if moved || !self.quota.row.is_out_of_view() {
-            self.quota.row.reveal();
+        if moved || !self.shared.quota.row.is_out_of_view() {
+            self.shared.quota.row.reveal();
         }
     }
 
@@ -341,6 +346,7 @@ impl WorkspaceView {
             return;
         };
         let current = self
+            .shared
             .control_plane
             .mthop_accounts
             .iter()
@@ -359,34 +365,37 @@ impl WorkspaceView {
 
     fn show_quota_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
-        self.quota.sheet = sheet;
-        let targets = self.quota.targets();
-        self.quota.keys = KeyFocus::default();
+        self.shared.quota.sheet = sheet;
+        let targets = self.shared.quota.targets();
+        self.shared.quota.keys = KeyFocus::default();
         // Holds the account that is shown focused from the start.
-        self.quota.keys.follow(&targets, &targets, Instant::now());
+        self.shared
+            .quota
+            .keys
+            .follow(&targets, &targets, Instant::now());
         // A list already there is as new to the person as one that arrives.
-        self.quota.keys.hold(Instant::now());
-        self.quota.scroll = ScrollHandle::new();
-        self.quota.row = PeerCursorView::default();
-        self.quota.row.reveal();
+        self.shared.quota.keys.hold(Instant::now());
+        self.shared.quota.scroll = ScrollHandle::new();
+        self.shared.quota.row = PeerCursorView::default();
+        self.shared.quota.row.reveal();
         self.read_quota(false);
         self.sync_focus(window, cx);
     }
 
     fn dismiss_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quota.close_sheet();
+        self.shared.quota.close_sheet();
         self.sync_focus(window, cx);
     }
 
     fn resume_on_account(&mut self, account: String, cx: &mut Context<Self>) {
-        let Sheet::Resume(choice) = &self.quota.sheet else {
+        let Sheet::Resume(choice) = &self.shared.quota.sheet else {
             return;
         };
-        if choice.sent || self.peer_resume.is_some() {
+        if choice.sent || self.shared.peer_resume.is_some() {
             return;
         }
         let sent = self.send_peer_resume(choice.session, Some(account), cx);
-        if let Sheet::Resume(choice) = &mut self.quota.sheet {
+        if let Sheet::Resume(choice) = &mut self.shared.quota.sheet {
             choice.sent = sent;
             choice.notice = (!sent).then(|| NOT_CONNECTED_NOTICE.into());
         }
@@ -403,7 +412,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let in_sheet = matches!(
-            &self.quota.sheet,
+            &self.shared.quota.sheet,
             Sheet::Resume(choice) if choice.sent && choice.session.key == pending.key
         );
         let refused = match &outcome {
@@ -423,9 +432,9 @@ impl WorkspaceView {
                     self.read_quota(true);
                 }
                 if refused.is_some() {
-                    self.daemon.list_mthop_peers();
+                    self.shared.daemon.list_mthop_peers();
                 }
-                if let Sheet::Resume(choice) = &mut self.quota.sheet {
+                if let Sheet::Resume(choice) = &mut self.shared.quota.sheet {
                     choice.sent = false;
                     choice.notice = Some(reason);
                 }
@@ -443,38 +452,44 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.quota.sheet_open() {
+        if !self.shared.quota.sheet_open() {
             return false;
         }
-        let choosing = matches!(self.quota.sheet, Sheet::Resume(_));
+        let choosing = matches!(self.shared.quota.sheet, Sheet::Resume(_));
         match key {
             "escape" => self.dismiss_quota(window, cx),
-            "tab" => self.quota.step_focus(!shift),
-            "left" | "right" => self.quota.step_focus(key == "right"),
-            "up" | "down" if choosing => self.quota.step_account(key == "down"),
+            "tab" => self.shared.quota.step_focus(!shift),
+            "left" | "right" => self.shared.quota.step_focus(key == "right"),
+            "up" | "down" if choosing => self.shared.quota.step_account(key == "down"),
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
-                scroll_by_key(&self.quota.scroll, key);
+                scroll_by_key(&self.shared.quota.scroll, key);
             }
             "r" if !held => self.read_quota(true),
             "enter" | "space" if !held => {
-                let targets = self.quota.targets();
-                self.quota.hold_for_scroll();
+                let targets = self.shared.quota.targets();
+                self.shared.quota.hold_for_scroll();
                 // An account not known to be in view is shown first.
-                let row = &self.quota.row;
-                let out_of_view = matches!(self.quota.keys.shown(&targets), QuotaFocus::Account(_))
-                    && (row.is_out_of_view() || row.reveal_is_pending());
+                let row = &self.shared.quota.row;
+                let out_of_view = matches!(
+                    self.shared.quota.keys.shown(&targets),
+                    QuotaFocus::Account(_)
+                ) && (row.is_out_of_view() || row.reveal_is_pending());
                 if out_of_view {
                     row.reveal();
                 }
-                let acted = self.quota.keys.enter(&targets, out_of_view, Instant::now());
+                let acted = self
+                    .shared
+                    .quota
+                    .keys
+                    .enter(&targets, out_of_view, Instant::now());
                 // The auto-repeat of a press that acted must not reach the terminal of a new
                 // tab. X11 does not say that a key is held, so there a refused press is
                 // guarded too, or its repeat would act once the hold ends.
                 if acted.is_some() || cx.compositor_name() == "X11" {
                     if key == "enter" {
-                        self.enter_repeat_guard.arm(Instant::now());
+                        self.win.enter_repeat_guard.arm(Instant::now());
                     } else {
-                        self.enter_repeat_guard.arm_space(Instant::now());
+                        self.win.enter_repeat_guard.arm_space(Instant::now());
                     }
                 }
                 match acted {
@@ -495,19 +510,19 @@ impl WorkspaceView {
         viewport: Size<Pixels>,
         view: WeakEntity<Self>,
     ) -> Option<AnyElement> {
-        let choice = match &self.quota.sheet {
+        let choice = match &self.shared.quota.sheet {
             Sheet::Closed => return None,
             Sheet::Overview => None,
             Sheet::Resume(choice) => Some(choice),
         };
         let sheet = QuotaSheetView {
-            answer: &self.quota.answer,
-            reading: self.quota.reading,
+            answer: &self.shared.quota.answer,
+            reading: self.shared.quota.reading,
             now_ms: unix_now_ms(),
-            focus: self.quota.keys.shown(&self.quota.targets()),
+            focus: self.shared.quota.keys.shown(&self.shared.quota.targets()),
             choice,
-            row: &self.quota.row,
-            other_resume_pending: self.peer_resume.is_some(),
+            row: &self.shared.quota.row,
+            other_resume_pending: self.shared.peer_resume.is_some(),
         };
         let actions = QuotaSheetActions {
             on_close: {
@@ -539,7 +554,7 @@ impl WorkspaceView {
             theme,
             viewport,
             &sheet,
-            &self.quota.scroll,
+            &self.shared.quota.scroll,
             &actions,
         ))
     }

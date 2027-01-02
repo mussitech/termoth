@@ -37,19 +37,22 @@ fn size_text(bytes: usize) -> String {
 impl WorkspaceView {
     /// Whether letting go of a selection copies it.
     pub fn copy_on_select(&self) -> bool {
-        self.copy_on_select.choice.unwrap_or(COPY_ON_SELECT_DEFAULT)
+        self.win
+            .copy_on_select
+            .choice
+            .unwrap_or(COPY_ON_SELECT_DEFAULT)
     }
 
     pub fn set_copy_on_select(&mut self, on: bool, cx: &mut Context<Self>) {
         let unsaved = self.save_choice(Choice::CopyOnSelect, &on);
-        self.copy_on_select.choose(on, unsaved);
+        self.win.copy_on_select.choose(on, unsaved);
         self.apply_copy_on_select(cx);
         cx.notify();
     }
 
     pub(super) fn apply_copy_on_select(&self, cx: &mut Context<Self>) {
         let on = self.copy_on_select();
-        for entry in self.panes.values() {
+        for entry in self.shared.panes.values() {
             entry
                 .canvas
                 .update(cx, |canvas, _| canvas.set_copy_on_select(on));
@@ -58,14 +61,15 @@ impl WorkspaceView {
 
     /// Whether a program in the focused pane may put text on the clipboard.
     pub fn clipboard_write(&self) -> bool {
-        self.clipboard_write
+        self.win
+            .clipboard_write
             .choice
             .unwrap_or(CLIPBOARD_WRITE_DEFAULT)
     }
 
     pub fn set_clipboard_write(&mut self, on: bool, cx: &mut Context<Self>) {
         let unsaved = self.save_choice(Choice::ClipboardWrite, &on);
-        self.clipboard_write.choose(on, unsaved);
+        self.win.clipboard_write.choose(on, unsaved);
         cx.notify();
     }
 
@@ -79,22 +83,25 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.clipboard_write()
-            && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+            && !matches!(
+                self.shared.control_plane.surface_mode,
+                SurfaceMode::AgentView
+            )
             && window.is_window_active()
-            && self.workspace.active_pane() == Some(pane_id)
+            && self.win.workspace.active_pane() == Some(pane_id)
         {
             let size = size_text(text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             let pane = self.pane_display_title(pane_id);
-            self.notices.clipboard = Some(format!("{pane} copied {size} to the clipboard."));
+            self.win.notices.clipboard = Some(format!("{pane} copied {size} to the clipboard."));
             cx.notify();
         }
     }
 
     /// Copies all the pane holds, which the daemon has.
     pub(super) fn copy_all(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        if matches!(self.daemon_state, DaemonConnectionState::Connected) {
-            self.daemon.copy_pane_text(pane_id);
+        if matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
+            self.shared.daemon.copy_pane_text(pane_id);
         } else {
             self.copy_failed("Copy failed: the daemon is not connected.", cx);
         }
@@ -108,7 +115,7 @@ impl WorkspaceView {
         match outcome {
             Ok(Some((text, truncated))) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.notices.clipboard = truncated.then(|| {
+                self.win.notices.clipboard = truncated.then(|| {
                     format!(
                         "Copied the newest {}. Older lines were left out.",
                         size_text(MAX_PANE_TEXT_BYTES)
@@ -122,7 +129,7 @@ impl WorkspaceView {
     }
 
     fn copy_failed(&mut self, why: &str, cx: &mut Context<Self>) {
-        self.notices.daemon_failed(DaemonNotice {
+        self.win.notices.daemon_failed(DaemonNotice {
             text: why.to_owned(),
             important: false,
         });
@@ -132,14 +139,14 @@ impl WorkspaceView {
     /// `Cmd+K` (`Ctrl+Shift+K`): the daemon forgets the pane's history and the screen above the
     /// cursor. A full-screen program is left as it is.
     pub(super) fn action_clear(&mut self, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.workspace.active_pane() else {
+        let Some(pane_id) = self.win.workspace.active_pane() else {
             return;
         };
-        if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+        if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
             return;
         }
-        if !self.daemon.clear_pane(pane_id) {
-            self.notices.daemon_failed(DaemonNotice {
+        if !self.shared.daemon.clear_pane(pane_id) {
+            self.win.notices.daemon_failed(DaemonNotice {
                 text: "Clear failed: restart the daemon to use it.".to_owned(),
                 important: false,
             });
@@ -147,7 +154,7 @@ impl WorkspaceView {
             return;
         }
         // What was selected is gone.
-        if let Some(entry) = self.panes.get(&pane_id) {
+        if let Some(entry) = self.shared.panes.get(&pane_id) {
             entry
                 .canvas
                 .update(cx, |canvas, cx| canvas.clear_selection(cx));
@@ -156,9 +163,10 @@ impl WorkspaceView {
 
     pub(super) fn action_select_all(&mut self, cx: &mut Context<Self>) {
         let canvas = self
+            .win
             .workspace
             .active_pane()
-            .and_then(|pane_id| self.panes.get(&pane_id))
+            .and_then(|pane_id| self.shared.panes.get(&pane_id))
             .map(|entry| entry.canvas.clone());
         if let Some(canvas) = canvas {
             canvas.update(cx, |canvas, cx| canvas.select_all(cx));

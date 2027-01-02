@@ -48,10 +48,10 @@ impl WorkspaceView {
             return true;
         }
         if key == "escape" {
-            if self.settings.query.is_empty() {
+            if self.win.settings.query.is_empty() {
                 self.leave_settings(window, cx);
             } else {
-                self.settings.clear_search();
+                self.win.settings.clear_search();
                 // Held, it must not go on to leave Settings.
                 self.take_press(key, cx);
             }
@@ -77,12 +77,12 @@ impl WorkspaceView {
             return false;
         }
         if primary && key.eq_ignore_ascii_case("f") {
-            self.settings.focus = None;
+            self.win.settings.focus = None;
             return true;
         }
         if is_text_paste_shortcut(&mods, key) {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.settings.type_text(&text);
+                self.win.settings.type_text(&text);
             }
             return true;
         }
@@ -104,7 +104,7 @@ impl WorkspaceView {
             self.tab_through_settings(mods.shift);
             return;
         }
-        if let Some(id) = self.settings.focus {
+        if let Some(id) = self.win.settings.focus {
             if self.handle_setting_row_key(id, key, cx) {
                 // Held, a switch must not flip over and over.
                 if matches!(key, "enter" | "space") {
@@ -112,16 +112,16 @@ impl WorkspaceView {
                 }
                 return;
             }
-        } else if !self.settings.query.is_empty() {
-            let hits = search(&self.settings.query);
+        } else if !self.win.settings.query.is_empty() {
+            let hits = search(&self.win.settings.query);
             match key {
-                "up" => self.settings.cursor = self.settings.cursor.saturating_sub(1),
+                "up" => self.win.settings.cursor = self.win.settings.cursor.saturating_sub(1),
                 "down" => {
-                    self.settings.cursor =
-                        (self.settings.cursor + 1).min(hits.len().saturating_sub(1));
+                    self.win.settings.cursor =
+                        (self.win.settings.cursor + 1).min(hits.len().saturating_sub(1));
                 }
                 "enter" => {
-                    if let Some(hit) = hits.get(self.settings.cursor) {
+                    if let Some(hit) = hits.get(self.win.settings.cursor) {
                         self.jump_to_setting(hit, cx);
                         // Held, it must not go on to change the row it went to.
                         self.take_press(key, cx);
@@ -132,40 +132,41 @@ impl WorkspaceView {
             }
             if matches!(key, "up" | "down") {
                 // The page starts with its title.
-                self.settings
+                self.win
+                    .settings
                     .scroll
-                    .scroll_to_item(self.settings.cursor + 1);
+                    .scroll_to_item(self.win.settings.cursor + 1);
                 return;
             }
         } else if matches!(key, "up" | "down" | "left" | "right") {
             // The sections are a column, or a row in a narrow window.
             let by = if matches!(key, "up" | "left") { -1 } else { 1 };
-            let next = self.control_plane.settings_section.step(by);
-            if next != self.control_plane.settings_section {
+            let next = self.shared.control_plane.settings_section.step(by);
+            if next != self.shared.control_plane.settings_section {
                 self.select_settings_section(next, cx);
             }
             return;
         }
         match key {
             "pageup" | "pagedown" => {
-                let page = self.settings.scroll.bounds().size.height;
+                let page = self.win.settings.scroll.bounds().size.height;
                 let by = if key == "pageup" { page } else { -page };
-                let mut offset = self.settings.scroll.offset();
+                let mut offset = self.win.settings.scroll.offset();
                 offset.y = (offset.y + by)
-                    .max(-self.settings.scroll.max_offset().y)
+                    .max(-self.win.settings.scroll.max_offset().y)
                     .min(px(0.0));
-                self.settings.scroll.set_offset(offset);
+                self.win.settings.scroll.set_offset(offset);
             }
             "backspace" => {
-                if self.settings.query.pop().is_some() {
-                    self.settings.cursor = 0;
+                if self.win.settings.query.pop().is_some() {
+                    self.win.settings.cursor = 0;
                 }
-                self.settings.focus = None;
+                self.win.settings.focus = None;
             }
             _ => {
                 let typed = keystroke.key_char.as_deref();
                 if let Some(text) = typed {
-                    self.settings.type_text(text);
+                    self.win.settings.type_text(text);
                 }
             }
         }
@@ -173,22 +174,24 @@ impl WorkspaceView {
 
     /// This press of `key` did its one thing: its repeats are dropped.
     fn take_press(&mut self, key: &str, cx: &Context<Self>) {
-        self.enter_repeat_guard
+        self.win
+            .enter_repeat_guard
             .arm_once(key, Instant::now(), cx.compositor_name());
     }
 
     /// From the sections through the rows that can be changed, and back.
     fn tab_through_settings(&mut self, back: bool) {
-        if !self.settings.query.is_empty() {
+        if !self.win.settings.query.is_empty() {
             return;
         }
-        let section = self.control_plane.settings_section;
+        let section = self.shared.control_plane.settings_section;
         let stops: Vec<(usize, SettingId)> = rows_of(section)
             .enumerate()
             .filter(|(_, setting)| setting.kind != SettingKind::ReadOnly)
             .map(|(index, setting)| (index, setting.id))
             .collect();
         let at = self
+            .win
             .settings
             .focus
             .and_then(|id| stops.iter().position(|&(_, stop)| stop == id));
@@ -198,11 +201,11 @@ impl WorkspaceView {
             (Some(at), false) => stops.get(at + 1),
             (Some(at), true) => at.checked_sub(1).and_then(|at| stops.get(at)),
         };
-        self.settings.focus = next.map(|&(_, id)| id);
-        self.settings.option_cursor = None;
+        self.win.settings.focus = next.map(|&(_, id)| id);
+        self.win.settings.option_cursor = None;
         // The page starts with its title.
         let item = next.map_or(0, |&(index, _)| index + 1);
-        self.settings.scroll.scroll_to_item(item);
+        self.win.settings.scroll.scroll_to_item(item);
     }
 
     /// A key on the row of `id`. `false` leaves it to the page.
@@ -228,11 +231,11 @@ impl WorkspaceView {
             }
             // A level is not applied on the way to another one.
             (SettingKind::Choices, "left" | "right" | "up" | "down" | "home" | "end") => {
-                let at = self.settings.option_cursor.or(state.selected);
-                self.settings.option_cursor = Some(next_option(key, at, state.options.len()));
+                let at = self.win.settings.option_cursor.or(state.selected);
+                self.win.settings.option_cursor = Some(next_option(key, at, state.options.len()));
             }
             (SettingKind::Choices, "space" | "enter") => {
-                if let Some(at) = self.settings.option_cursor.or(state.selected) {
+                if let Some(at) = self.win.settings.option_cursor.or(state.selected) {
                     self.run_optional(step(at), cx);
                 }
             }

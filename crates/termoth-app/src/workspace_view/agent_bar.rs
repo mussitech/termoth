@@ -36,9 +36,9 @@ impl WorkspaceView {
     /// Learns from the latest process sample which terminals run an agent.
     pub(super) fn observe_agents(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        for &pane_id in self.panes.keys() {
+        for &pane_id in self.shared.panes.keys() {
             let usage = self.monitor_state.pane_usage(pane_id);
-            self.agent_bar.panes.observe(
+            self.shared.agent_bar.panes.observe(
                 pane_id,
                 usage.and_then(|usage| usage.foreground_process.as_deref()),
                 usage.and_then(|usage| usage.agent_started_at_ms),
@@ -55,8 +55,8 @@ impl WorkspaceView {
         waits: &[PaneWait],
         cx: &mut Context<Self>,
     ) {
-        self.agent_bar.panes.set_reports(reports);
-        self.agent_bar.panes.set_waits(waits);
+        self.shared.agent_bar.panes.set_reports(reports);
+        self.shared.agent_bar.panes.set_waits(waits);
         self.sync_agent_clocks(cx);
     }
 
@@ -66,12 +66,12 @@ impl WorkspaceView {
             panes,
             clocks,
             tick,
-        } = &mut self.agent_bar;
+        } = &mut self.shared.agent_bar;
         clocks.retain(|&pane_id, _| {
-            self.panes.contains_key(&pane_id)
+            self.shared.panes.contains_key(&pane_id)
                 && matches!(panes.reported(pane_id), Some(Reported::Working { .. }))
         });
-        for &pane_id in self.panes.keys() {
+        for &pane_id in self.shared.panes.keys() {
             if let Some(Reported::Working { since_ms }) = panes.reported(pane_id)
                 && clocks
                     .get(&pane_id)
@@ -88,8 +88,9 @@ impl WorkspaceView {
 
     /// The agent of a terminal that still runs, which is what has a bar.
     pub(super) fn agent_kind(&self, pane_id: PaneId) -> Option<SessionBadgeKind> {
-        let status = self.panes.get(&pane_id)?.status;
-        self.agent_bar
+        let status = self.shared.panes.get(&pane_id)?.status;
+        self.shared
+            .agent_bar
             .panes
             .kind(pane_id)
             .filter(|_| !matches!(status, PaneStatus::Exited { .. }))
@@ -105,13 +106,13 @@ impl WorkspaceView {
         let kind = self.agent_kind(pane_id)?;
         let state = agent_state(
             self.pane_ask_waiting(pane_id),
-            self.agent_bar.panes.reported(pane_id),
+            self.shared.agent_bar.panes.reported(pane_id),
         )
         // The last state heard says nothing once the daemon is gone.
-        .filter(|_| matches!(self.daemon_state, DaemonConnectionState::Connected));
+        .filter(|_| matches!(self.shared.daemon_state, DaemonConnectionState::Connected));
         // A split pane has a title of its own; a lone one is what its tab names.
         let title = || {
-            if tab.pane_count() > 1 || self.workspace.pane_custom_title(pane_id).is_some() {
+            if tab.pane_count() > 1 || self.win.workspace.pane_custom_title(pane_id).is_some() {
                 self.pane_display_title(pane_id)
             } else {
                 self.tab_display_title(tab, project)
@@ -123,6 +124,7 @@ impl WorkspaceView {
             kind,
             state,
             clock: self
+                .shared
                 .agent_bar
                 .clocks
                 .get(&pane_id)
@@ -134,10 +136,11 @@ impl WorkspaceView {
     /// The `mthop` name of the session in this terminal, cleaned and cut like a title.
     fn peer_name(&self, pane_id: PaneId) -> Option<String> {
         let peer = self
+            .shared
             .control_plane
             .mthop_peers
             .iter()
-            .zip(&self.control_plane.mthop_places)
+            .zip(&self.shared.control_plane.mthop_places)
             .filter(|(peer, place)| {
                 peer.status != MthopPeerStatus::Offline
                     && place.location == MthopPeerLocation::InPane(pane_id)
@@ -156,6 +159,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some(ask_id) = self
+            .shared
             .control_plane
             .pending_asks
             .iter()
@@ -165,8 +169,15 @@ impl WorkspaceView {
             return;
         };
         self.open_asks_hub(window, cx);
-        if self.control_plane.asks_hub.selected_ask_id.as_deref() != Some(ask_id.as_str()) {
-            self.control_plane.select_ask(&ask_id);
+        if self
+            .shared
+            .control_plane
+            .asks_hub
+            .selected_ask_id
+            .as_deref()
+            != Some(ask_id.as_str())
+        {
+            self.shared.control_plane.select_ask(&ask_id);
             self.scroll_asks_hub_to_selected();
         }
         cx.notify();

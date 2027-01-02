@@ -43,14 +43,14 @@ impl WorkspaceView {
         shown: Option<FileLink>,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.panes.get(&pane_id) else {
+        let Some(entry) = self.shared.panes.get(&pane_id) else {
             return;
         };
         let canvas = entry.canvas.downgrade();
         let asked_at = Instant::now();
         let answer = if self.prints_local_paths(pane_id) == Some(true) {
             let (text, cwd) = (path.text.clone(), entry.cwd.clone());
-            let home = self.home_dir.clone();
+            let home = self.shared.home_dir.clone();
             off_thread(move || {
                 find(
                     &text,

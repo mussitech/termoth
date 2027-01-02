@@ -53,17 +53,20 @@ impl WorkspaceView {
     /// Whether text pasted or dropped now reaches a terminal, said in the footer when not. A
     /// field that holds the keys, such as the find bar, does not stop it.
     pub(super) fn takes_paste(&mut self, cx: &mut Context<Self>) -> bool {
-        let why = if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+        let why = if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
             "Not pasted: the daemon is not connected."
         } else if self.has_overlay()
-            || self.inline_rename.is_some()
-            || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+            || self.win.inline_rename.is_some()
+            || matches!(
+                self.shared.control_plane.surface_mode,
+                SurfaceMode::AgentView
+            )
         {
             "Not pasted: close what is over the terminal first."
         } else {
             return true;
         };
-        self.notices.daemon_failed(DaemonNotice {
+        self.win.notices.daemon_failed(DaemonNotice {
             text: why.to_owned(),
             important: false,
         });
@@ -73,19 +76,23 @@ impl WorkspaceView {
 
     pub(super) fn send_pasted(&mut self, pane_id: PaneId, bytes: &[u8], cx: &mut Context<Self>) {
         if self.takes_paste(cx) {
-            self.resume.memory.note_input(pane_id);
-            self.daemon.send_input_async(pane_id, bytes.to_vec());
+            self.shared.resume.memory.note_input(pane_id);
+            self.shared.daemon.send_input_async(pane_id, bytes.to_vec());
         }
     }
 
     /// Whether a paste of several lines, or with control characters, is asked about.
     pub fn paste_warning(&self) -> bool {
-        self.pastes.warning.choice.unwrap_or(PASTE_WARNING_DEFAULT)
+        self.win
+            .pastes
+            .warning
+            .choice
+            .unwrap_or(PASTE_WARNING_DEFAULT)
     }
 
     pub fn set_paste_warning(&mut self, on: bool, cx: &mut Context<Self>) {
         let unsaved = self.save_choice(Choice::PasteWarning, &on);
-        self.pastes.warning.choose(on, unsaved);
+        self.win.pastes.warning.choose(on, unsaved);
         cx.notify();
     }
 
@@ -101,8 +108,8 @@ impl WorkspaceView {
             return;
         }
         self.close_transient_overlays(cx);
-        self.confirmation_scroll = ScrollHandle::new();
-        self.pastes.dialog = Some(PasteWarning {
+        self.win.confirmation_scroll = ScrollHandle::new();
+        self.win.pastes.dialog = Some(PasteWarning {
             canvas: canvas.downgrade(),
             text: text.to_owned(),
             bracketed: canvas.read(cx).viewport().key_mode_state().bracketed_paste,
@@ -114,12 +121,12 @@ impl WorkspaceView {
     }
 
     pub(super) fn cancel_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pastes.dialog = None;
+        self.win.pastes.dialog = None;
         self.sync_focus(window, cx);
     }
 
     pub(super) fn confirm_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.pastes.dialog.take() else {
+        let Some(dialog) = self.win.pastes.dialog.take() else {
             return;
         };
         self.sync_focus(window, cx);
@@ -134,7 +141,7 @@ impl WorkspaceView {
         theme: &TermothTheme,
         view: WeakEntity<Self>,
     ) -> Option<AnyElement> {
-        let dialog = self.pastes.dialog.as_ref()?;
+        let dialog = self.win.pastes.dialog.as_ref()?;
         let actions = DaemonRestartActions {
             on_confirm: {
                 let view = view.clone();
@@ -157,7 +164,7 @@ impl WorkspaceView {
             question(&dialog.text, dialog.bracketed),
             dialog.confirm_focused,
             &dialog.presses,
-            &self.confirmation_scroll,
+            &self.win.confirmation_scroll,
             &actions,
             None,
         ))
