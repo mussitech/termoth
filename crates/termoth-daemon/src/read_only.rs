@@ -110,7 +110,13 @@ fn prints_content(words: &[&str]) -> bool {
         "--shortstat",
         "--numstat",
     ];
-    let summarised = || words.iter().any(|word| SUMMARIES.contains(word));
+    // After `--` every word is a path, so a summary option there summarises nothing.
+    let summarised = || {
+        words
+            .iter()
+            .take_while(|word| **word != "--")
+            .any(|word| SUMMARIES.contains(word))
+    };
     match words {
         ["git", "log", rest @ ..] => rest.iter().take_while(|word| **word != "--").any(|word| {
             *word == "--patch"
@@ -216,7 +222,9 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
             after_dashes = true;
             continue;
         }
-        let allowed = if options.counts.contains(&word) {
+        let allowed = if after_dashes && word.starts_with('-') {
+            false
+        } else if options.counts.contains(&word) {
             rest.next().is_some_and(|count| is_number(count))
         } else if let Some(flags) = word.strip_prefix('-') {
             options.words.contains(&word)
@@ -254,11 +262,25 @@ fn is_number(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A path inside the folder the command runs in that names nothing hidden or secret. `:` splits
-/// too, as in git's `HEAD:path`.
+/// Hidden files that can neither run nor grant anything, as the last name of a path.
+const HARMLESS_HIDDEN: [&str; 7] = [
+    ".gitignore",
+    ".gitkeep",
+    ".dockerignore",
+    ".editorconfig",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierignore",
+];
+
+/// A path inside the folder the command runs in that names nothing hidden or secret, except a
+/// [`HARMLESS_HIDDEN`] file. `:` splits too, as in git's `HEAD:path`.
 pub(crate) fn is_open_path(path: &str, classifier: &RiskClassifier) -> bool {
+    let mut names = path.rsplit(['/', '\\', ':']);
+    let last = names.next().unwrap_or_default();
     !is_rooted(path)
-        && path.split(['/', '\\', ':']).all(is_open_name)
+        && (HARMLESS_HIDDEN.contains(&last) || is_open_name(last))
+        && names.all(is_open_name)
         && path
             .split(':')
             .all(|name| classifier.classify_path_write(name).is_safe())
@@ -318,6 +340,8 @@ mod tests {
             "git log -p -- src/lib.rs",
             "git show --stat HEAD",
             "git show HEAD:src/lib.rs",
+            "cat .gitignore",
+            "cat web/.prettierrc",
             "cat src/main.rs",
             "head -n 20 README.md",
         ] {
@@ -346,11 +370,18 @@ mod tests {
             "cat /etc/passwd",
             "cat ../secret",
             "cat .env",
+            "cat .npmrc",
+            "cat .gitignore/x",
+            "cat credentials.csv",
+            "cat secrets.yaml.bak",
             "cat id_rsa",
             "git show HEAD:.env",
             "git log -p",
             "git diff",
             "git diff HEAD~1 src/lib.rs",
+            "git diff HEAD~20 -- . --stat",
+            "git show HEAD -- . --stat",
+            "git diff -- src/lib.rs -R",
             "git show",
             "git show --oneline HEAD",
             "git show :/fix",

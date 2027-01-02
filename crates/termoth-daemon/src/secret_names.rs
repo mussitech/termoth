@@ -3,29 +3,20 @@
 //!
 //! shortcut: names only, grow the list when one is missing.
 
-/// Extensions of data files, as opposed to source code about secrets.
-const DATA: [&str; 10] = [
-    "json",
-    "yaml",
-    "yml",
-    "toml",
-    "txt",
-    "env",
-    "ini",
-    "xml",
-    "properties",
-    "enc",
+/// Extensions of source code about secrets. A file with any other, or none, holds data.
+const SOURCE: [&str; 20] = [
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rb", "java", "kt", "swift", "c",
+    "h", "cc", "cpp", "hpp", "cs", "dart",
 ];
 
 pub(crate) fn is_secret_name(name: &str) -> bool {
     // Windows drops trailing dots and spaces.
     let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     let (stem, rest) = name.split_once('.').unwrap_or((&name, ""));
-    let data = rest.is_empty()
-        || rest
-            .rsplit('.')
-            .next()
-            .is_some_and(|ext| DATA.contains(&ext));
+    let data = rest
+        .rsplit('.')
+        .next()
+        .is_none_or(|ext| !SOURCE.contains(&ext));
     matches!(stem, "credentials" | "credential" | "secrets" | "secret") && data
         || matches!(
             name.as_str(),
