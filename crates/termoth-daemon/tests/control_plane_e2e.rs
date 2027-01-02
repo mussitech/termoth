@@ -563,10 +563,32 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
         .collect();
     assert_eq!(pending, [held.approval_id]);
 
-    // A closed pane settles it too.
+    // A closed pane refuses it: the agent may outlive the pane, and `{}` would let its tool run.
     client.close_pane(pane_id, true).await?;
     let held_stdout = tokio::time::timeout(Duration::from_secs(10), held_task).await??;
-    assert_eq!(held_stdout, FAIL_CLOSED_PASSTHROUGH_JSON);
+    assert!(held_stdout.contains("\"deny\""), "{held_stdout}");
+
+    // So does a pane whose shell exits.
+    let exiting = client
+        .spawn_pane(interactive_shell_request(), Some("exit-pane".to_owned()))
+        .await?;
+    let stdin_bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo held-past-the-shell" }
+    }))?;
+    let hook_ep = endpoint.clone();
+    let exit_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.pane_id = Some(exiting);
+        opts.endpoint = Some(hook_ep);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&stdin_bytes, &opts).await
+    });
+    wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    client.send_input(exiting, b"exit\r".to_vec()).await?;
+    let exit_stdout = tokio::time::timeout(Duration::from_secs(20), exit_task).await??;
+    assert!(exit_stdout.contains("\"deny\""), "{exit_stdout}");
     let remaining_asks = client.list_pending_asks().await?;
     assert!(remaining_asks.iter().all(|a| a.approval_id.is_none()));
 
@@ -581,6 +603,10 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
         .get_approval(req.approval_id.0)?
         .ok_or("missing persisted superseded approval")?;
     assert_eq!(row.outcome, Some(StoreApprovalOutcome::Superseded));
+    let row = store
+        .get_approval(held.approval_id.0)?
+        .ok_or("missing persisted refused approval")?;
+    assert_eq!(row.outcome, Some(StoreApprovalOutcome::Denied));
 
     Ok(())
 }
@@ -888,7 +914,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     let p1_outcome = tokio::time::timeout(Duration::from_secs(10), p1_task)
         .await
         .map_err(|_| "timed out awaiting p1 shutdown supersede")???;
-    assert_eq!(p1_outcome.outcome, ApprovalOutcome::Superseded);
+    assert_eq!(p1_outcome.outcome, ApprovalOutcome::Denied);
     let p0_outcome = tokio::time::timeout(Duration::from_secs(10), p0_task)
         .await
         .map_err(|_| "timed out awaiting p0 shutdown supersede")???;
@@ -1179,7 +1205,7 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
     assert_eq!(hook_rows[0].hook_name, "claude:PostToolUse");
     assert_eq!(hook_rows[0].detail, NOT_KEPT);
 
-    let timeline_rows = store.list_timeline_events(Some(7), 10)?;
+    let timeline_rows = store.list_timeline_events(Some(pane_id.0), 10)?;
     assert_eq!(timeline_rows.len(), 1);
     assert_eq!(timeline_rows[0].body, NOT_KEPT);
 

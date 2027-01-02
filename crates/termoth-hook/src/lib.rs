@@ -81,8 +81,9 @@ pub async fn pane_of_daemon(
     (running == instance).then_some(pane_id)
 }
 
-/// A daemon slower than this to say which it is gets an ask without a pane.
-const PANE_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+/// A daemon slower than this to say which it is gets an ask without a pane. It leaves an
+/// informational event the other half of its time.
+const PANE_CHECK_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// [`run_hook_bytes`] for callers that only read stdout.
 pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> String {
@@ -94,6 +95,16 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
 /// Never panics and never returns an approval decision on error: every failure path resolves to
 /// [`HookAnswer::passthrough`].
 pub async fn run_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> HookAnswer {
+    run_hook_bytes_after(raw_stdin, options, Duration::ZERO).await
+}
+
+/// [`run_hook_bytes`] for a caller that already `spent` time waiting on the daemon, which comes
+/// out of the time an informational event may take.
+pub async fn run_hook_bytes_after(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    spent: Duration,
+) -> HookAnswer {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         tracing::debug!(
             max_bytes = MAX_HOOK_STDIN_BYTES,
@@ -144,7 +155,8 @@ pub async fn run_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> HookA
         PreparedHook::Informational { notice, .. } => {
             if let Some(notice) = notice {
                 let timeout =
-                    Duration::from_millis(options.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS));
+                    Duration::from_millis(options.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS))
+                        .min(ipc::MAX_INFO_HOOK_TIMEOUT.saturating_sub(spent));
                 if let Err(err) = emit_hook_event(&endpoint, notice, Some(detail), timeout).await {
                     tracing::debug!(
                         error = %err,

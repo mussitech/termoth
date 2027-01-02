@@ -80,19 +80,49 @@ const DECISION_FILE_CANDIDATES: &[&str] = &[
 ];
 
 const ANSWERED_IN_PANE: &str = "superseded by direct terminal input";
-
-/// Why an ask is superseded when the daemon stops before anyone answers it.
-pub const SHUTDOWN_SUPERSEDE_REASON: &str = "daemon shutting down";
-/// The error code for an ask a stopping daemon refuses.
-pub const SHUTTING_DOWN_CODE: &str = "shutting_down";
+const SHUTTING_DOWN: &str = "daemon shutting down";
 
 /// Whether the agent shows its own question for this ask while its hook waits, so that the person
 /// can answer it in the pane. Anything else, an unknown agent or event included, does not.
 ///
 /// Claude Code does for `PermissionRequest`. Codex asks only after its hook returned, and
 /// Antigravity has no such event.
-fn asks_in_the_pane(ask: &PendingApproval) -> bool {
-    ask.agent_kind == "claude" && ask.hook_event == "PermissionRequest"
+fn asks_in_the_pane(agent_kind: &str, hook_event: &str) -> bool {
+    agent_kind == "claude" && hook_event == "PermissionRequest"
+}
+
+/// How an ask ends when no person answered it and the daemon can no longer wait, as its pane or
+/// the daemon itself goes. `Superseded` has the hook print `{}`, which may let the tool of a still
+/// living agent run, so only an ask the agent also shows gets it. Every other is refused.
+fn unanswered_outcome(agent_kind: &str, hook_event: &str) -> ApprovalOutcome {
+    if asks_in_the_pane(agent_kind, hook_event) {
+        ApprovalOutcome::Superseded
+    } else {
+        ApprovalOutcome::Denied
+    }
+}
+
+fn unanswered(
+    ask: Option<&PendingApproval>,
+    reason: &str,
+    resolved_at_ms: u64,
+) -> ApprovalResolution {
+    ApprovalResolution {
+        outcome: ask.map_or(ApprovalOutcome::Denied, |ask| {
+            unanswered_outcome(&ask.agent_kind, &ask.hook_event)
+        }),
+        reason: Some(reason.to_owned()),
+        resolved_at_ms,
+    }
+}
+
+/// The answer to a submission the shutdown overtakes before it is an approval with an id.
+pub(crate) fn refused_at_shutdown(agent_kind: &str, hook_event: &str) -> DaemonMessage {
+    DaemonMessage::ApprovalSubmissionOutcome {
+        approval_id: ApprovalId(0),
+        outcome: unanswered_outcome(agent_kind, hook_event),
+        reason: Some(SHUTTING_DOWN.to_owned()),
+    }
 }
 
 const CAS_RECONCILED_REASON: &str = "approval state reconciled after store CAS conflict";
@@ -202,17 +232,10 @@ impl BrokerInner {
     /// Tells the requester of a claimed approval that the daemon refuses it.
     fn refuse_claimed(&mut self, approval_id: ApprovalId) {
         self.to_save.push(approval_id);
+        let refusal = unanswered(self.state.get(approval_id), SHUTTING_DOWN, now_unix_u64());
         if let Some(waiter) = self.waiters.remove(&approval_id) {
-            let _ = waiter.send(shutdown_refusal(now_unix_u64()));
+            let _ = waiter.send(refusal);
         }
-    }
-}
-
-fn shutdown_refusal(resolved_at_ms: u64) -> ApprovalResolution {
-    ApprovalResolution {
-        outcome: ApprovalOutcome::Superseded,
-        reason: Some(SHUTDOWN_SUPERSEDE_REASON.to_owned()),
-        resolved_at_ms,
     }
 }
 
@@ -1004,6 +1027,9 @@ impl ControlPlane {
 
         let mthop = Arc::new(MthopReader::new(mthop_db_path, Arc::clone(&redactor)));
 
+        // Marks the ids of this run's timeline events. Never zero, which older ids have.
+        let run = (crate::server::random_instance_id() >> 32) | 1;
+
         Ok(Self {
             store,
             redactor,
@@ -1026,7 +1052,7 @@ impl ControlPlane {
                 shutting_down: false,
             })),
             timeline: Arc::new(StdMutex::new(TimelineRing::new())),
-            next_timeline_seq: AtomicU64::new(1),
+            next_timeline_seq: AtomicU64::new(run << 32 | 1),
             clients: Arc::new(StdMutex::new(HashMap::new())),
             mthop,
             workspace_roots,
@@ -1184,6 +1210,7 @@ impl ControlPlane {
         _pending_permit: OwnedSemaphorePermit,
         hook_detail: Option<HookDetail>,
         exact: Option<ExactCommand>,
+        pane_gone: impl Fn(PaneId) -> bool + Send,
     ) -> DaemonMessage {
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1272,10 +1299,7 @@ impl ControlPlane {
             let now_ms = now_unix_u64();
             let mut inner = self.lock_broker();
             if inner.shutting_down {
-                return DaemonMessage::Error {
-                    code: SHUTTING_DOWN_CODE.to_owned(),
-                    message: "daemon is shutting down".to_owned(),
-                };
+                return refused_at_shutdown(prepared.agent_kind(), prepared.hook_event());
             }
             let (approval_id, wire_request) = match inner.state.submit_prepared(prepared, now_ms) {
                 Ok(pair) => pair,
@@ -1359,26 +1383,29 @@ impl ControlPlane {
         }
 
         let (waiter_tx, mut waiter_rx) = oneshot::channel::<ApprovalResolution>();
+        // Asked again, as it may have exited while this waited: its asks were ended before this one
+        // was listed. Asked before the lock, as a pane that goes later is seen by its exit.
+        let pane_lost = request.pane_id.is_some_and(&pane_gone);
         let early_outcome = {
             let mut inner = self.lock_broker();
             inner.persisting.remove(&approval_id);
-            let early =
-                if let Some(sup_reason) = inner.superseded_during_persist.remove(&approval_id) {
-                    Some((ApprovalOutcome::Superseded, sup_reason))
-                } else if inner.shutting_down {
-                    Some((
-                        ApprovalOutcome::Superseded,
-                        SHUTDOWN_SUPERSEDE_REASON.to_owned(),
-                    ))
-                } else if *disconnect_rx.borrow() {
-                    Some((
-                        ApprovalOutcome::TimedOut,
-                        "approval requester disconnected".to_owned(),
-                    ))
-                } else {
-                    inner.waiters.insert(approval_id, waiter_tx);
-                    None
-                };
+            let lost = inner
+                .superseded_during_persist
+                .remove(&approval_id)
+                .or_else(|| pane_lost.then(|| "pane exited".to_owned()))
+                .or_else(|| inner.shutting_down.then(|| SHUTTING_DOWN.to_owned()));
+            let early = if let Some(reason) = lost {
+                let outcome = unanswered(inner.state.get(approval_id), &reason, 0).outcome;
+                Some((outcome, reason))
+            } else if *disconnect_rx.borrow() {
+                Some((
+                    ApprovalOutcome::TimedOut,
+                    "approval requester disconnected".to_owned(),
+                ))
+            } else {
+                inner.waiters.insert(approval_id, waiter_tx);
+                None
+            };
             if early.is_some() {
                 // Claim `resolving` atomically under the same lock before dropping `lock_broker()`
                 // so there is zero window where `list_pending_asks` or `resolve_approval` can
@@ -2010,20 +2037,23 @@ impl ControlPlane {
         }
     }
 
-    /// Supersedes all pending approvals bound to `pane_id`, whose process is gone.
+    /// Ends all pending approvals bound to `pane_id`, whose process is gone: see
+    /// [`unanswered_outcome`].
     ///
     /// Fast-paths with a single integer check when no approvals are pending. Approvals still in
     /// `persisting` are marked in `superseded_during_persist` so `submit_approval` immediately
-    /// supersedes them right after SQLite insertion without ever broadcasting a stale card.
+    /// ends them right after SQLite insertion without ever broadcasting a stale card.
     pub(crate) async fn supersede_for_pane(self: &Arc<Self>, pane_id: PaneId, reason: &str) {
         let claims = self.claim_for_pane(pane_id, reason, |_| true);
         self.commit_claimed_transitions(claims).await;
     }
 
     /// For input to the pane: supersedes only the approvals it can be an answer to. The others
-    /// stay pending, as their hook answering `{}` may let the tool run unapproved.
+    /// stay pending for the person to decide.
     pub(crate) async fn supersede_answered_in_pane(self: &Arc<Self>, pane_id: PaneId) {
-        let claims = self.claim_for_pane(pane_id, ANSWERED_IN_PANE, asks_in_the_pane);
+        let claims = self.claim_for_pane(pane_id, ANSWERED_IN_PANE, |ask| {
+            asks_in_the_pane(&ask.agent_kind, &ask.hook_event)
+        });
         self.commit_claimed_transitions(claims).await;
     }
 
@@ -2034,7 +2064,9 @@ impl ControlPlane {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let claims = self.claim_for_pane(pane_id, ANSWERED_IN_PANE, asks_in_the_pane);
+        let claims = self.claim_for_pane(pane_id, ANSWERED_IN_PANE, |ask| {
+            asks_in_the_pane(&ask.agent_kind, &ask.hook_event)
+        });
         if !claims.is_empty() {
             let cp = Arc::clone(self);
             handle.spawn(async move { cp.commit_claimed_transitions(claims).await });
@@ -2072,14 +2104,17 @@ impl ControlPlane {
                 continue;
             };
             inner.resolving.insert(id);
+            let resolution = unanswered(inner.state.get(id), reason, now_ms);
+            // A refusal is told at once: it holds whether or not it can be saved.
+            if resolution.outcome == ApprovalOutcome::Denied
+                && let Some(waiter) = inner.waiters.remove(&id)
+            {
+                let _ = waiter.send(resolution.clone());
+            }
             out.push(ClaimedTransition {
                 approval_id: id,
                 payload_sha256,
-                resolution: ApprovalResolution {
-                    outcome: ApprovalOutcome::Superseded,
-                    reason: Some(reason.to_owned()),
-                    resolved_at_ms: now_ms,
-                },
+                resolution,
             });
         }
         out
@@ -2108,7 +2143,7 @@ impl ControlPlane {
             if inner.persisting.contains(&id) {
                 inner
                     .superseded_during_persist
-                    .insert(id, SHUTDOWN_SUPERSEDE_REASON.to_owned());
+                    .insert(id, SHUTTING_DOWN.to_owned());
             } else if inner.resolving.insert(id) {
                 inner.refuse_claimed(id);
             }
@@ -2134,7 +2169,7 @@ impl ControlPlane {
                     matches!(entry.state, ApprovalState::Pending).then(|| ClaimedTransition {
                         approval_id: id,
                         payload_sha256: entry.payload_sha256,
-                        resolution: shutdown_refusal(now_ms),
+                        resolution: unanswered(Some(entry), SHUTTING_DOWN, now_ms),
                     })
                 })
                 .collect()
@@ -2172,7 +2207,7 @@ impl ControlPlane {
             self.broadcast(DaemonMessage::ApprovalResolved {
                 approval_id,
                 applied: false,
-                reason: Some(SHUTDOWN_SUPERSEDE_REASON.to_owned()),
+                reason: Some(SHUTTING_DOWN.to_owned()),
             });
         }
     }
@@ -2198,7 +2233,7 @@ impl ControlPlane {
                 .await
             {
                 Ok(true) => {
-                    // Every claim here refuses: sent with its commit, like a person's refusal.
+                    // No claim here approves. One not told at its claim is told with its commit.
                     {
                         let mut inner = self.lock_broker();
                         inner.resolving.remove(&claim.approval_id);
@@ -2604,7 +2639,13 @@ impl ControlPlane {
             }
         }
         for record in stored {
-            let summary = timeline_record_to_summary(&self.redactor, record);
+            // Pane numbers restart with the daemon: a row of an earlier run names no live pane.
+            let this_run = self.recorded_in_this_run(&record.event_id);
+            if !this_run && pane_id.is_some() {
+                continue;
+            }
+            let mut summary = timeline_record_to_summary(&self.redactor, record);
+            summary.pane_id = summary.pane_id.filter(|_| this_run);
             if summary.event_id.is_empty() || seen.insert(summary.event_id.clone()) {
                 merged.push(summary);
             }
@@ -2684,6 +2725,16 @@ impl ControlPlane {
             }
         }
         roots.into_iter().collect()
+    }
+
+    /// Whether the id is one [`Self::next_event_id`] made since this daemon started.
+    fn recorded_in_this_run(&self, event_id: &str) -> bool {
+        let run = self.next_timeline_seq.load(Ordering::Relaxed) >> 32;
+        event_id
+            .rsplit('-')
+            .next()
+            .and_then(|seq| seq.parse::<u64>().ok())
+            .is_some_and(|seq| seq >> 32 == run)
     }
 
     fn next_event_id(&self, prefix: EventPrefix, timestamp_ms: u64) -> TimelineEventId {
@@ -3112,7 +3163,7 @@ mod tests {
                 timeout_ms: 30_000,
             };
             submitter
-                .submit_approval(request, disconnect_rx, permit, None, None)
+                .submit_approval(request, disconnect_rx, permit, None, None, |_| false)
                 .await
         });
 
@@ -3210,7 +3261,9 @@ mod tests {
         let submitter = Arc::clone(&control_plane);
         let submit = tokio::spawn(async move {
             submitter
-                .submit_approval(status_request(), disconnect_rx, permit, None, None)
+                .submit_approval(status_request(), disconnect_rx, permit, None, None, |_| {
+                    false
+                })
                 .await
         });
 
@@ -3291,6 +3344,7 @@ mod tests {
                 permit,
                 None,
                 None,
+                |_| false,
             ));
             let _ = submit
                 .as_mut()

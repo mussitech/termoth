@@ -19,7 +19,9 @@ use termoth_timeline::MAX_PENDING_APPROVALS;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
+use crate::control_plane::{
+    ControlPlane, MthopWatcherHandle, refused_at_shutdown, sanitize_ipc_error_message,
+};
 use crate::cwd_probe::{CwdProbes, Unused};
 use crate::mthop_dismiss::MthopDismisser;
 use crate::mthop_forget::MthopForgetter;
@@ -548,7 +550,7 @@ impl DaemonServer {
         self.state.control_plane.save_refusals().await;
 
         // Signal all tracked client connection tasks to flush in-flight replies (including
-        // `ApprovalSubmissionOutcome::Superseded`) and close cleanly before draining `panes`.
+        // `ApprovalSubmissionOutcome`: see `refused_at_shutdown`) and close cleanly before draining `panes`.
         // Fall back to hard abort only if a connection stalls past `SUBMIT_DRAIN_TIMEOUT`.
         self.state.begin_connection_drain();
         let conn_drain = tokio::time::timeout(SUBMIT_DRAIN_TIMEOUT, async {
@@ -624,7 +626,7 @@ fn raise_open_file_limit() {
 }
 
 /// An id for this daemon start, from the standard library's randomly keyed hasher. Not a secret.
-fn random_instance_id() -> u64 {
+pub(crate) fn random_instance_id() -> u64 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u32(std::process::id());
     hasher.write_u128(
@@ -773,6 +775,8 @@ async fn handle_connection(
                         // this connection (and every other connection) stays responsive for
                         // `ResolveApproval`, `ListPendingAsks`, and disconnect detection.
                         let cp = Arc::clone(&state.control_plane);
+                        let panes = Arc::clone(&state);
+                        let refusal = refused_at_shutdown(&request.agent_kind, &request.hook_event);
                         let out = outbound.clone();
                         let disc = disconnect_rx.clone();
                         pending_submits.spawn(async move {
@@ -786,15 +790,13 @@ async fn handle_connection(
                                     pending_permit,
                                     hook_detail,
                                     exact,
+                                    move |pane_id| !panes.has_pane(pane_id),
                                 ) => reply,
                                 () = cp.shutdown_grace_elapsed() => {
                                     tracing::warn!(
                                         "refused an approval still unanswered at shutdown"
                                     );
-                                    DaemonMessage::Error {
-                                        code: crate::control_plane::SHUTTING_DOWN_CODE.to_owned(),
-                                        message: "daemon is shutting down".to_owned(),
-                                    }
+                                    refusal
                                 }
                             };
                             let _ = out.send_reply(req_id, reply).await;
@@ -1139,12 +1141,14 @@ async fn dispatch_client_message(
             let Some(handle) = state.begin_close_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
+            // The process is told to stop before any hook of its asks is answered.
+            let close_res = handle.close(force).await;
+            // Gone before its asks are ended, so one recorded later sees that it is.
+            state.finish_close_pane(pane_id);
             state
                 .control_plane
                 .supersede_for_pane(pane_id, "pane closed")
                 .await;
-            let close_res = handle.close(force).await;
-            state.finish_close_pane(pane_id);
             match close_res {
                 Ok(exit_code) => {
                     DispatchOutcome::Reply(DaemonMessage::PaneClosed { pane_id, exit_code })

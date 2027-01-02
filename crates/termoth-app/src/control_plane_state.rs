@@ -280,6 +280,12 @@ const fn history_order(entry: &HookHistoryEntry) -> (u64, u64) {
     (entry.event.created_at_ms, entry.event.hook_event_id)
 }
 
+/// Pane numbers restart with the daemon, so a stored one names a live pane only in an event
+/// known to be from the current run.
+pub(crate) fn same_run(recorded_by: Option<u64>, instance: Option<u64>) -> bool {
+    recorded_by.is_some() && recorded_by == instance
+}
+
 fn bound_hook_entry(entry: &mut HookHistoryEntry) {
     let event = &mut entry.event;
     truncate_string_in_place(&mut event.hook_name, MAX_PROTOCOL_TAG_BYTES);

@@ -23,7 +23,7 @@ use crate::chrome::{
     format_secondary_shift_shortcut, is_disallowed_ui_char, keycap_badge, mono_metric_font,
     overlay_hairline, ui_label_font,
 };
-use crate::control_plane_state::HistoryCut;
+use crate::control_plane_state::{HistoryCut, same_run};
 
 /// Key that opens the inspector, combined with the secondary-shift modifier.
 pub const HOOK_INSPECTOR_KEY: &str = "H";
@@ -218,10 +218,8 @@ impl InspectorRow {
             && self.tool.is_some() == entry.tool.is_some()
     }
 
-    /// Pane numbers restart with the daemon, so only events known to be from the current
-    /// run are linked to its panes.
     fn same_run(&self, instance: Option<u64>) -> bool {
-        self.instance_id.is_some() && self.instance_id == instance
+        same_run(self.instance_id, instance)
     }
 }
 

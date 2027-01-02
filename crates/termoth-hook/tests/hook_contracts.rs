@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use termoth_daemon::{
-    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener,
-    SHUTDOWN_SUPERSEDE_REASON, SHUTTING_DOWN_CODE, StoreConfig, read_framed, write_framed,
+    DaemonClient, DaemonConfig, DaemonEvent, DaemonServer, IpcEndpoint, IpcListener, StoreConfig,
+    read_framed, write_framed,
 };
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookPayloadError,
@@ -151,39 +151,21 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         "expected --version output to identify termoth-hook"
     );
 
-    // 2. A daemon that takes the ask and goes away (connection lost, or stopping) -> Claude is
-    // told to ask the person itself. Unlike the missing daemon above, which decides nothing.
+    // 2. A daemon that takes the ask and goes away -> Claude is told to ask the person itself.
+    // Unlike the missing daemon above, which decides nothing.
     let held =
         br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
     let ask = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"No answer in Termoth"}}"#;
-    let goodbyes = [
-        None,
-        Some(DaemonMessage::ApprovalSubmissionOutcome {
-            approval_id: ApprovalId(1),
-            outcome: ApprovalOutcome::Superseded,
-            reason: Some(SHUTDOWN_SUPERSEDE_REASON.to_owned()),
-        }),
-        Some(DaemonMessage::Error {
-            code: SHUTTING_DOWN_CODE.to_owned(),
-            message: "daemon is shutting down".to_owned(),
-        }),
-    ];
-    for (index, goodbye) in goodbyes.into_iter().enumerate() {
-        let endpoint = IpcEndpoint::from_path(tmp.path().join(format!("d{index}")).join("h.sock"));
+    {
+        let endpoint = IpcEndpoint::from_path(tmp.path().join("d").join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
-            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+            if read_framed::<_, ClientRequest>(&mut stream)
+                .await?
+                .is_none()
+            {
                 return Err("expected SubmitApproval frame".into());
-            };
-            if let Some(reply) = goodbye {
-                write_framed(
-                    &mut stream,
-                    reply.default_lane(),
-                    &Envelope::new(env.req_id, reply),
-                )
-                .await?;
-                let _ = read_framed::<_, ClientRequest>(&mut stream).await;
             }
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         });

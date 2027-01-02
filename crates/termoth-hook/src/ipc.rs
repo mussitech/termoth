@@ -1,10 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use termoth_daemon::{
-    DaemonError, IpcEndpoint, SHUTDOWN_SUPERSEDE_REASON, SHUTTING_DOWN_CODE, connect_endpoint,
-    read_framed, write_framed,
-};
+use termoth_daemon::{DaemonError, IpcEndpoint, connect_endpoint, read_framed, write_framed};
 use termoth_protocol::{
     ApprovalId, ApprovalOutcome, ClientMessage, ClientRequest, DaemonMessage, Envelope,
     ExactCommand, HookDetail, HookEventNotice, MAX_APPROVAL_TIMEOUT_MS, SubmitApprovalRequest,
@@ -16,7 +13,7 @@ pub const MAX_UNSOLICITED_FRAMES: usize = 1024;
 
 /// Maximum time spent sending a non-blocking informational hook event (`PostToolUse`, `Stop`,
 /// `Notification`) so informational hooks never stall an external agent CLI.
-const MAX_INFO_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const MAX_INFO_HOOK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Correlated approval outcome returned by `termothd` for a submitted hook request.
 ///
@@ -122,14 +119,6 @@ pub async fn submit_approval(
         }
 
         return match env.payload {
-            DaemonMessage::ApprovalSubmissionOutcome {
-                outcome: ApprovalOutcome::Superseded,
-                reason: Some(reason),
-                ..
-            } if reason == SHUTDOWN_SUPERSEDE_REASON => Err(HookIpcError::Unanswered),
-            DaemonMessage::Error { code, .. } if code == SHUTTING_DOWN_CODE => {
-                Err(HookIpcError::Unanswered)
-            }
             DaemonMessage::ApprovalSubmissionOutcome {
                 approval_id,
                 outcome,
