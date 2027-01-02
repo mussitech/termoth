@@ -14,6 +14,7 @@ use super::approvals::{gold_dot, waiting};
 use super::widgets::{action_button, button, caption, caption_text, head, page_acts, pressed};
 use super::{AgentSessionItem, AgentViewActions, AgentViewModel, NARROW_PX, TINY_PX, plural_noun};
 use crate::chrome::settings::row::card;
+use crate::chrome::steady_press::steady_press;
 use crate::chrome::{chrome_hairline, format_primary_shortcut, session_badge_with_status, srgb};
 
 const fn status_word(state: CursorState) -> &'static str {
@@ -129,9 +130,6 @@ fn terminal_row(
         meta.push_str(" · ");
         meta.push_str(&session.cwd_basename);
     }
-    if session.is_active_pane {
-        meta.push_str(" · focused");
-    }
     let word_color = match session.cursor_state {
         CursorState::Working => theme.colors.luz,
         CursorState::NeedsYou => theme.colors.cursor,
@@ -185,12 +183,24 @@ fn terminal_row(
             .child(
                 div()
                     .w_full()
-                    .truncate()
+                    .flex()
+                    .flex_row()
                     .font(ui_font(FontWeight::NORMAL, false))
                     .text_size(px(12.0))
                     .line_height(px(17.0))
                     .text_color(theme.colors.apagado)
-                    .child(SharedString::from(meta)),
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(SharedString::from(meta)),
+                    )
+                    // Its own element, so that a folder's name cannot pass for it.
+                    .children(
+                        session
+                            .is_active_pane
+                            .then(|| div().flex_shrink_0().pl(px(8.0)).child("focused")),
+                    ),
             ),
     )
     .children((!tiny).then(|| {
@@ -210,6 +220,8 @@ fn terminal_row(
             actions,
             move |window, cx| on_jump(pane_id, window, cx),
         )
+        // A row pushed down by an arriving ask takes no click meant for another.
+        .child(steady_press())
         .child("Open ↵"),
     );
     if !first {
@@ -243,6 +255,7 @@ pub(super) fn overview(
             "Agents",
             SharedString::from(lead(model)),
             page_acts(theme, model.quota_low, model.dialog_open, narrow, actions),
+            narrow,
         )
         .into_any_element(),
     ];

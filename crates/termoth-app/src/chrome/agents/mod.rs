@@ -41,6 +41,7 @@ pub use peer_model::{
 pub use peer_view::{PeerCursorView, PeerListArea};
 
 use crate::chrome::asks_hub::render_feedback_banner;
+use crate::chrome::chrome_hairline;
 use crate::chrome::panel_resize::PanelBorder;
 use crate::chrome::scroll_hint::scroll_fade;
 
@@ -168,12 +169,18 @@ pub fn render_agent_view(
         .rounded(px(6.0))
         .border_1()
     });
+    // Shorter on a narrow column, so that a whole approval card fits a small window.
+    let (top, gap) = if width < NARROW_PX {
+        (10.0, 8.0)
+    } else {
+        (18.0, 11.0)
+    };
     let page = div()
         .w(px(width))
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(11.0))
+        .gap(px(gap))
         .children(feedback)
         .children(parts);
     let scroll = div()
@@ -182,7 +189,7 @@ pub fn render_agent_view(
         .min_h(px(0.0))
         .overflow_y_scroll()
         .track_scroll(page_scroll)
-        .pt(px(18.0))
+        .pt(px(top))
         .pb(px(24.0))
         .flex()
         .flex_col()
@@ -211,7 +218,18 @@ pub fn render_agent_view(
                     .then(|| scroll_fade(page_scroll, theme.colors.noite, px(0.0))),
                 ),
         )
-        .children(decision_bar)
+        // The bar's buttons stand on the same edges as the cards.
+        .children(decision_bar.map(|bar| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .bg(theme.colors.carvao)
+                .border_t_1()
+                .border_color(chrome_hairline(theme))
+                .child(bar.w(px(width)).border_t_0())
+        }))
         .child(composer_bar::composer_bar(theme, model, column, actions));
 
     let mut columns = div()

@@ -242,7 +242,8 @@ pub(super) fn composer_bar(
                 })
                 .child("❯"),
         )
-        .child(target_chip)
+        // A narrow bar names the target in the box alone.
+        .children((!narrow || model.composer_target_label.is_none()).then_some(target_chip))
         .child(input_box)
         .child(send_btn);
     let bar = div()

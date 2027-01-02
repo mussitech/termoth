@@ -133,6 +133,7 @@ pub(super) fn activity(
             "Activity",
             "Hooks, approvals and session events, newest first.",
             vec![segments.into_any_element()],
+            narrow,
         )
         .into_any_element(),
         caption(theme)

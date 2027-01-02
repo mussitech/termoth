@@ -51,11 +51,15 @@ fn card(
         .min_w(px(0.0))
         .pl(px(if narrow { 8.0 } else { 14.0 }))
         .pr(px(if narrow { 8.0 } else { 14.0 }))
-        .py(px(10.0))
+        .py(px(if narrow { 8.0 } else { 10.0 }))
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .child(render_ask_meta_badges(theme, item))
+        .gap(px(if narrow { 4.0 } else { 6.0 }))
+        .child(render_ask_meta_badges(
+            theme,
+            item,
+            narrow && !item.expanded,
+        ))
         .child(
             div().w_full().child(
                 div()
@@ -71,7 +75,12 @@ fn card(
         );
 
     if !item.reason.is_empty() {
-        let lines = if item.expanded { OPEN_REASON_LINES } else { 3 };
+        // One line on a narrow card, whole in Inspect.
+        let lines = match (item.expanded, narrow) {
+            (true, _) => OPEN_REASON_LINES,
+            (false, true) => 1,
+            (false, false) => 3,
+        };
         content = content.child(render_reason(theme, item, lines));
     }
 

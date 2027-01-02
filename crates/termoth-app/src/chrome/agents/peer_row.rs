@@ -3,11 +3,11 @@
 use std::rc::Rc;
 
 use gpui::{
-    Div, Font, Hsla, InteractiveElement, MouseButton, ParentElement, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, TextRun, WindowTextSystem, div, px,
+    Div, Font, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, TextRun, WindowTextSystem, div, px,
 };
 use termoth_protocol::MthopPeerStatus;
-use termoth_ui::TermothTheme;
+use termoth_ui::{TermothTheme, ui_font};
 
 use super::forget::{render_account_resume, render_forget};
 use super::{
@@ -97,7 +97,8 @@ fn fit_peer_row(room: f32, widths: PeerRowWidths) -> PeerRowFit {
 /// narrow roster the age, the badge text and the status word give way. The tooltip has them all.
 pub(super) fn render_peer_row(
     theme: &TermothTheme,
-    position: (&'static str, usize),
+    // The group, the row's place in it and whether it is the last one.
+    position: (&'static str, usize, bool),
     peer: &AgentPeerItem,
     model: &AgentViewModel,
     row_width: f32,
@@ -223,6 +224,8 @@ pub(super) fn render_peer_row(
     let chip = |text: SharedString, bg: Hsla, border: Hsla, fg: Hsla| {
         badge_chip(theme, text, bg, border, fg)
     };
+    let word_font = ui_font(FontWeight::NORMAL, false);
+    // The age, in mono; the status word overrides the font.
     let meta = |text: SharedString, width: f32| {
         div()
             .w(px(width))
@@ -338,10 +341,11 @@ pub(super) fn render_peer_row(
                 .bg(peer_status_dot_color(theme, peer.status)),
         )
         .child(main)
-        .children(
-            fit.status_word
-                .then(|| meta(SharedString::from(word), PEER_WORD_COLUMN_PX)),
-        )
+        .children(fit.status_word.then(|| {
+            meta(SharedString::from(word), PEER_WORD_COLUMN_PX)
+                .font(word_font)
+                .text_size(px(12.0))
+        }))
         .children(fit.age.then(|| {
             meta(
                 SharedString::from(age.unwrap_or_default()),
@@ -360,12 +364,13 @@ pub(super) fn render_peer_row(
         }))
         .children(selected.then(|| {
             // Drawn over the row, so that selecting moves nothing.
-            div()
+            rounded_ends(div(), position)
                 .absolute()
                 .inset_0()
                 .border_1()
                 .border_color(theme.colors.asa)
         }));
+    row = rounded_ends(row, position);
 
     // Without the builder GPUI also drops a tooltip already up or about to show.
     if !model.dialog_open {
@@ -395,6 +400,17 @@ pub(super) fn render_peer_row(
         }
     }
     row
+}
+
+/// The card does not clip to its corners, so the first and last rows follow them.
+fn rounded_ends<T: Styled>(mut element: T, (_, index, last): (&str, usize, bool)) -> T {
+    if index == 0 {
+        element = element.rounded_t(px(13.0));
+    }
+    if last {
+        element = element.rounded_b(px(13.0));
+    }
+    element
 }
 
 /// The second line of a row: where a click goes, or why it goes nowhere. Every row of a daemon

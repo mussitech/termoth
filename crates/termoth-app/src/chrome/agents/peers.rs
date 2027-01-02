@@ -141,20 +141,15 @@ fn group_card(
         .children(peers.iter().enumerate().map(|(index, peer)| {
             let mut row = render_peer_row(
                 theme,
-                (label, index),
+                (label, index, index + 1 == count),
                 peer,
                 model,
                 frame.width,
                 frame.text_system,
                 actions,
             );
-            if index == 0 {
-                row = row.rounded_t(px(13.0));
-            } else {
+            if index > 0 {
                 row = row.border_t_1().border_color(chrome_hairline(theme));
-            }
-            if index + 1 == count {
-                row = row.rounded_b(px(13.0));
             }
             probed(row, peer, model, frame.scroll)
         }))
@@ -266,6 +261,7 @@ pub(super) fn peers(
             "Peers",
             lead(theme, model),
             page_acts(theme, model.quota_low, model.dialog_open, narrow, actions),
+            narrow,
         )
         .into_any_element(),
     ];
