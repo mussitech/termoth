@@ -21,6 +21,7 @@ use super::agent_bar::AgentBar;
 use super::dismiss::DismissRequests;
 use super::notifications::Notifications;
 use super::resume::ResumeState;
+use super::window_effects::Abandoned;
 use super::{PaneEntry, PendingResume, QuestionText, quota, resolve_startup_cwd};
 use crate::app_model::{AppModel, WindowKey};
 use crate::chrome::current_home_dir;
@@ -132,6 +133,18 @@ impl SharedState {
             resume: ResumeState::default(),
         };
         (state, events)
+    }
+
+    /// The window that asked for a terminal closed while it started: it is closed, not placed
+    /// elsewhere. `true` when the next saved tab is to be opened.
+    pub(super) fn abandon_spawn(&mut self, abandoned: Abandoned) -> bool {
+        self.daemon.close_pane(abandoned.pane_id, false);
+        // As when no first terminal comes: the next tab opened by hand is saved.
+        self.hold_spawn_save = false;
+        if abandoned.recall {
+            self.resume.shell_abandoned();
+        }
+        abandoned.recall
     }
 
     /// Gives a terminal not yet told where it is the folder it was asked to open in.

@@ -178,6 +178,7 @@ impl SharedState {
             DaemonUiEvent::PaneSpawned {
                 pane_id,
                 purpose,
+                asker,
                 initial_size,
                 initial_cwd,
                 connection_generation,
@@ -188,6 +189,7 @@ impl SharedState {
                 effects.push(WindowEffect::OpenSpawned(Box::new(Spawned {
                     pane_id,
                     purpose,
+                    asker,
                     initial_size,
                     initial_cwd,
                 })));
@@ -312,10 +314,11 @@ impl SharedState {
                 total,
                 program,
             } => {
-                effects.push(WindowEffect::Notice(DaemonNotice {
+                let notice = DaemonNotice {
                     text: path_drop::left_out_notice(left_out, total, program.as_deref()),
                     important: false,
-                }));
+                };
+                effects.push(WindowEffect::Notice(notice, None));
             }
             DaemonUiEvent::PaneText {
                 pane_id,
@@ -386,6 +389,7 @@ impl SharedState {
                 context,
                 message,
                 reason,
+                asker,
             } => {
                 let safe_message = self.sanitize(&message);
                 tracing::warn!(context, error = %safe_message, "daemon RPC reported error");
@@ -397,7 +401,7 @@ impl SharedState {
                     text: daemon_error_notice(context, reason),
                     important: context == "restart_daemon",
                 };
-                effects.push(WindowEffect::Notice(notice));
+                effects.push(WindowEffect::Notice(notice, asker));
             }
         }
     }

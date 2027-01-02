@@ -184,6 +184,11 @@ impl ResumeState {
         self.queue.clear();
     }
 
+    /// The shell asked for will get no tab: the next one may be asked for.
+    pub(super) fn shell_abandoned(&mut self) {
+        self.spawning = None;
+    }
+
     pub(super) fn pane_shown(&mut self, pane_id: PaneId) {
         self.shown.insert(pane_id);
     }
@@ -856,13 +861,13 @@ impl WorkspaceView {
             fallback: root,
             tag,
         };
-        let asked = (pending.serial, old);
+        let (asked, asker) = ((pending.serial, old), self.win.key);
         self.shared.update(cx, |shared, _| {
             shared.resume.spawning = Some(asked);
             let written = shared.resume.tags_written.clone();
             shared
                 .daemon
-                .spawn_pane_after(request, None, purpose, written);
+                .spawn_pane_after(request, None, purpose, written, asker);
         });
     }
 
@@ -1185,7 +1190,7 @@ impl WorkspaceView {
         self.shared
             .read(cx)
             .daemon
-            .spawn_pane(request, None, purpose);
+            .spawn_pane(request, None, purpose, self.win.key);
     }
 
     /// Puts the shell of [`Self::replace_gone`] where the ended terminal is.

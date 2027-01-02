@@ -31,9 +31,10 @@ mod shows;
 mod update;
 mod windows;
 pub(crate) use shows::{ChoiceFields, ShowsChoices};
+pub(crate) use windows::Audience;
+pub use windows::WindowKey;
 #[cfg(test)]
 pub(crate) use windows::Windows;
-pub(crate) use windows::{Audience, WindowKey};
 #[cfg(test)]
 mod tests;
 

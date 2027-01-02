@@ -4555,7 +4555,9 @@ impl WorkspaceView {
             env: Vec::new(),
             size,
         };
-        shared.daemon.spawn_pane(request, title, purpose);
+        shared
+            .daemon
+            .spawn_pane(request, title, purpose, self.win.key);
     }
 
     fn action_quick_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
