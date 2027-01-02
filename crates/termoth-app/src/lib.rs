@@ -34,6 +34,7 @@ pub mod mthop_notice;
 pub mod new_terminals;
 pub mod notify;
 pub mod notify_windows;
+pub mod quote_paths;
 pub mod reduced_motion;
 pub mod runtime;
 pub mod session_memory;

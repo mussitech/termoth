@@ -8,6 +8,7 @@ mod local_files;
 mod mthop_notice;
 mod new_terminals;
 mod paste;
+mod path_drop;
 mod quota;
 mod resume;
 mod tab_keys;
@@ -9480,10 +9481,14 @@ impl Render for WorkspaceView {
                         canvas.set_active_under_find(active_under_find);
                     });
                 }
-                let canvas = render_pane_canvas(
+                let canvas = path_drop::target(
                     pane_id,
-                    panes.get(&pane_id).map(|entry| entry.canvas.clone()),
-                    &pane_theme,
+                    view.clone(),
+                    render_pane_canvas(
+                        pane_id,
+                        panes.get(&pane_id).map(|entry| entry.canvas.clone()),
+                        &pane_theme,
+                    ),
                 );
                 if !(is_focused && self.find_bar.open) {
                     return canvas;
