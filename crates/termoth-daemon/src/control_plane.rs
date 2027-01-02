@@ -151,6 +151,9 @@ struct BrokerInner {
     resolving: HashSet<ApprovalId>,
     /// Approvals a person is approving and whose non-delivery nothing has recorded yet.
     approving: HashSet<ApprovalId>,
+    /// Panes closing or gone: none of their asks may be approved any more. Kept for the run, as
+    /// an ask whose save failed stays pending, and no pane id is given out twice.
+    closing: HashSet<PaneId>,
     expired_while_resolving: HashSet<ApprovalId>,
     superseded_during_persist: HashMap<ApprovalId, String>,
     /// Refusals the shutdown has still to save: claimed, and no task is writing them.
@@ -926,6 +929,7 @@ pub(crate) enum ResolveFailure {
     InvalidRequest(&'static str),
     Cas(CasRejectReason),
     CasConflict,
+    PaneClosing,
     Store(DaemonError),
 }
 
@@ -944,6 +948,10 @@ impl ResolveFailure {
                 code: "approval_cas_conflict".to_owned(),
                 message: "approval compare-and-swap update did not match a pending record"
                     .to_owned(),
+            },
+            Self::PaneClosing => DaemonMessage::Error {
+                code: "pane_closing".to_owned(),
+                message: "the terminal of this approval is closing".to_owned(),
             },
             Self::Store(err) => DaemonMessage::Error {
                 code: "store_error".to_owned(),
@@ -1044,6 +1052,7 @@ impl ControlPlane {
                 persisting: HashSet::new(),
                 resolving: HashSet::new(),
                 approving: HashSet::new(),
+                closing: HashSet::new(),
                 expired_while_resolving: HashSet::new(),
                 superseded_during_persist: HashMap::new(),
                 to_save: Vec::new(),
@@ -1097,6 +1106,11 @@ impl ControlPlane {
         self.broker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// From now on no ask of `pane_id` is approved.
+    pub(crate) fn refuse_approvals_for(&self, pane_id: PaneId) {
+        self.lock_broker().closing.insert(pane_id);
     }
 
     fn lock_timeline(&self) -> MutexGuard<'_, TimelineRing> {
@@ -1778,6 +1792,7 @@ impl ControlPlane {
                 payload_sha256: [u8; 32],
             },
             CasConflict,
+            PaneClosing,
             Rejected(CasRejectReason),
         }
 
@@ -1792,6 +1807,15 @@ impl ControlPlane {
                     .state
                     .check_pending_cas(approval_id, expected_payload_sha256, now_ms)
                 {
+                    // Left pending: the close ends it, and it may still be refused.
+                    Ok(entry)
+                        if matches!(decision, ApprovalDecision::Approve)
+                            && entry
+                                .pane_id
+                                .is_some_and(|pane| inner.closing.contains(&pane)) =>
+                    {
+                        ResolveClaim::PaneClosing
+                    }
                     Ok(entry) => {
                         let has_live_waiter = inner
                             .waiters
@@ -1840,6 +1864,7 @@ impl ControlPlane {
         match claim {
             ResolveClaim::Rejected(reason) => Err(ResolveFailure::Cas(reason)),
             ResolveClaim::CasConflict => Err(ResolveFailure::CasConflict),
+            ResolveClaim::PaneClosing => Err(ResolveFailure::PaneClosing),
             ResolveClaim::ClaimedExpired { payload_sha256 } => {
                 let mut resolving_guard = ResolvingGuard {
                     control_plane: self,
@@ -3215,6 +3240,56 @@ mod tests {
             reason: "routine check".to_owned(),
             timeout_ms: 30_000,
         }
+    }
+
+    #[tokio::test]
+    async fn an_ask_of_a_closing_pane_is_not_approved() -> Result<(), Box<dyn Error>> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let store = StoreHandle::open(&StoreConfig::InMemory)?;
+        let redactor = Arc::new(Redactor::new()?);
+        let control_plane = Arc::new(ControlPlane::new(store, redactor, None, Vec::new())?);
+        let (_disconnect, disconnect_rx) = watch::channel(false);
+        let permit = control_plane.try_acquire_pending_slot()?;
+        let submitter = Arc::clone(&control_plane);
+        let submit = tokio::spawn(async move {
+            let request = SubmitApprovalRequest {
+                pane_id: Some(PaneId(3)),
+                ..status_request()
+            };
+            submitter
+                .submit_approval(request, disconnect_rx, permit, None, None, |_| false)
+                .await
+        });
+        let deadline = Instant::now() + LIMIT;
+        let approval_id = loop {
+            if let Some(id) = control_plane.lock_broker().waiters.keys().next().copied() {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "the submission never waited");
+            tokio::task::yield_now().await;
+        };
+
+        control_plane.refuse_approvals_for(PaneId(3));
+        let approved = control_plane
+            .resolve_approval(approval_id, [7; 32], ApprovalDecision::Approve, None)
+            .await;
+        assert!(matches!(approved, Err(ResolveFailure::PaneClosing)));
+        assert!(
+            control_plane
+                .lock_broker()
+                .waiters
+                .contains_key(&approval_id)
+        );
+
+        control_plane
+            .supersede_for_pane(PaneId(3), "pane closed")
+            .await;
+        let reply = submit.await?;
+        let DaemonMessage::ApprovalSubmissionOutcome { outcome, .. } = reply else {
+            return Err(format!("unexpected reply: {reply:?}").into());
+        };
+        assert_eq!(outcome, ApprovalOutcome::Denied);
+        Ok(())
     }
 
     /// A refusal committed after the requester's wait ended and before it gives up: a running

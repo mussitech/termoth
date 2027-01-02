@@ -486,8 +486,16 @@ impl PaneHandle {
             .map_err(|_| DaemonError::PaneNotFound(self.pane_id))?
     }
 
-    pub(crate) fn frame_ack(&self, client_id: ClientId, seq: u64) {
-        let _ = self.cmd_tx.try_send(PaneCmd::FrameAck { client_id, seq });
+    /// Waits for room in the queue: no frame follows one that was never acknowledged, so a lost
+    /// acknowledgement would freeze this client's screen until it attaches again.
+    pub(crate) async fn frame_ack(&self, client_id: ClientId, seq: u64) {
+        let mut closing = self.closing_rx.clone();
+        // As in `mouse`: a closing actor takes nothing for seconds.
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => {}
+            _ = self.cmd_tx.send(PaneCmd::FrameAck { client_id, seq }) => {}
+        }
     }
 
     /// Never waits: a scroll joins those `client_id` still has on the way.
@@ -1170,31 +1178,61 @@ impl PaneActor {
         }
 
         let now_ms = now_unix_u64();
+        // Asked once and with no lock held: `agent_states` waits for this one.
+        let foreground_group = self.pty.foreground_group();
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(effects, std::time::Instant::now(), now_ms, || {
-                self.pty.foreground_group()
-            });
+            .observe(effects, std::time::Instant::now(), now_ms, foreground_group);
+        let before = (
+            self.title.clone(),
+            self.cwd.clone(),
+            self.status,
+            self.last_exit_code,
+        );
         let mut state = PaneEffectState {
             title: &mut self.title,
             cwd: &mut self.cwd,
             status: &mut self.status,
             last_exit_code: &mut self.last_exit_code,
         };
-        let outcome = process_vt_effects_to_store(
+        let mut outcome = process_vt_effects_to_store(
             self.pane_id,
             effects,
             &self.redactor,
             &self.store,
             &mut state,
         );
-        self.turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pane_status(self.status == PaneStatus::NeedsYou, now_ms, || {
-                self.pty.foreground_group()
-            });
+        let waits = {
+            let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            turn.pane_status(
+                self.status == PaneStatus::NeedsYou,
+                now_ms,
+                foreground_group,
+            );
+            turn.wait_since().is_some()
+        };
+        // A report sets the status by itself alone, while another in the pane may still wait. A
+        // shell mark that came later still stands.
+        let reported_last = effects.iter().rev().find_map(|effect| match effect {
+            VtEffect::ProgramStatus { .. } => Some(true),
+            VtEffect::SemanticPrompt { .. } => Some(false),
+            _ => None,
+        });
+        if waits
+            && reported_last == Some(true)
+            && !matches!(
+                self.status,
+                PaneStatus::NeedsYou | PaneStatus::Exited { .. }
+            )
+        {
+            self.status = PaneStatus::NeedsYou;
+        }
+        // Against the pane as it was: a status that left and came back is no change.
+        outcome.metadata_changed = before.0 != self.title
+            || before.1 != self.cwd
+            || before.2 != self.status
+            || before.3 != self.last_exit_code;
 
         for reply_bytes in outcome.write_pty_replies {
             if let Some(input) = &self.input
