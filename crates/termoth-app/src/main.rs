@@ -190,10 +190,14 @@ fn activate_when_asked(requests: async_channel::Receiver<ActivateRequest>, cx: &
     cx.spawn(async move |cx| {
         let mut raised: Option<Instant> = None;
         while let Ok(reply) = requests.recv().await {
-            // Repeated starts must not keep pulling the window over what the person does.
-            let raise = raised.is_none_or(|at| at.elapsed() >= RAISE_INTERVAL);
-            let stays = cx.update(|cx| activate_app(raise, cx));
-            if stays && raise {
+            // Repeated starts must not keep pulling the window over what the person does: one
+            // asked too soon waits, well within the limit for its answer.
+            if let Some(at) = raised {
+                let wait = RAISE_INTERVAL.saturating_sub(at.elapsed());
+                cx.background_executor().timer(wait).await;
+            }
+            let stays = cx.update(activate_app);
+            if stays {
                 raised = Some(Instant::now());
             }
             // A start that gave up waiting is not there to hear it.

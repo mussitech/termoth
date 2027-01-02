@@ -13,16 +13,16 @@ pub fn workspace_window(cx: &App) -> Option<WindowHandle<WorkspaceView>> {
         .find_map(|window| window.downcast::<WorkspaceView>())
 }
 
-/// Answers another start: `true` when this app stays, its window put in front if `raise`.
+/// Answers another start: `true` when this app stays, its window put in front.
 /// `false` when there is none to show or a quit goes on, so that the other start waits for this
 /// process to end and takes its place.
-pub fn activate_app(raise: bool, cx: &mut App) -> bool {
+pub fn activate_app(cx: &mut App) -> bool {
     // A new window, when another start is to ask for one, is opened here.
     workspace_window(cx).is_some_and(|window| {
         window
             .update(cx, |view, window, cx| {
-                let stays = !view.leaving && !view.is_quit_under_way();
-                if stays && raise {
+                let stays = !view.shared.leaving && !view.is_quit_under_way();
+                if stays {
                     bring_forward(window, cx);
                 }
                 stays
