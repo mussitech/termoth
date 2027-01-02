@@ -14,7 +14,7 @@ use super::{
     ASKS_HUB_REORDER_ACTION_GUARD, DaemonConnectionState, NOT_CONNECTED_NOTICE, PendingResume,
     WorkspaceView, scroll_by_key, unix_now_ms,
 };
-use crate::chrome::agent_view::{PeerCursorView, PeerLink, offers_account_resume};
+use crate::chrome::agents::{PeerCursorView, PeerLink, offers_account_resume};
 use crate::chrome::quota::{
     QuotaAnswer, QuotaFocus, QuotaSheetActions, QuotaSheetView, ResumeChoice,
     accounts_to_resume_on, group_accounts, render_quota_sheet,

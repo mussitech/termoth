@@ -17,7 +17,7 @@ use crate::chrome::split_view::{EmptyDragGhost, divider_handle};
 use crate::chrome::{UiCallback, UiCallback2};
 
 /// Width of the Agent View roster column until it is resized.
-pub const AGENT_ROSTER_WIDTH_PX: f32 = 268.0;
+pub const AGENT_ROSTER_WIDTH_PX: f32 = 236.0;
 
 /// Width of the border line each resizable panel draws on its right edge.
 const BORDER_WIDTH: f32 = 1.0;

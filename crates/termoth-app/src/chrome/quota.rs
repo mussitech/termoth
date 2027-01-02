@@ -12,7 +12,7 @@ use gpui::{
 use termoth_protocol::{CodingAgent, MthopQuotaEntry, MthopQuotaWindow, MthopResumeRequest};
 use termoth_ui::TermothTheme;
 
-use crate::chrome::agent_view::PeerCursorView;
+use crate::chrome::agents::PeerCursorView;
 use crate::chrome::asks_hub::format_age;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{

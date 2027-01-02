@@ -1,6 +1,6 @@
 pub mod accordion;
 pub mod agent_header;
-pub mod agent_view;
+pub mod agents;
 pub mod ask_decision;
 pub mod ask_dismiss;
 pub mod asks_hub;
