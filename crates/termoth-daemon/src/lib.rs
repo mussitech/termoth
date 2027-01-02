@@ -83,6 +83,7 @@ pub use pane_start::{PANE_START_LATE, PANE_START_LIMIT, PANE_START_STUCK};
 pub use server::DaemonServer;
 pub use store_worker::StoreHandle;
 pub use sys::{Volume, volumes};
+pub use termoth_pty::{PANE_ID_ENV, PANE_INSTANCE_ENV};
 pub use transport::{
     IpcEndpoint, IpcListener, IpcStream, connect_endpoint, default_ipc_endpoint, read_framed,
     write_framed,

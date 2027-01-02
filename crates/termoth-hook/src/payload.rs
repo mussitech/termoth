@@ -1166,8 +1166,21 @@ fn prepare_reading(
     let mut omissions = std::mem::take(&mut extracted.omissions);
     let agent_kind =
         redact_sanitize_and_bound_line(agent.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
-    let hook_event =
-        redact_sanitize_and_bound_line(event.as_str(), redactor, MAX_PROTOCOL_TAG_BYTES);
+    // Input in the pane settles a Claude `PermissionRequest`, so it is called that only when the
+    // agent's own payload does: `--event` or a missing name must not make another ask into one.
+    let unconfirmed = agent == HookAgent::Claude
+        && event == HookEventKind::PermissionRequest
+        && extracted
+            .json_event_name
+            .as_deref()
+            .map(HookEventKind::parse)
+            != Some(HookEventKind::PermissionRequest);
+    let event_name = if unconfirmed {
+        "Unconfirmed"
+    } else {
+        event.as_str()
+    };
+    let hook_event = redact_sanitize_and_bound_line(event_name, redactor, MAX_PROTOCOL_TAG_BYTES);
     let dropped_too = summary_dropped.filter(|name| command_dropped != Some(*name));
     for name in command_dropped.into_iter().chain(dropped_too) {
         omissions.hide(name);

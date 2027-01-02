@@ -286,9 +286,17 @@ impl fmt::Debug for PtyConfig {
     }
 }
 
-/// Inherited nested coding-agent and launcher session environment variables stripped by default
+/// Names the Termoth pane a process runs in; an agent hook reads it to say which pane asks.
+pub const PANE_ID_ENV: &str = "TERMOTH_PANE_ID";
+
+/// Names the daemon that pane is of, as pane ids start over with each one.
+pub const PANE_INSTANCE_ENV: &str = "TERMOTH_PANE_INSTANCE";
+
+/// Inherited nested coding-agent, launcher and pane environment variables stripped by default
 /// when spawning a fresh PTY shell (before explicit [`PtyConfig::env`] overrides are applied).
 pub const INHERITED_AGENT_SESSION_ENV_VARS: &[&str] = &[
+    PANE_ID_ENV,
+    PANE_INSTANCE_ENV,
     "MTHOP_SESSION",
     "MTHOP_LAUNCHER",
     "ANTIGRAVITY_CONVERSATION_ID",

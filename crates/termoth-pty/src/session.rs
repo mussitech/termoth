@@ -9,7 +9,7 @@ use crate::sys::linux_writer::{LinuxPtyWriter, WriterGate};
 #[cfg(unix)]
 use crate::sys::unix_reader::{UnixPtyReader, UnixReaderWakeup};
 #[cfg(windows)]
-use crate::sys::win::WindowsJobObject;
+use crate::sys::win::{ProcessExit, WindowsJobObject};
 #[cfg(not(unix))]
 use crate::types::is_scrubbed_nested_agent_env_key;
 #[cfg(unix)]
@@ -811,6 +811,8 @@ impl PtySession {
         let job = child
             .as_raw_handle()
             .and_then(WindowsJobObject::create_and_assign);
+        #[cfg(windows)]
+        let child_exit = ProcessExit::of(&*child);
 
         let queue = Arc::new(BoundedOutputQueue::new(
             config.high_water_bytes,
@@ -856,6 +858,10 @@ impl PtySession {
             Ok(handle) => {
                 *lock_unpoisoned(&shared.reader_handle) = Some(handle);
                 shared.set_state(PtyState::Running);
+                #[cfg(windows)]
+                if let Err(err) = child_exit.and_then(|exit| end_output_at_exit(exit, &shared)) {
+                    tracing::warn!(error = %err, "the end of a shell will not be noticed");
+                }
                 Ok(Self { shared })
             }
             Err(err) => {
@@ -1200,6 +1206,28 @@ fn is_eof_io_error(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
     )
+}
+
+/// Gives Windows the end of output that a Unix PTY has when its child ends. The pseudo console
+/// outlives its programs and keeps the output pipe open until it is closed; closing it lets the
+/// reader take what is left and then reach EOF.
+#[cfg(windows)]
+fn end_output_at_exit(exit: ProcessExit, shared: &Arc<SessionShared>) -> io::Result<()> {
+    let shared = Arc::clone(shared);
+    thread::Builder::new()
+        .name("termoth-pty-exit".to_owned())
+        .spawn(move || {
+            if !exit.wait() || shared.close_started.load(Ordering::Acquire) {
+                return;
+            }
+            // In the order of `close_with_grace`, and with no lock held: closing the console can
+            // block until the reader has drained it.
+            let job = lock_unpoisoned(&shared.job).take();
+            drop(job);
+            let master = lock_unpoisoned(&shared.master).take();
+            drop(master);
+        })
+        .map(drop)
 }
 
 #[cfg(windows)]

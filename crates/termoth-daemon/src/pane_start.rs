@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use termoth_pty::{PtyConfig, PtyError, PtySession, default_working_dir};
+use termoth_protocol::PaneId;
+use termoth_pty::{
+    PANE_ID_ENV, PANE_INSTANCE_ENV, PtyConfig, PtyError, PtySession, default_working_dir,
+};
 use tokio::runtime::Handle;
 
 use crate::DaemonError;
@@ -67,6 +70,7 @@ pub(crate) struct PaneStarts {
     offload: Offload,
     start: Arc<Start>,
     seed: RandomState,
+    instance_id: u64,
 }
 
 impl Default for PaneStarts {
@@ -75,21 +79,32 @@ impl Default for PaneStarts {
             offload: Offload::new("termoth-pane-start", MAX_PANE_STARTS, PANE_START_WAIT),
             start: Arc::new(PtySession::spawn),
             seed: RandomState::new(),
+            instance_id: 0,
         }
     }
 }
 
 impl PaneStarts {
+    /// For the daemon whose `DaemonInfo` reports `instance_id`.
+    pub(crate) fn for_daemon(instance_id: u64) -> Self {
+        Self {
+            instance_id,
+            ..Self::default()
+        }
+    }
+
     /// Waits for every start that is not late, one being closed included.
     pub(crate) async fn settled(&self) {
         self.offload.settled().await;
     }
 
     /// The started session, and the directory it started in: the configured one, else, if
-    /// `report_default_dir`, the default one where that can be told.
+    /// `report_default_dir`, the default one where that can be told. The process is told it runs
+    /// in `pane_id`, whatever `config` or the daemon's own environment says.
     pub(crate) async fn start(
         &self,
-        config: PtyConfig,
+        mut config: PtyConfig,
+        pane_id: PaneId,
         report_default_dir: bool,
     ) -> Result<(PtySession, Option<PathBuf>), DaemonError> {
         // Only a start with the same program and environment in the same directory is taken to
@@ -101,6 +116,12 @@ impl PaneStarts {
                 .hash_one((&config.program, &config.env))
                 .to_string(),
         );
+        // After the key, which the id of each new pane would otherwise change. The last of a
+        // repeated name wins.
+        config.env.extend([
+            (PANE_ID_ENV.to_owned(), pane_id.0.to_string()),
+            (PANE_INSTANCE_ENV.to_owned(), self.instance_id.to_string()),
+        ]);
         let start = Arc::clone(&self.start);
         let (started, dir) = self
             .offload
@@ -168,27 +189,33 @@ mod tests {
         starts.offload.wait = LIMIT;
         starts.offload.max = 1;
         {
-            let mut on_time = std::pin::pin!(starts.start(config(Some("stalled")), false));
+            let mut on_time =
+                std::pin::pin!(starts.start(config(Some("stalled")), PaneId(1), false));
             tokio::select! {
                 biased;
                 _ = &mut on_time => {}
-                other = starts.start(config(None), false) => assert!(other.is_ok()),
+                other = starts.start(config(None), PaneId(2), false) => assert!(other.is_ok()),
             }
         }
         starts.offload.max = MAX_PANE_STARTS;
 
         starts.offload.wait = Duration::ZERO;
-        let stalled = starts.start(config(Some("stalled")), false).await;
+        let stalled = starts
+            .start(config(Some("stalled")), PaneId(3), false)
+            .await;
         assert!(matches!(stalled, Err(DaemonError::LimitExceeded(_))));
-        // The same start is not run again; the one below, which differs, is.
-        let again = starts.start(config(Some("stalled")), false).await;
+        // The same start is not run again, for another pane either; the one below, which differs,
+        // is.
+        let again = starts
+            .start(config(Some("stalled")), PaneId(4), false)
+            .await;
         assert!(matches!(
             again,
             Err(DaemonError::LimitExceeded(PANE_START_STUCK))
         ));
 
         starts.offload.wait = LIMIT;
-        assert!(starts.start(config(None), false).await.is_ok());
+        assert!(starts.start(config(None), PaneId(5), false).await.is_ok());
 
         drop(release);
         let mut running = starts.offload.running.subscribe();
