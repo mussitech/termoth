@@ -579,8 +579,6 @@ impl ControlPlaneState {
         self.bump_generation();
     }
 
-    /// Applies a timeline snapshot, retaining the newest [`MAX_TIMELINE_EVENTS`] entries with
-    /// bounded string lengths.
     /// Takes a timeline only if it was listed for the terminal the held one is for.
     pub(crate) fn apply_timeline_for(
         &mut self,
@@ -594,6 +592,8 @@ impl ControlPlaneState {
         wanted
     }
 
+    /// Applies a timeline snapshot, retaining the newest [`MAX_TIMELINE_EVENTS`] entries with
+    /// bounded string lengths.
     fn apply_timeline(&mut self, mut events: Vec<TimelineEventSummary>) {
         if events.len() > MAX_TIMELINE_EVENTS {
             let excess = events.len() - MAX_TIMELINE_EVENTS;
@@ -906,8 +906,7 @@ impl ControlPlaneState {
     /// Prunes pane-scoped `HookApproval` asks, optimistic entries and in-flight resolution
     /// locks targeting `pane_id` when a pane closes or restarts,
     /// tombstoning pruned approval IDs so an in-flight pre-close snapshot cannot flash them back.
-    /// Takes a closed or restarted terminal's asks, and the timeline of it alone. Returns
-    /// whether the whole timeline is to be listed again.
+    /// A timeline of that pane alone goes too: returns whether the whole one is to be listed again.
     pub(crate) fn on_pane_closed(&mut self, pane_id: PaneId) -> bool {
         let mut removed_approvals: BTreeSet<ApprovalId> = BTreeSet::new();
         self.pending_asks.retain(|ask| {

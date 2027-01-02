@@ -3,6 +3,7 @@ mod app_activate;
 mod app_link;
 mod app_quit;
 mod close_stake;
+mod daemon_pump;
 mod daemon_settings;
 mod deny_field;
 mod dismiss;
@@ -34,8 +35,7 @@ mod window_effects;
 mod window_state;
 mod workspace_close;
 
-use std::cell::{Cell, RefCell};
-use std::collections::hash_map::Entry;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -71,19 +71,18 @@ use termoth_ui::{
 };
 
 use self::agent_bar::AgentBar;
+pub(crate) use self::daemon_pump::{WindowAddress, pump_daemon_events};
 use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
 use self::notices::{DaemonNotice, FooterNotices};
-use self::notifications::Notifications;
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
-use self::resume::{ResumeState, ResumeView};
+use self::resume::ResumeView;
 use self::settings_screen::SettingsScreen;
-use self::shared_state::SharedState;
+pub(crate) use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
-use self::window_effects::WindowEffect;
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
 use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _, WindowKey};
@@ -148,23 +147,20 @@ use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
     RenameTarget, SanitizedGitSummary, aggregate_cursor_state, bounded_utf8_prefix,
-    chrome_hairline, collapse_home_prefix, current_home_dir, format_display_path,
-    format_primary_shortcut, is_disallowed_ui_char, pane_status_to_cursor_state,
-    resolve_inline_rename_seed, sanitize_display_text_opt, tab_shortcut_hint, ui_body_font,
-    ui_label_font,
+    chrome_hairline, collapse_home_prefix, format_display_path, format_primary_shortcut,
+    is_disallowed_ui_char, pane_status_to_cursor_state, resolve_inline_rename_seed,
+    tab_shortcut_hint, ui_body_font, ui_label_font,
 };
 use crate::control_plane_state::{
-    ControlPlaneState, ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
+    ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
     MAX_DENY_REASON_DRAFT_BYTES, SurfaceMode, agent_question_parties, is_ask_resolvable, same_run,
 };
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{GitBridge, GitSnapshotCache, format_head_ref, is_broken_worktree};
 use crate::monitor_bridge::{MonitorBridge, MonitorState};
-use crate::mthop_notice::QuestionNotices;
 use crate::runtime::{
-    DAEMON_VERSION_UNKNOWN, DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent,
-    RESTART_DAEMON_FAILED, ResumedPane, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
-    TokioRuntimeGlobal,
+    DAEMON_VERSION_UNKNOWN, DaemonBuild, DaemonStamp, RESTART_DAEMON_FAILED, ResumedPane,
+    SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
@@ -188,7 +184,6 @@ const ATTACH_WITHOUT_RESIZE: TerminalSize = TerminalSize {
     pixel_width: 0,
     pixel_height: 0,
 };
-const MAX_DAEMON_EVENT_BATCH: usize = 32;
 /// The first line of an agent's question, as a peer row tooltip shows it.
 const MAX_QUESTION_LINE_BYTES: usize = 120;
 const PID_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -505,16 +500,14 @@ pub struct WorkspaceView {
     ui_state_saver: Option<Rc<UiStateSaver>>,
     redactor: Option<Rc<Redactor>>,
     ids: Rc<Ids>,
-    shared: SharedState,
+    shared: Entity<SharedState>,
     win: WindowState,
 }
 
 impl fmt::Debug for WorkspaceView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkspaceView")
-            .field("daemon_state", &self.shared.daemon_state)
-            .field("daemon_embedded", &self.shared.daemon_embedded)
-            .field("control_plane", &self.shared.control_plane)
+            .field("shared", &self.shared)
             .field(
                 "agent_view_expanded_ask_id_len",
                 &self
@@ -537,7 +530,6 @@ impl fmt::Debug for WorkspaceView {
                 "expanded_timeline_events_count",
                 &self.win.expanded_timeline_events.len(),
             )
-            .field("pane_count", &self.shared.panes.len())
             .field("sidebar_open", &self.win.sidebar_open)
             .field("was_fullscreen", &self.win.was_fullscreen)
             .field("palette_open", &self.win.palette.open)
@@ -558,9 +550,8 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
-    /// Initializes the workspace shell, loads persisted UI state, connects or starts `termothd`,
-    /// launches `GitBridge` and `MonitorBridge`, and pumps bounded `async_channel` streams on
-    /// GPUI's foreground executor.
+    /// Makes a window of the process's [`AppModel`]; the first one also starts the model, and
+    /// with it the connection to `termothd`.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -575,7 +566,7 @@ impl WorkspaceView {
                     .win
                     .workspace
                     .active_pane()
-                    .is_some_and(|id| this.shared.panes.contains_key(&id))
+                    .is_some_and(|id| this.shared.read(cx).panes.contains_key(&id))
             {
                 this.focus_active_canvas(window, cx);
             }
@@ -591,9 +582,9 @@ impl WorkspaceView {
                 .release_may_be_lost(Instant::now());
             this.win.decision_key.release_may_be_lost(Instant::now());
             this.refresh_notification_choice(cx);
-            this.shared
-                .notifications
-                .set_front(window.is_window_active());
+            this.shared.update(cx, |shared, _| {
+                shared.notifications.set_front(window.is_window_active())
+            });
             if window.is_window_active() {
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
@@ -602,19 +593,19 @@ impl WorkspaceView {
             } else {
                 this.end_panel_drag(window, cx);
             }
-            this.unsee_mthop_notice(window);
+            this.unsee_mthop_notice(window, cx);
             cx.notify();
         });
 
         // Runs on every change, drawn or not, so the exact command goes as soon as its card does.
         let exact_view_sub = cx.observe_self(|this, cx| {
-            this.sync_exact_command();
+            this.sync_exact_command(cx);
             this.publish_choices(cx);
         });
 
         // Quitting does not always drop the view, so the saver is finished here too.
         let app_quit_sub = cx.on_app_quit(|this, cx| {
-            this.save_before_quit();
+            this.save_before_quit(cx);
             let taken_back = this.take_back_notifications(cx);
             async move {
                 for dismissed in taken_back {
@@ -627,7 +618,7 @@ impl WorkspaceView {
             this.app
                 .model
                 .update(cx, |model, _| model.close_window(this.win.key));
-            this.save_before_quit();
+            this.save_before_quit(cx);
             for dismissed in this.take_back_notifications(cx) {
                 dismissed.detach();
             }
@@ -642,76 +633,37 @@ impl WorkspaceView {
         let model = AppModel::shared(cx);
         cx.subscribe(&model, Self::on_model_event).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        let key = model.update(cx, |model, _| model.open_window());
+        let address = WindowAddress {
+            handle: window.window_handle(),
+            view: cx.weak_entity(),
+        };
+        let (key, shared) = model.update(cx, |model, cx| {
+            (model.open_window(address), model.shared_state(cx))
+        });
         let app = model.read(cx);
         let (git, git_snapshots) = (app.git(), app.git_snapshots());
         let (monitor, monitor_state) = (app.monitor(), app.monitor_state());
-        let (persisted_ui, ui_state_saver, choices, redactor, ids, settings_link) = {
-            (
-                app.opened().clone(),
-                app.saver(),
-                app.choices().clone(),
-                app.redactor(),
-                app.ids(),
-                app.settings_link(),
-            )
-        };
+        let (ui_state_saver, choices) = (app.saver(), app.choices().clone());
+        let (redactor, ids) = (app.redactor(), app.ids());
 
-        let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
-        let (daemon, daemon_rx) = DaemonBridge::start_with(rt_handle, settings_link);
-
-        let home_dir = current_home_dir();
-        let process_cwd = std::env::current_dir().ok();
-        let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
         let reduced_motion = Motion::new(choices.reduced_motion, cx);
-
-        if let Some(git) = git.as_ref() {
-            git.watch_dir(default_cwd.clone());
-        }
-
-        let daemon_pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-            // Kept from batch to batch, so that a frame of output allocates nothing for it.
-            let mut effects = Vec::new();
-            while let Ok(first) = daemon_rx.recv().await {
-                let mut batch = Vec::with_capacity(MAX_DAEMON_EVENT_BATCH);
-                batch.push(first);
-                while batch.len() < MAX_DAEMON_EVENT_BATCH {
-                    match daemon_rx.try_recv() {
-                        Ok(ev) => batch.push(ev),
-                        Err(_) => break,
-                    }
-                }
-                let updated = cx.update(|window, app| {
-                    let Some(entity) = this.upgrade() else {
-                        return false;
-                    };
-                    entity.update(app, |view, cx| {
-                        for ev in batch {
-                            view.watch_awaited_dialog(|view| {
-                                view.take_daemon_event(ev, &mut effects, window, cx)
-                            });
-                        }
-                    });
-                    true
-                });
-                if !matches!(updated, Ok(true)) {
-                    break;
-                }
-            }
-        });
 
         let pid_poll_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor().timer(PID_POLL_INTERVAL).await;
                 let keep_alive = this.update(cx, |view, cx| {
                     view.refresh_notification_choice(cx);
-                    view.shared.notifications.hold_front();
+                    view.shared
+                        .update(cx, |shared, _| shared.notifications.hold_front());
                     view.sync_notifications(cx);
                     view.retry_unsaved_settings(cx);
-                    if matches!(view.shared.daemon_state, DaemonConnectionState::Connected) {
-                        view.shared.daemon.list_pane_pids();
-                        if view.shared.agent_bar.panes.any() {
-                            view.shared.daemon.read_agent_reports();
+                    if matches!(
+                        view.shared.read(cx).daemon_state,
+                        DaemonConnectionState::Connected
+                    ) {
+                        view.shared.read(cx).daemon.list_pane_pids();
+                        if view.shared.read(cx).agent_bar.panes.any() {
+                            view.shared.read(cx).daemon.read_agent_reports();
                         }
                         let unsaved = view
                             .ui_state_saver
@@ -719,8 +671,11 @@ impl WorkspaceView {
                             .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
                         let hidden = view.win.resume.is_hidden();
-                        if view.shared.resume.poll_is_due(hidden) {
-                            view.shared.daemon.list_mthop_peers();
+                        if view
+                            .shared
+                            .update(cx, |shared, _| shared.resume.poll_is_due(hidden))
+                        {
+                            view.shared.read(cx).daemon.list_mthop_peers();
                         }
                     }
                 });
@@ -732,50 +687,14 @@ impl WorkspaceView {
 
         let mut view = Self {
             app: AppLink::new(model, choices.clone()),
-            git: git.clone(),
+            git,
             git_snapshots,
-            monitor: monitor.clone(),
+            monitor,
             monitor_state,
             ui_state_saver,
-            redactor: redactor.clone(),
+            redactor,
             ids,
-            shared: SharedState {
-                redactor,
-                git,
-                monitor,
-                panes: HashMap::new(),
-                daemon,
-                daemon_state: DaemonConnectionState::Connecting,
-                daemon_embedded: false,
-                daemon_error: None,
-                daemon_build: DaemonBuild::Current,
-                layout_daemon: persisted_ui.daemon_stamp(),
-                hold_spawn_save: false,
-                hold_autosave: Cell::new(false),
-                control_plane: ControlPlaneState::default(),
-                truncated_ask_ids: HashSet::new(),
-                question_texts: HashMap::new(),
-                mthop_questions: QuestionNotices::default(),
-                pane_pids: (None, Vec::new()),
-                peer_resume: None,
-                quota: quota::QuotaState::default(),
-                resume_unheard: false,
-                dismiss: dismiss::DismissRequests::default(),
-                forgetting: None,
-                waiting_seen_ms: HashMap::new(),
-                agent_bar: AgentBar::default(),
-                leaving: false,
-                notifications: Notifications::new(),
-                persisted_ui,
-                persisted_hydrated: false,
-                default_cwd,
-                home_dir,
-                last_reported_sizes: HashMap::new(),
-                _app_quit_sub: app_quit_sub,
-                _daemon_pump: daemon_pump,
-                resume: ResumeState::default(),
-                _pid_poll_task: pid_poll_task,
-            },
+            shared,
             win: WindowState {
                 key,
                 focus_handle,
@@ -860,43 +779,47 @@ impl WorkspaceView {
                 _focus_lost_sub: focus_lost_sub,
                 _window_activation_sub: window_activation_sub,
                 _exact_view_sub: exact_view_sub,
+                _app_quit_sub: app_quit_sub,
+                _pid_poll_task: pid_poll_task,
             },
         };
         view.join_model(cx);
         view
     }
 
-    fn layout_snapshot(&self) -> Option<PersistedUiState> {
+    fn layout_snapshot(&self, cx: &App) -> Option<PersistedUiState> {
+        let shared = self.shared.read(cx);
         let redactor = self.redactor.as_deref()?;
         let mut snapshot = PersistedUiState::capture(&self.win.workspace, Some(redactor));
-        snapshot.set_daemon_stamp(self.shared.layout_daemon);
-        snapshot.keep_choices_of(&self.shared.persisted_ui);
-        self.write_sessions(&mut snapshot);
+        snapshot.set_daemon_stamp(shared.layout_daemon);
+        snapshot.keep_choices_of(&shared.persisted_ui);
+        self.write_sessions(&mut snapshot, cx);
         Some(snapshot)
     }
 
     /// An empty layout still waiting for its panes must not replace the saved one.
-    fn layout_pending(&self) -> bool {
-        !self.shared.persisted_hydrated && self.win.workspace.projects().is_empty()
+    fn layout_pending(&self, cx: &App) -> bool {
+        !self.shared.read(cx).persisted_hydrated && self.win.workspace.projects().is_empty()
     }
 
     /// Saves a change nobody made by hand.
-    fn autosave_layout(&self) {
-        if !self.shared.hold_autosave.get() {
-            self.schedule_ui_state_save();
+    fn autosave_layout(&self, cx: &App) {
+        if !self.shared.read(cx).hold_autosave.get() {
+            self.schedule_ui_state_save(cx);
         }
     }
 
     /// Saves a change the person made.
-    fn schedule_ui_state_save(&self) {
-        self.shared.hold_autosave.set(false);
+    fn schedule_ui_state_save(&self, cx: &App) {
+        let shared = self.shared.read(cx);
+        shared.hold_autosave.set(false);
         let Some(saver) = self.ui_state_saver.as_deref() else {
             return;
         };
-        if self.layout_pending() || self.shared.resume.hold_save() {
+        if self.layout_pending(cx) || shared.resume.hold_save() {
             return;
         }
-        if let Some(snapshot) = self.layout_snapshot() {
+        if let Some(snapshot) = self.layout_snapshot(cx) {
             saver.schedule(snapshot);
         }
     }
@@ -908,12 +831,9 @@ impl WorkspaceView {
             .is_none_or(|saver| !saver.save_choice(choice, value))
     }
 
-    fn sanitize(&self, raw: &str) -> String {
-        sanitize_display_text_opt(self.redactor.as_deref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
-    }
-
-    fn sync_control_plane_active(&self) {
+    fn sync_control_plane_active(&self, cx: &App) {
         self.shared
+            .read(cx)
             .daemon
             .set_control_plane_active(self.win.control_plane.is_control_plane_active());
     }
@@ -965,9 +885,12 @@ impl WorkspaceView {
             });
     }
 
-    fn reconcile_agent_composer_target(&mut self) {
+    fn reconcile_agent_composer_target(&mut self, cx: &App) {
         // Nothing can be sent until a daemon answers, which decides where the draft goes.
-        if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
+        if !matches!(
+            self.shared.read(cx).daemon_state,
+            DaemonConnectionState::Connected
+        ) {
             return;
         }
         let pinned = self.win.agent_composer_target;
@@ -985,7 +908,7 @@ impl WorkspaceView {
         self.win.peer_notice = None;
     }
 
-    fn leave_agent_view_surface(&mut self) {
+    fn leave_agent_view_surface(&mut self, cx: &App) {
         self.clear_agent_composer();
         self.reset_peer_list_state();
         self.win.quota.close_sheet();
@@ -996,17 +919,19 @@ impl WorkspaceView {
         if !self.is_approval_surface_visible() {
             self.win.asks_hub_action_guard_until = None;
         }
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
     }
 
-    fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId) {
-        let before = self.shared.forget_pane(pane_id);
-        self.after_pane_forgotten(pane_id, &before);
+    fn cleanup_closed_pane_control_plane(&mut self, pane_id: PaneId, cx: &mut App) {
+        let before = self
+            .shared
+            .update(cx, |shared, _| shared.forget_pane(pane_id));
+        self.after_pane_forgotten(pane_id, &before, cx);
     }
 
     /// The window's part of a terminal that is gone; `before` is the order of the blocking asks
     /// while it was there.
-    fn after_pane_forgotten(&mut self, pane_id: PaneId, before: &[String]) {
+    fn after_pane_forgotten(&mut self, pane_id: PaneId, before: &[String], cx: &App) {
         // A restarted terminal is still in the tree here, so the reconcile cannot tell.
         if self.win.agent_composer_target == Some(pane_id) {
             self.release_agent_composer_target();
@@ -1014,40 +939,42 @@ impl WorkspaceView {
         if self
             .win
             .control_plane
-            .pane_gone(&self.shared.control_plane, pane_id)
+            .pane_gone(&self.shared.read(cx).control_plane, pane_id)
         {
             self.win.expanded_timeline_events.clear();
         } else {
-            self.prune_expanded_timeline_events();
+            self.prune_expanded_timeline_events(cx);
         }
-        self.reconcile_agent_composer_target();
-        self.prune_agent_view_expanded_ask();
-        self.arm_asks_hub_action_guard_if_shifted(Some(before));
-        let _ = self.sync_asks_hub_deny_reason_editing();
+        self.reconcile_agent_composer_target(cx);
+        self.prune_agent_view_expanded_ask(cx);
+        self.arm_asks_hub_action_guard_if_shifted(Some(before), cx);
+        let _ = self.sync_asks_hub_deny_reason_editing(cx);
     }
 
-    fn sanitize_path(&self, raw: &str) -> String {
+    fn sanitize_path(&self, raw: &str, cx: &App) -> String {
         format_display_path(
             self.redactor.as_deref(),
             raw,
-            self.shared.home_dir.as_deref(),
+            self.shared.read(cx).home_dir.as_deref(),
             DEFAULT_MAX_DISPLAY_CHARS,
         )
     }
 
-    fn sanitized_tab_fallback_title(&self, path: &Path) -> String {
-        self.sanitize(&default_tab_fallback_title(
+    fn sanitized_tab_fallback_title(&self, path: &Path, cx: &App) -> String {
+        let shared = self.shared.read(cx);
+        shared.sanitize(&default_tab_fallback_title(
             path,
-            self.shared.home_dir.as_deref(),
+            shared.home_dir.as_deref(),
         ))
     }
 
-    fn sanitize_git_snapshot(&self, snapshot: &RepoSnapshot) -> SanitizedGitSummary {
-        let head_label = SharedString::from(self.sanitize(&format_head_ref(&snapshot.head_ref)));
+    fn sanitize_git_snapshot(&self, snapshot: &RepoSnapshot, cx: &App) -> SanitizedGitSummary {
+        let shared = self.shared.read(cx);
+        let head_label = SharedString::from(shared.sanitize(&format_head_ref(&snapshot.head_ref)));
         let worktree_tag = match &snapshot.worktree_kind {
             WorktreeKind::Main => None,
             WorktreeKind::Linked { name } => {
-                Some(SharedString::from(format!("wt:{}", self.sanitize(name))))
+                Some(SharedString::from(format!("wt:{}", shared.sanitize(name))))
             }
         };
         SanitizedGitSummary {
@@ -1065,11 +992,11 @@ impl WorkspaceView {
         watch_path(self.git.as_deref(), path);
     }
 
-    fn git_snapshot_for_path(&self, path: &Path) -> Option<SanitizedGitSummary> {
+    fn git_snapshot_for_path(&self, path: &Path, cx: &App) -> Option<SanitizedGitSummary> {
         self.git_snapshots
             .borrow()
             .lookup(path)
-            .map(|snap| self.sanitize_git_snapshot(snap))
+            .map(|snap| self.sanitize_git_snapshot(snap, cx))
     }
 
     fn has_modal_or_inline_focus(&self) -> bool {
@@ -1128,6 +1055,11 @@ impl WorkspaceView {
     fn watch_awaited_dialog(&mut self, change: impl FnOnce(&mut Self)) {
         let awaited = self.awaits_answer();
         change(self);
+        self.note_dialog_gone(awaited);
+    }
+
+    /// The other half of [`Self::watch_awaited_dialog`], with what was `awaited` before.
+    fn note_dialog_gone(&mut self, awaited: bool) {
         if awaited && self.win.workspace_close.is_none() && !self.win.quota.sheet_open() {
             self.win.enter_repeat_guard.closed_on_answer(Instant::now());
         }
@@ -1136,7 +1068,7 @@ impl WorkspaceView {
     fn focus_active_canvas(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane_id) = self.win.workspace.active_pane()
             && self.win.keyless_pane != Some(pane_id)
-            && let Some(entry) = self.shared.panes.get(&pane_id)
+            && let Some(entry) = self.shared.read(cx).panes.get(&pane_id)
         {
             let handle = entry.canvas.read(cx).focus_handle();
             window.focus(&handle, cx);
@@ -1179,25 +1111,25 @@ impl WorkspaceView {
                 self.win.asks_hub_action_guard_until = None;
             }
         }
-        self.release_hook_inspector();
-        self.sync_control_plane_active();
+        self.release_hook_inspector(cx);
+        self.sync_control_plane_active(cx);
     }
 
-    fn pane_badge(&self, pane_id: PaneId) -> SessionBadgeKind {
-        let entry = self.shared.panes.get(&pane_id);
+    fn pane_badge(&self, pane_id: PaneId, cx: &App) -> SessionBadgeKind {
+        let entry = self.shared.read(cx).panes.get(&pane_id);
         let osc_title = entry.and_then(|e| e.title.as_deref());
         let proc_name = self.monitor_state.foreground_process(pane_id);
         detect_session_badge(osc_title, proc_name)
     }
 
-    fn tab_badge(&self, tab: &TabState) -> SessionBadgeKind {
-        let active_badge = self.pane_badge(tab.active_pane);
+    fn tab_badge(&self, tab: &TabState, cx: &App) -> SessionBadgeKind {
+        let active_badge = self.pane_badge(tab.active_pane, cx);
         if active_badge != SessionBadgeKind::Shell {
             return active_badge;
         }
         let mut best: Option<(usize, SessionBadgeKind)> = None;
         for pane_id in tab.root.pane_ids() {
-            let badge = self.pane_badge(pane_id);
+            let badge = self.pane_badge(pane_id, cx);
             if badge == SessionBadgeKind::Shell {
                 continue;
             }
@@ -1212,79 +1144,82 @@ impl WorkspaceView {
         best.map_or(SessionBadgeKind::Shell, |(_, badge)| badge)
     }
 
-    fn pane_auto_display_title(&self, pane_id: PaneId) -> String {
-        let entry = self.shared.panes.get(&pane_id);
+    fn pane_auto_display_title(&self, pane_id: PaneId, cx: &App) -> String {
+        let shared = self.shared.read(cx);
+        let entry = shared.panes.get(&pane_id);
         let osc = entry
             .and_then(|e| e.title.as_deref())
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| shared.sanitize(raw));
         let cwd = entry
             .and_then(|e| e.cwd.as_deref())
-            .map(|raw| self.sanitize_path(raw));
+            .map(|raw| self.sanitize_path(raw, cx));
         let fallback = self
             .win
             .workspace
             .projects()
             .iter()
             .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
-            .map(|p| self.sanitized_tab_fallback_title(&p.root_path))
+            .map(|p| self.sanitized_tab_fallback_title(&p.root_path, cx))
             .unwrap_or_else(|| "Shell".to_owned());
         smart_session_title(
-            self.resumed_name(pane_id),
+            self.resumed_name(pane_id, cx),
             osc.as_deref(),
             cwd.as_deref(),
             &fallback,
         )
     }
 
-    fn pane_display_title(&self, pane_id: PaneId) -> String {
+    fn pane_display_title(&self, pane_id: PaneId, cx: &App) -> String {
         if let Some(custom) = self
             .win
             .workspace
             .pane_custom_title(pane_id)
-            .map(|raw| self.sanitize(raw))
+            .map(|raw| self.shared.read(cx).sanitize(raw))
             .filter(|s| !s.trim().is_empty())
         {
             return smart_session_title(Some(&custom), None, None, "Shell");
         }
-        self.pane_auto_display_title(pane_id)
+        self.pane_auto_display_title(pane_id, cx)
     }
 
-    fn tab_auto_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
-        let entry = self.shared.panes.get(&tab.active_pane);
+    fn tab_auto_display_title(&self, tab: &TabState, project: &ProjectState, cx: &App) -> String {
+        let shared = self.shared.read(cx);
+        let entry = shared.panes.get(&tab.active_pane);
         let osc = entry
             .and_then(|e| e.title.as_deref())
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| shared.sanitize(raw));
         let cwd = entry
             .and_then(|e| e.cwd.as_deref())
-            .map(|raw| self.sanitize_path(raw));
+            .map(|raw| self.sanitize_path(raw, cx));
         let fallback = if !tab.title.trim().is_empty() && tab.title.trim() != "/" {
-            self.sanitize(&tab.title)
+            shared.sanitize(&tab.title)
         } else {
-            self.sanitized_tab_fallback_title(&project.root_path)
+            self.sanitized_tab_fallback_title(&project.root_path, cx)
         };
         smart_session_title(
-            self.resumed_name(tab.active_pane),
+            self.resumed_name(tab.active_pane, cx),
             osc.as_deref(),
             cwd.as_deref(),
             &fallback,
         )
     }
 
-    fn tab_display_title(&self, tab: &TabState, project: &ProjectState) -> String {
+    fn tab_display_title(&self, tab: &TabState, project: &ProjectState, cx: &App) -> String {
         if let Some(custom) = tab
             .custom_title
             .as_deref()
-            .map(|raw| self.sanitize(raw))
+            .map(|raw| self.shared.read(cx).sanitize(raw))
             .filter(|s| !s.trim().is_empty())
         {
             return smart_session_title(Some(&custom), None, None, "Shell");
         }
-        self.tab_auto_display_title(tab, project)
+        self.tab_auto_display_title(tab, project, cx)
     }
 
-    fn pane_cwd_or_project(&self, pane_id: PaneId, project: &ProjectState) -> PathBuf {
+    fn pane_cwd_or_project(&self, pane_id: PaneId, project: &ProjectState, cx: &App) -> PathBuf {
         if let Some(cwd) = self
             .shared
+            .read(cx)
             .panes
             .get(&pane_id)
             .and_then(|e| e.cwd.as_deref())
@@ -1318,7 +1253,7 @@ impl WorkspaceView {
                     .projects()
                     .iter()
                     .find(|p| p.id == project_id)
-                    .map(|p| self.sanitize(&p.name))
+                    .map(|p| self.shared.read(cx).sanitize(&p.name))
                     .unwrap_or_default();
                 (current.clone(), current)
             }
@@ -1329,8 +1264,11 @@ impl WorkspaceView {
                 .iter()
                 .find_map(|project| {
                     project.tabs.iter().find(|t| t.id == tab_id).map(|tab| {
-                        let custom = tab.custom_title.as_deref().map(|raw| self.sanitize(raw));
-                        let auto_title = self.tab_auto_display_title(tab, project);
+                        let custom = tab
+                            .custom_title
+                            .as_deref()
+                            .map(|raw| self.shared.read(cx).sanitize(raw));
+                        let auto_title = self.tab_auto_display_title(tab, project, cx);
                         resolve_inline_rename_seed(custom.as_deref(), &auto_title)
                     })
                 })
@@ -1340,8 +1278,8 @@ impl WorkspaceView {
                     .win
                     .workspace
                     .pane_custom_title(pane_id)
-                    .map(|raw| self.sanitize(raw));
-                let auto_title = self.pane_auto_display_title(pane_id);
+                    .map(|raw| self.shared.read(cx).sanitize(raw));
+                let auto_title = self.pane_auto_display_title(pane_id, cx);
                 resolve_inline_rename_seed(custom.as_deref(), &auto_title)
             }
         };
@@ -1364,7 +1302,7 @@ impl WorkspaceView {
         }
         let sanitized = state
             .trimmed_draft()
-            .map(|draft| self.sanitize(&draft))
+            .map(|draft| self.shared.read(cx).sanitize(&draft))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
@@ -1387,7 +1325,7 @@ impl WorkspaceView {
                             .find(|p| p.id == project_id)
                             .map(|p| p.name.as_str());
                         if prev_name.as_deref() != next_name {
-                            self.schedule_ui_state_save();
+                            self.schedule_ui_state_save(cx);
                         }
                     }
                 }
@@ -1411,7 +1349,7 @@ impl WorkspaceView {
                         .find(|t| t.id == tab_id)
                         .and_then(|t| t.custom_title.as_deref());
                     if prev_title.as_deref() != next_title {
-                        self.schedule_ui_state_save();
+                        self.schedule_ui_state_save(cx);
                     }
                 }
             }
@@ -1424,7 +1362,7 @@ impl WorkspaceView {
                 if self.win.workspace.rename_pane(pane_id, sanitized).is_ok()
                     && prev_title.as_deref() != self.win.workspace.pane_custom_title(pane_id)
                 {
-                    self.schedule_ui_state_save();
+                    self.schedule_ui_state_save(cx);
                 }
             }
         }
@@ -1591,7 +1529,7 @@ impl WorkspaceView {
                 .toggle_project_collapsed(project_id)
                 .is_ok()
         {
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
         }
         self.forget_sidebar_clicks();
         self.win.live_drag = Some(LiveDragState {
@@ -1877,7 +1815,7 @@ impl WorkspaceView {
         if drag.mutated {
             self.evict_hidden_tab_images(window.as_deref_mut(), cx);
             self.resync_visible_kitty_images(cx);
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
         }
         if let Some(win) = window {
             self.sync_focus(win, cx);
@@ -1890,7 +1828,7 @@ impl WorkspaceView {
         };
         self.win.last_drag_end = Some(Instant::now());
         if drag.mutated {
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
             let view = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
@@ -1956,7 +1894,7 @@ impl WorkspaceView {
             {
                 let _ = self.win.workspace.select_project(fallback_pid);
             }
-            self.reconcile_agent_composer_target();
+            self.reconcile_agent_composer_target(cx);
             self.evict_hidden_tab_images(Some(window), cx);
             self.resync_visible_kitty_images(cx);
             self.sync_focus(window, cx);
@@ -2035,6 +1973,7 @@ impl WorkspaceView {
     /// one settled size after the release.
     fn hold_resizes_while_sidebar_drags(&self, cx: &mut Context<Self>) {
         self.shared
+            .read(cx)
             .daemon
             .hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -2047,6 +1986,7 @@ impl WorkspaceView {
                         view.win.panels.dragged() == Some(Panel::Sidebar) && cx.has_active_drag();
                     if held {
                         view.shared
+                            .read(cx)
                             .daemon
                             .hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
                     }
@@ -2060,9 +2000,10 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn set_sidebar_open(&mut self, open: bool) {
+    fn set_sidebar_open(&mut self, open: bool, cx: &App) {
         if self.win.sidebar_open != open {
             self.shared
+                .read(cx)
                 .daemon
                 .hold_resizes_for(SIDEBAR_TOGGLE_RESIZE_SETTLE);
             self.win.sidebar_open = open;
@@ -2080,7 +2021,7 @@ impl WorkspaceView {
         }
         // The panels move under the pointer.
         self.end_panel_drag(window, cx);
-        self.set_sidebar_open(!self.win.sidebar_open);
+        self.set_sidebar_open(!self.win.sidebar_open, cx);
         self.sync_focus(window, cx);
     }
 
@@ -2099,7 +2040,7 @@ impl WorkspaceView {
             .toggle_project_collapsed(project_id)
             .is_ok()
         {
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
         }
         self.sync_focus(window, cx);
     }
@@ -2115,7 +2056,7 @@ impl WorkspaceView {
         self.blur_agent_composer();
         let prev_pane = self.win.workspace.active_pane();
         let _ = self.win.workspace.select_project(project_id);
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
@@ -2224,8 +2165,11 @@ impl WorkspaceView {
             self.close_transient_overlays(cx);
             self.win.monitor_modal_open = true;
             self.win.monitor_modal_generation = self.win.monitor_modal_generation.wrapping_add(1);
-            if matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
-                self.shared.daemon.list_pane_pids();
+            if matches!(
+                self.shared.read(cx).daemon_state,
+                DaemonConnectionState::Connected
+            ) {
+                self.shared.read(cx).daemon.list_pane_pids();
             }
             if let Some(monitor) = self.monitor.as_ref() {
                 monitor.refresh_now();
@@ -2234,12 +2178,12 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
     }
 
-    fn arm_approval_surface_mount_guard(&mut self) {
+    fn arm_approval_surface_mount_guard(&mut self, cx: &App) {
         if !self.is_approval_surface_visible() {
             self.win.asks_hub_action_guard_until = None;
             return;
         }
-        if self.shared.control_plane.blocking_ask_count() > 0 {
+        if self.shared.read(cx).control_plane.blocking_ask_count() > 0 {
             let target = Instant::now() + ASKS_HUB_REORDER_ACTION_GUARD;
             let next = self
                 .win
@@ -2249,14 +2193,14 @@ impl WorkspaceView {
         }
     }
 
-    fn arm_asks_hub_action_guard_if_shifted(&mut self, before: Option<&[String]>) {
+    fn arm_asks_hub_action_guard_if_shifted(&mut self, before: Option<&[String]>, cx: &App) {
         if !self.is_approval_surface_visible() {
             return;
         }
         let Some(before) = before else {
             return;
         };
-        let after = self.shared.blocking_ask_order();
+        let after = self.shared.read(cx).blocking_ask_order();
         if before != after.as_slice() {
             let target = Instant::now() + ASKS_HUB_REORDER_ACTION_GUARD;
             let next = self
@@ -2267,13 +2211,14 @@ impl WorkspaceView {
         }
     }
 
-    fn toggle_agent_view_inspect_ask(&mut self, ask_id: &str) {
+    fn toggle_agent_view_inspect_ask(&mut self, ask_id: &str, cx: &App) {
         if self.win.agent_view_expanded_ask_id.as_deref() == Some(ask_id) {
             self.win.agent_view_expanded_ask_id = None;
             return;
         }
         let valid = self
             .shared
+            .read(cx)
             .control_plane
             .pending_asks
             .iter()
@@ -2283,10 +2228,11 @@ impl WorkspaceView {
         }
     }
 
-    fn prune_agent_view_expanded_ask(&mut self) {
+    fn prune_agent_view_expanded_ask(&mut self, cx: &App) {
         if let Some(expanded_id) = self.win.agent_view_expanded_ask_id.as_deref() {
             let still_valid = self
                 .shared
+                .read(cx)
                 .control_plane
                 .pending_asks
                 .iter()
@@ -2298,19 +2244,21 @@ impl WorkspaceView {
     }
 
     /// Requests the exact command of the card now open, and drops any other.
-    fn sync_exact_command(&mut self) {
+    fn sync_exact_command(&mut self, cx: &App) {
+        let shared = self.shared.read(cx);
         let target = self.win.control_plane.exact_target(
-            &self.shared.control_plane,
+            &shared.control_plane,
             self.win.agent_view_expanded_ask_id.as_deref(),
         );
         if let Some(target) = self.win.exact_view.sync(target) {
-            self.shared.daemon.request_exact_command(target);
+            shared.daemon.request_exact_command(target);
         }
     }
 
-    fn prune_expanded_timeline_events(&mut self) {
+    fn prune_expanded_timeline_events(&mut self, cx: &App) {
         self.win.expanded_timeline_events.retain(|id| {
             self.shared
+                .read(cx)
                 .control_plane
                 .timeline
                 .iter()
@@ -2318,30 +2266,30 @@ impl WorkspaceView {
         });
     }
 
-    fn set_timeline_filter(&mut self, pane_id: Option<PaneId>) {
+    fn set_timeline_filter(&mut self, pane_id: Option<PaneId>, cx: &mut App) {
         let target = pane_id.filter(|pid| self.win.workspace.contains_pane(*pid));
-        if self
-            .win
-            .control_plane
-            .set_timeline_filter_pane(&mut self.shared.control_plane, target)
-        {
+        let win = &mut self.win.control_plane;
+        if self.shared.update(cx, |shared, _| {
+            win.set_timeline_filter_pane(&mut shared.control_plane, target)
+        }) {
             self.win.expanded_timeline_events.clear();
-            self.reconcile_agent_composer_target();
+            self.reconcile_agent_composer_target(cx);
             self.shared
+                .read(cx)
                 .daemon
                 .list_timeline(target, DEFAULT_TIMELINE_LIMIT);
         }
     }
 
-    fn toggle_timeline_filter_pane(&mut self, pane_id: PaneId) {
+    fn toggle_timeline_filter_pane(&mut self, pane_id: PaneId, cx: &mut App) {
         if self.win.control_plane.timeline_filter_pane == Some(pane_id) {
-            self.set_timeline_filter(None);
+            self.set_timeline_filter(None, cx);
         } else {
-            self.set_timeline_filter(Some(pane_id));
+            self.set_timeline_filter(Some(pane_id), cx);
         }
     }
 
-    fn toggle_timeline_event_expanded(&mut self, event_id: &str) {
+    fn toggle_timeline_event_expanded(&mut self, event_id: &str, cx: &App) {
         if event_id.is_empty() {
             return;
         }
@@ -2350,6 +2298,7 @@ impl WorkspaceView {
         }
         let has_detail = self
             .shared
+            .read(cx)
             .control_plane
             .timeline
             .iter()
@@ -2358,7 +2307,7 @@ impl WorkspaceView {
             return;
         }
         if self.win.expanded_timeline_events.len() >= MAX_TIMELINE_EVENTS {
-            self.prune_expanded_timeline_events();
+            self.prune_expanded_timeline_events(cx);
             if self.win.expanded_timeline_events.len() >= MAX_TIMELINE_EVENTS {
                 let _ = self.win.expanded_timeline_events.pop_first();
             }
@@ -2384,7 +2333,10 @@ impl WorkspaceView {
     fn focus_agent_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal_or_inline_focus()
             || !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
-            || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
+            || !matches!(
+                self.shared.read(cx).daemon_state,
+                DaemonConnectionState::Connected
+            )
             || self.redactor.is_none()
         {
             self.win.agent_composer_focused = false;
@@ -2419,20 +2371,23 @@ impl WorkspaceView {
     }
 
     /// Whether typing goes to the peer filter, which is only on screen for a long list.
-    fn agent_peer_filter_captures_keys(&self) -> bool {
+    fn agent_peer_filter_captures_keys(&self, cx: &App) -> bool {
         self.win.agent_peer_filter_focused
-            && self.shared.control_plane.mthop_peers.len() > PEER_FILTER_MIN_PEERS
+            && self.shared.read(cx).control_plane.mthop_peers.len() > PEER_FILTER_MIN_PEERS
     }
 
     fn paste_into_agent_composer(&mut self, cx: &App) -> bool {
         if !self.win.agent_composer_focused
             || !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
-            || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
+            || !matches!(
+                self.shared.read(cx).daemon_state,
+                DaemonConnectionState::Connected
+            )
             || self.redactor.is_none()
         {
             return false;
         }
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         if !self.win.agent_composer_focused || self.win.agent_composer_target.is_none() {
             return true;
         }
@@ -2464,8 +2419,10 @@ impl WorkspaceView {
         {
             return false;
         }
-        if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-            || self.redactor.is_none()
+        if !matches!(
+            self.shared.read(cx).daemon_state,
+            DaemonConnectionState::Connected
+        ) || self.redactor.is_none()
         {
             self.blur_agent_composer();
             return true;
@@ -2493,13 +2450,16 @@ impl WorkspaceView {
         let mut bytes = Vec::with_capacity(cleaned.len().saturating_add(1));
         bytes.extend_from_slice(cleaned.as_bytes());
         bytes.push(b'\r');
-        self.shared.resume.memory.note_input(expected_target);
-        if let Some(entry) = self.shared.panes.get(&expected_target) {
-            entry
-                .canvas
-                .update(cx, |canvas, _| canvas.forget_pending_scrolls());
-        }
-        if self.shared.daemon.send_input_async(expected_target, bytes) {
+        let sent = self.shared.update(cx, |shared, cx| {
+            shared.resume.memory.note_input(expected_target);
+            if let Some(entry) = shared.panes.get(&expected_target) {
+                entry
+                    .canvas
+                    .update(cx, |canvas, _| canvas.forget_pending_scrolls());
+            }
+            shared.daemon.send_input_async(expected_target, bytes)
+        });
+        if sent {
             self.win.agent_composer_draft.clear();
             self.win.agent_composer_notice = None;
         } else {
@@ -2509,10 +2469,10 @@ impl WorkspaceView {
         true
     }
 
-    fn scroll_asks_hub_to_selected(&self) {
+    fn scroll_asks_hub_to_selected(&self, cx: &App) {
+        let shared = self.shared.read(cx);
         if let Some(selected_id) = self.win.control_plane.asks_hub.selected_ask_id.as_deref()
-            && let Some(idx) = self
-                .shared
+            && let Some(idx) = shared
                 .control_plane
                 .pending_asks
                 .iter()
@@ -2522,22 +2482,22 @@ impl WorkspaceView {
             let child = if idx == 0 {
                 0
             } else {
-                ask_list_child_index(&self.shared.control_plane.pending_asks, idx)
+                ask_list_child_index(&shared.control_plane.pending_asks, idx)
             };
             self.win.asks_hub_scroll_handle.scroll_to_item(child);
         }
     }
 
-    fn ask_is_actionable(&self, ask_id: &str) -> bool {
-        self.shared
-            .control_plane
+    fn ask_is_actionable(&self, ask_id: &str, cx: &App) -> bool {
+        let plane = &self.shared.read(cx).control_plane;
+        plane
             .pending_asks
             .iter()
             .find(|ask| ask.ask_id == ask_id)
             .is_some_and(|ask| {
                 let in_flight = ask
                     .approval_id
-                    .is_some_and(|id| self.shared.control_plane.is_resolution_in_flight(id));
+                    .is_some_and(|id| plane.is_resolution_in_flight(id));
                 can_resolve_ask(ask, in_flight)
             })
     }
@@ -2555,8 +2515,9 @@ impl WorkspaceView {
         self.win.control_plane.asks_hub.clear_deny_reason_draft();
     }
 
-    fn payload_of(&self, ask_id: &str) -> Option<[u8; 32]> {
+    fn payload_of(&self, ask_id: &str, cx: &App) -> Option<[u8; 32]> {
         self.shared
+            .read(cx)
             .control_plane
             .pending_asks
             .iter()
@@ -2574,19 +2535,19 @@ impl WorkspaceView {
     }
 
     /// Only the person asks for the field: "Deny with reason…".
-    fn begin_deny_reason(&mut self, ask_id: String) {
+    fn begin_deny_reason(&mut self, ask_id: String, cx: &App) {
         self.act_on_ask(&ask_id);
         if !self
             .win
             .control_plane
-            .select_ask(&self.shared.control_plane, &ask_id)
-            || !self.ask_is_actionable(&ask_id)
+            .select_ask(&self.shared.read(cx).control_plane, &ask_id)
+            || !self.ask_is_actionable(&ask_id, cx)
             || self.win.asks_hub_deny.editing() == Some(ask_id.as_str())
         {
             return;
         }
         self.win.control_plane.asks_hub.clear_deny_reason_draft();
-        let payload = self.payload_of(&ask_id);
+        let payload = self.payload_of(&ask_id, cx);
         if let Some(kept) = self.win.asks_hub_deny.open(ask_id, payload) {
             self.win.control_plane.asks_hub.set_deny_reason_draft(&kept);
         }
@@ -2594,21 +2555,22 @@ impl WorkspaceView {
 
     /// Run after every change to the pending asks: a field and a kept text go with their
     /// approval and its command.
-    fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
+    fn sync_asks_hub_deny_reason_editing(&mut self, cx: &App) -> Option<String> {
+        let shared = self.shared.read(cx);
         let editing = self.win.asks_hub_deny.editing().map(str::to_owned);
         let editing = editing.filter(|id| {
             let still_valid = self.win.control_plane.asks_hub.selected_ask_id.as_deref()
                 == Some(id.as_str())
-                && self.ask_is_actionable(id)
-                && self.payload_of(id) == self.win.asks_hub_deny.payload_sha256();
+                && self.ask_is_actionable(id, cx)
+                && self.payload_of(id, cx) == self.win.asks_hub_deny.payload_sha256();
             if !still_valid {
                 self.cancel_asks_hub_deny_reason_editing();
             }
             still_valid
         });
         // Until the first snapshot of a connection an approval not listed may still be open.
-        if self.shared.control_plane.has_snapshot() {
-            let asks = &self.shared.control_plane.pending_asks;
+        if shared.control_plane.has_snapshot() {
+            let asks = &shared.control_plane.pending_asks;
             self.win.asks_hub_deny.forget_unless(|ask_id, payload| {
                 asks.iter()
                     .any(|ask| ask.ask_id == ask_id && ask.payload_sha256 == payload)
@@ -2621,17 +2583,18 @@ impl WorkspaceView {
         self.close_transient_overlays(cx);
         self.win
             .control_plane
-            .open_asks_hub(&self.shared.control_plane);
+            .open_asks_hub(&self.shared.read(cx).control_plane);
         self.win.asks_hub_generation = self.win.asks_hub_generation.wrapping_add(1);
         self.win
             .asks_hub_deny
             .list_opened(&self.win.control_plane.asks_hub.deny_reason_draft);
         self.win.control_plane.asks_hub.clear_deny_reason_draft();
-        self.arm_approval_surface_mount_guard();
-        self.scroll_asks_hub_to_selected();
+        self.arm_approval_surface_mount_guard(cx);
+        self.scroll_asks_hub_to_selected(cx);
         self.dismiss_on_hub_opened(cx);
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
         self.shared
+            .read(cx)
             .daemon
             .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
         self.sync_focus(window, cx);
@@ -2643,7 +2606,7 @@ impl WorkspaceView {
         if !self.is_approval_surface_visible() {
             self.win.asks_hub_action_guard_until = None;
         }
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
         self.sync_focus(window, cx);
     }
 
@@ -2669,7 +2632,7 @@ impl WorkspaceView {
         self.win.control_plane.set_surface_mode(mode);
         self.win.quota.close_sheet();
         if matches!(mode, SurfaceMode::AgentView) {
-            self.read_quota(false);
+            self.read_quota(false, cx);
         }
         if matches!(mode, SurfaceMode::Terminal) {
             self.clear_agent_composer();
@@ -2679,11 +2642,12 @@ impl WorkspaceView {
                 self.win.asks_hub_action_guard_until = None;
             }
         } else {
-            self.arm_approval_surface_mount_guard();
+            self.arm_approval_surface_mount_guard(cx);
         }
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
         if matches!(mode, SurfaceMode::AgentView) {
             self.shared
+                .read(cx)
                 .daemon
                 .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
         }
@@ -2698,7 +2662,7 @@ impl WorkspaceView {
         self.set_surface_mode(next, window, cx);
     }
 
-    fn resolve_ask_decision(&mut self, ask_id: &str, decision: ApprovalDecision) {
+    fn resolve_ask_decision(&mut self, ask_id: &str, decision: ApprovalDecision, cx: &mut App) {
         // The exact command arriving can resize its card under the pointer, like a reorder.
         if self
             .win
@@ -2719,12 +2683,11 @@ impl WorkspaceView {
         let _ = self
             .win
             .control_plane
-            .select_ask(&self.shared.control_plane, ask_id);
-        let Some(req) = self.win.control_plane.begin_resolution(
-            &mut self.shared.control_plane,
-            ask_id,
-            decision,
-        ) else {
+            .select_ask(&self.shared.read(cx).control_plane, ask_id);
+        let win = &mut self.win.control_plane;
+        let Some(req) = self.shared.update(cx, |shared, _| {
+            win.begin_resolution(&mut shared.control_plane, ask_id, decision)
+        }) else {
             return;
         };
         // Sent from its own field.
@@ -2742,7 +2705,7 @@ impl WorkspaceView {
                     .filter(|s| !s.trim().is_empty())
             }),
         };
-        self.shared.daemon.resolve_approval(
+        self.shared.read(cx).daemon.resolve_approval(
             req.approval_id,
             req.expected_payload_sha256,
             req.decision,
@@ -2768,7 +2731,7 @@ impl WorkspaceView {
         self.leave_settings(window, cx);
         self.win.keyless_pane = None;
         self.win.resumed_behind.take_if(|behind| *behind == pane_id);
-        self.release_hook_inspector();
+        self.release_hook_inspector(cx);
         self.cancel_asks_hub_deny_reason_editing();
         self.win.control_plane.close_asks_hub();
         self.clear_agent_composer();
@@ -2781,7 +2744,7 @@ impl WorkspaceView {
         if !self.is_approval_surface_visible() {
             self.win.asks_hub_action_guard_until = None;
         }
-        self.sync_control_plane_active();
+        self.sync_control_plane_active(cx);
         let prev_pane = self.win.workspace.active_pane();
         let target_project = self
             .win
@@ -2792,7 +2755,7 @@ impl WorkspaceView {
             .map(|p| (p.id, p.collapsed));
         if let Some((project_id, true)) = target_project {
             let _ = self.win.workspace.set_project_collapsed(project_id, false);
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
         }
         let _ = self.win.workspace.select_pane(pane_id);
         self.evict_hidden_tab_images(Some(window), cx);
@@ -2808,35 +2771,39 @@ impl WorkspaceView {
             .hook_inspector
             .reset(!cx.global::<TermothTheme>().source.reduced_motion);
         self.win.hook_labels_key = 0;
-        self.shared.control_plane.open_hook_history();
-        self.refresh_hook_inspector_rows();
-        self.sync_control_plane_active();
         self.shared
+            .update(cx, |shared, _| shared.control_plane.open_hook_history());
+        self.refresh_hook_inspector_rows(cx);
+        self.sync_control_plane_active(cx);
+        self.shared
+            .read(cx)
             .daemon
             .reload_hook_events(Some(u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX)));
         self.sync_focus(window, cx);
     }
 
     /// Closes the panel and returns the history poll to its small page.
-    fn release_hook_inspector(&mut self) {
+    fn release_hook_inspector(&mut self, cx: &mut App) {
         if !self.win.control_plane.inspector_open {
             return;
         }
         self.win.control_plane.inspector_open = false;
-        self.shared.control_plane.release_hook_history();
-        self.shared
-            .daemon
-            .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+        self.shared.update(cx, |shared, _| {
+            shared.control_plane.release_hook_history();
+            shared
+                .daemon
+                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
+        });
     }
 
     fn close_hook_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release_hook_inspector();
-        self.sync_control_plane_active();
+        self.release_hook_inspector(cx);
+        self.sync_control_plane_active(cx);
         self.sync_focus(window, cx);
     }
 
     /// Redacts the titles of the named panes again only when a raw title changed.
-    fn sync_hook_pane_labels(&mut self) {
+    fn sync_hook_pane_labels(&mut self, cx: &App) {
         if !self.win.control_plane.inspector_open {
             return;
         }
@@ -2850,7 +2817,7 @@ impl WorkspaceView {
             .collect();
         let mut hasher = DefaultHasher::new();
         for pane_id in &open {
-            let entry = self.shared.panes.get(pane_id);
+            let entry = self.shared.read(cx).panes.get(pane_id);
             (
                 pane_id.0,
                 self.win.workspace.pane_custom_title(*pane_id),
@@ -2876,23 +2843,24 @@ impl WorkspaceView {
             .map(|pane_id| {
                 (
                     pane_id,
-                    SharedString::from(self.pane_display_title(pane_id)),
+                    SharedString::from(self.pane_display_title(pane_id, cx)),
                 )
             })
             .collect();
         self.win.hook_inspector.set_pane_labels(labels);
     }
 
-    fn refresh_hook_inspector_rows(&mut self) {
+    fn refresh_hook_inspector_rows(&mut self, cx: &App) {
+        let shared = self.shared.read(cx);
         if self.win.control_plane.inspector_open {
             self.win.hook_inspector.set_events(
-                &self.shared.control_plane.hook_events,
-                self.shared.control_plane.hook_instance,
+                &shared.control_plane.hook_events,
+                shared.control_plane.hook_instance,
             );
             self.win
                 .hook_inspector
-                .set_decisions(&self.shared.control_plane.hook_deciders);
-            self.sync_hook_pane_labels();
+                .set_decisions(&shared.control_plane.hook_deciders);
+            self.sync_hook_pane_labels(cx);
         }
     }
 
@@ -3108,21 +3076,23 @@ impl WorkspaceView {
         }
     }
 
-    fn request_reconnect(&mut self) {
+    fn request_reconnect(&mut self, cx: &mut App) {
         if !matches!(
-            self.shared.daemon_state,
+            self.shared.read(cx).daemon_state,
             DaemonConnectionState::Disconnected
         ) {
             return;
         }
-        self.shared.daemon_state = DaemonConnectionState::Reconnecting;
-        self.shared.daemon_error = None;
-        self.shared.daemon.reconnect();
+        self.shared.update(cx, |shared, _| {
+            shared.daemon_state = DaemonConnectionState::Reconnecting;
+            shared.daemon_error = None;
+            shared.daemon.reconnect();
+        });
     }
 
     /// After `daemon_build` was set for a new or lost connection.
     fn apply_daemon_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.win.palette.offer_daemon_restart = self.shared.daemon_build.offers_restart();
+        self.win.palette.offer_daemon_restart = self.shared.read(cx).daemon_build.offers_restart();
         // A confirmation never carries over to another connection.
         self.dismiss_on_connection_change(cx);
         let forget = self.win.peer_forget.dialog.take();
@@ -3162,7 +3132,7 @@ impl WorkspaceView {
                 text: "That pane has closed".into(),
                 expiry: None,
             });
-            self.shared.daemon.list_mthop_peers();
+            self.shared.read(cx).daemon.list_mthop_peers();
         }
     }
 
@@ -3212,7 +3182,7 @@ impl WorkspaceView {
         account: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.shared.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
+        if self.shared.read(cx).peer_resume.is_some() || self.refuse_while_disconnected(cx) {
             return false;
         }
         self.win.peer_notice = None;
@@ -3220,15 +3190,22 @@ impl WorkspaceView {
         let sent = match account {
             Some(account) => self
                 .shared
+                .read(cx)
                 .daemon
                 .resume_mthop_session_on(session, size, account),
-            None => self.shared.daemon.resume_mthop_session(session, size),
+            None => self
+                .shared
+                .read(cx)
+                .daemon
+                .resume_mthop_session(session, size),
         };
         if sent {
-            self.shared.peer_resume = Some(PendingResume {
-                key: session.key,
-                asked: self.person_at(),
-                slot: None,
+            self.shared.update(cx, |shared, _| {
+                shared.peer_resume = Some(PendingResume {
+                    key: session.key,
+                    asked: self.person_at(),
+                    slot: None,
+                })
             });
         }
         sent
@@ -3236,24 +3213,25 @@ impl WorkspaceView {
 
     /// Says something about a resume where the person can see it: over the peer list, or in the
     /// footer, which stays until dismissed.
-    fn say_about_resume(&mut self, text: impl Into<SharedString>) {
+    fn say_about_resume(&mut self, text: impl Into<SharedString>, cx: &App) {
         let text = text.into();
         if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
             self.win.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
-            self.shared.daemon.list_mthop_peers();
+            self.shared.read(cx).daemon.list_mthop_peers();
         } else {
             self.win.notices.resume = Some(text.into());
         }
     }
 
     /// The connection a resume was asked on is gone, so its pane, if any, has to be looked for.
-    fn find_unheard_resume(&mut self) {
-        if self.shared.daemon.accepts_pane_ops() {
-            self.shared.daemon.list_panes();
-            self.say_about_resume("Reconnected while resuming: a tab appears if it opened");
+    fn find_unheard_resume(&mut self, cx: &mut App) {
+        if self.shared.read(cx).daemon.accepts_pane_ops() {
+            self.shared.read(cx).daemon.list_panes();
+            self.say_about_resume("Reconnected while resuming: a tab appears if it opened", cx);
         } else {
-            self.shared.resume_unheard = true;
+            self.shared
+                .update(cx, |shared, _| shared.resume_unheard = true);
         }
     }
 
@@ -3262,6 +3240,7 @@ impl WorkspaceView {
         &mut self,
         outcome: Result<MthopResumeOutcome, String>,
         pane: &ResumedPane,
+        cx: &mut App,
     ) -> Result<PaneId, SharedString> {
         match outcome {
             Ok(MthopResumeOutcome::Started(pane_id))
@@ -3269,13 +3248,17 @@ impl WorkspaceView {
                 Ok(pane_id)
             }
             Ok(MthopResumeOutcome::Refused(why)) => Err(resume_refusal_text(why).into()),
-            Ok(MthopResumeOutcome::Failed(reason)) => Err(self.sanitize(&reason).into()),
+            Ok(MthopResumeOutcome::Failed(reason)) => {
+                Err(self.shared.read(cx).sanitize(&reason).into())
+            }
             Err(reason) => {
                 // The request may have gone through all the same.
-                self.shared.daemon.list_panes();
+                self.shared.read(cx).daemon.list_panes();
                 // On a lost connection that list is dropped: list again after the next one.
-                self.shared.resume_unheard |= matches!(pane, ResumedPane::Lost);
-                Err(self.sanitize(&reason).into())
+                self.shared.update(cx, |shared, _| {
+                    shared.resume_unheard |= matches!(pane, ResumedPane::Lost)
+                });
+                Err(self.shared.read(cx).sanitize(&reason).into())
             }
         }
     }
@@ -3296,12 +3279,12 @@ impl WorkspaceView {
             let summary = match pane {
                 ResumedPane::Listed(summary) => summary,
                 ResumedPane::Gone => {
-                    self.say_about_resume("That pane has closed");
+                    self.say_about_resume("That pane has closed", cx);
                     return;
                 }
                 ResumedPane::Unlisted | ResumedPane::Lost => {
-                    self.shared.daemon.list_panes();
-                    self.say_about_resume("Could not look up the resumed terminal");
+                    self.shared.read(cx).daemon.list_panes();
+                    self.say_about_resume("Could not look up the resumed terminal", cx);
                     return;
                 }
             };
@@ -3311,14 +3294,14 @@ impl WorkspaceView {
                     .cwd
                     .as_deref()
                     .and_then(sanitize_local_cwd)
-                    .unwrap_or_else(|| self.shared.default_cwd.clone());
-                let title = self.initial_title_for_summary(Some(&summary), &cwd);
+                    .unwrap_or_else(|| self.shared.read(cx).default_cwd.clone());
+                let title = self.initial_title_for_summary(Some(&summary), &cwd, cx);
                 let tab_id = self.alloc_tab_id();
                 add_tab_behind(&mut self.win.workspace, project_id, tab_id, title, pane_id);
             }
             self.sync_panes(vec![summary], keep, false, window, cx);
-            self.shared.daemon.list_pane_pids();
-            self.schedule_ui_state_save();
+            self.shared.read(cx).daemon.list_pane_pids();
+            self.schedule_ui_state_save(cx);
         }
         if follow {
             self.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
@@ -3390,7 +3373,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let peers = self.agent_peer_items();
+        let peers = self.agent_peer_items(cx);
         let filter = effective_peer_filter(peers.len(), &self.win.agent_peer_filter.query);
         let offline_shown = offline_group_shown(self.win.agent_offline_peers_expanded, filter);
         let keys = clickable_peer_keys(&group_peers(&peers, filter), offline_shown);
@@ -3412,7 +3395,7 @@ impl WorkspaceView {
                 self.win.peer_cursor_aim = peers
                     .iter()
                     .find(|peer| Some(peer.key) == self.win.agent_peer_cursor)
-                    .and_then(|peer| peer_action(peer, self.shared.peer_resume.is_some()));
+                    .and_then(|peer| peer_action(peer, self.shared.read(cx).peer_resume.is_some()));
                 self.win.agent_peer_cursor.is_some()
             }
             "enter" => {
@@ -3425,7 +3408,7 @@ impl WorkspaceView {
                 // A row scrolled out of view is shown first; the next press goes to it.
                 let reveal = self.win.agent_peer_cursor_view.is_out_of_view();
                 if !held {
-                    let shown = peer_action(selected, self.shared.peer_resume.is_some());
+                    let shown = peer_action(selected, self.shared.read(cx).peer_resume.is_some());
                     // A row that changed under the cursor only shows what it does now.
                     let aimed = std::mem::replace(&mut self.win.peer_cursor_aim, shown);
                     if reveal {
@@ -3443,7 +3426,9 @@ impl WorkspaceView {
                 let Some(selected) = selected.filter(|peer| offers_account_resume(peer)) else {
                     return false;
                 };
-                if self.shared.daemon.takes_quota() && self.shared.peer_resume.is_none() {
+                if self.shared.read(cx).daemon.takes_quota()
+                    && self.shared.read(cx).peer_resume.is_none()
+                {
                     let request = MthopResumeRequest {
                         key: selected.key,
                         last_used_at_ms: selected.last_used_at_ms,
@@ -3567,10 +3552,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shared.forgetting.is_some() || !self.shared.control_plane.mthop_can_forget {
+        if self.shared.read(cx).forgetting.is_some()
+            || !self.shared.read(cx).control_plane.mthop_can_forget
+        {
             return;
         }
-        let peers = self.agent_peer_items();
+        let peers = self.agent_peer_items(cx);
         let targets = keys
             .iter()
             .filter_map(|key| {
@@ -3615,14 +3602,21 @@ impl WorkspaceView {
         };
         self.win.peer_forget.dialog = None;
         self.sync_focus(window, cx);
-        if self.shared.forgetting.is_some() {
+        if self.shared.read(cx).forgetting.is_some() {
             return;
         }
         self.win.peer_forget.leaving = None;
         self.win.peer_forget.fading = false;
-        if self.shared.daemon.forget_mthop_sessions(plan.requests()) {
+        if self
+            .shared
+            .read(cx)
+            .daemon
+            .forget_mthop_sessions(plan.requests())
+        {
             self.win.peer_forget.report = None;
-            self.shared.forgetting = Some((self.win.key, plan));
+            self.shared.update(cx, |shared, _| {
+                shared.forgetting = Some((self.win.key, plan))
+            });
         } else {
             self.win.peer_forget.report = Some(ForgetReport::nothing_forgotten(
                 "Nothing was forgotten: the daemon is not connected.",
@@ -3631,7 +3625,7 @@ impl WorkspaceView {
     }
 
     fn open_daemon_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shared.daemon_build.offers_restart() {
+        if !self.shared.read(cx).daemon_build.offers_restart() {
             return;
         }
         self.close_transient_overlays(cx);
@@ -3650,31 +3644,36 @@ impl WorkspaceView {
         if self.win.daemon_restart_dialog.take().is_none() {
             return;
         }
-        if self.shared.daemon_embedded
-            || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-        {
+        let shared = self.shared.read(cx);
+        if shared.daemon_embedded || shared.daemon_state != DaemonConnectionState::Connected {
             self.sync_focus(window, cx);
             return;
         }
-        self.shared.daemon_state = DaemonConnectionState::Reconnecting;
-        self.shared.daemon_build = DaemonBuild::Current;
-        self.shared.dismiss.connection_changed();
+        self.shared.update(cx, |shared, _| {
+            shared.daemon_state = DaemonConnectionState::Reconnecting;
+            shared.daemon_build = DaemonBuild::Current;
+            shared.dismiss.connection_changed();
+        });
         self.apply_daemon_build(window, cx);
         self.win.notices.retry_restart();
         self.cancel_asks_hub_deny_reason_editing();
         self.win.asks_hub_action_guard_until = None;
-        self.shared.truncated_ask_ids.clear();
         self.win.agent_view_expanded_ask_id = None;
         // Blurred only: the draft outlives the restart.
         self.blur_agent_composer();
         self.win.expanded_timeline_events.clear();
-        self.shared.control_plane.on_disconnected();
+        self.shared.update(cx, |shared, _| {
+            shared.truncated_ask_ids.clear();
+            shared.control_plane.on_disconnected();
+            shared.question_texts.clear();
+        });
         self.win.control_plane.connection_reset();
-        self.shared.question_texts.clear();
-        self.refresh_hook_inspector_rows();
+        self.refresh_hook_inspector_rows(cx);
         self.sync_all_pane_attention(cx);
-        self.shared.reset_connection_tracking(cx);
-        self.shared.daemon.restart_daemon();
+        self.shared.update(cx, |shared, cx| {
+            shared.reset_connection_tracking(cx);
+            shared.daemon.restart_daemon();
+        });
         self.sync_focus(window, cx);
     }
 
@@ -3689,21 +3688,20 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Result<LatestLayout, StatePersistError> {
         let mut mine = if self.win.workspace.projects().is_empty() {
-            self.shared.persisted_ui.clone()
+            self.shared.read(cx).persisted_ui.clone()
         } else {
             self.close_transient_overlays(cx);
             self.win.live_drag = None;
             let mut mine = PersistedUiState::capture(&self.win.workspace, self.redactor.as_deref());
-            mine.set_daemon_stamp(self.shared.layout_daemon);
-            self.write_sessions(&mut mine);
+            mine.set_daemon_stamp(self.shared.read(cx).layout_daemon);
+            self.write_sessions(&mut mine, cx);
             mine
         };
-        mine.keep_choices_of(&self.shared.persisted_ui);
+        mine.keep_choices_of(&self.shared.read(cx).persisted_ui);
         // Before reading, so that no other window goes on from what is read here.
-        let has_turn = self
-            .shared
-            .resume
-            .take_claim(self.ui_state_saver.as_deref());
+        let has_turn = self.shared.update(cx, |shared, _| {
+            shared.resume.take_claim(self.ui_state_saver.as_deref())
+        });
         let saved = self.ui_state_saver.as_deref().map_or(
             Ok(LatestLayout {
                 state: None,
@@ -3712,10 +3710,12 @@ impl WorkspaceView {
             UiStateSaver::latest,
         );
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
-        self.shared.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
+        self.shared.update(cx, |shared, _| {
+            shared.persisted_ui = layout_for_connection(mine, file, daemon, restarted)
+        });
         // Without a file this window's choices are the only ones.
         if let Some(saver) = self.ui_state_saver.as_deref() {
-            let choices = saver.with_choices(&self.shared.persisted_ui);
+            let choices = saver.with_choices(&self.shared.read(cx).persisted_ui);
             self.win.panels.load(choices.panels);
             self.win.forget_age.load(choices.forget_age);
             self.win.reduced_motion.load(choices.reduced_motion, cx);
@@ -3728,26 +3728,28 @@ impl WorkspaceView {
             self.apply_copy_on_select(cx);
         }
         self.apply_terminal_font(cx);
-        self.shared.persisted_hydrated = false;
-        for (_, removed) in std::mem::take(&mut self.shared.panes) {
+        let panes = self.shared.update(cx, |shared, _| {
+            shared.persisted_hydrated = false;
+            shared.agent_bar = AgentBar::default();
+            std::mem::take(&mut shared.panes)
+        });
+        for removed in panes.into_values() {
             removed
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
-        self.shared.agent_bar = AgentBar::default();
         self.win.workspace = WorkspaceTree::new();
         // The terminals were listed before this window had the turn, so what the file says was
         // opened is looked at once more, with a new list.
-        let recall = self
-            .shared
-            .persisted_ui
-            .workspaces
-            .iter()
-            .flat_map(|ws| &ws.recall);
-        let settled = recall
-            .into_iter()
-            .all(|tab| tab.opened.is_empty() && tab.asked.is_empty());
-        self.shared.resume.reset(has_turn && settled);
+        self.shared.update(cx, |shared, _| {
+            let mut recall = shared
+                .persisted_ui
+                .workspaces
+                .iter()
+                .flat_map(|ws| &ws.recall);
+            let settled = recall.all(|tab| tab.opened.is_empty() && tab.asked.is_empty());
+            shared.resume.reset(has_turn && settled);
+        });
         self.win.resume.standing_in.clear();
         self.win.section_motion.clear();
         self.win.hovered_sidebar_project = None;
@@ -3767,12 +3769,12 @@ impl WorkspaceView {
     }
 
     /// Moves off a workspace with no terminal, now or on its way, when another one has some.
-    fn select_workspace_with_tabs(&mut self) {
+    fn select_workspace_with_tabs(&mut self, cx: &App) {
         if self
             .win
             .workspace
             .active_project()
-            .is_some_and(|p| !p.tabs.is_empty() || self.shared.resume.has_recall(p.id))
+            .is_some_and(|p| !p.tabs.is_empty() || self.shared.read(cx).resume.has_recall(p.id))
         {
             return;
         }
@@ -3798,14 +3800,18 @@ impl WorkspaceView {
         match event {
             TerminalCanvasEvent::Input(bytes) => {
                 // Until `Connected` is handled, a canvas may hold another daemon's pane id.
-                if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-                    || self.has_modal_or_inline_focus()
+                if !matches!(
+                    self.shared.read(cx).daemon_state,
+                    DaemonConnectionState::Connected
+                ) || self.has_modal_or_inline_focus()
                     || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
                 }
-                self.shared.resume.memory.note_input(pane_id);
-                self.shared.daemon.send_input_async(pane_id, bytes.clone());
+                self.shared.update(cx, |shared, _| {
+                    shared.resume.memory.note_input(pane_id);
+                    shared.daemon.send_input_async(pane_id, bytes.clone());
+                });
             }
             TerminalCanvasEvent::Paste(bytes) => self.send_pasted(pane_id, bytes, cx),
             TerminalCanvasEvent::CopyAll => self.copy_all(pane_id, cx),
@@ -3815,11 +3821,18 @@ impl WorkspaceView {
                 }
             }
             TerminalCanvasEvent::Resize(size) => {
-                let prev = self.shared.last_reported_sizes.get(&pane_id).copied();
+                let prev = self
+                    .shared
+                    .read(cx)
+                    .last_reported_sizes
+                    .get(&pane_id)
+                    .copied();
                 if prev != Some(*size) {
                     let immediate = prev.is_none();
-                    self.shared.last_reported_sizes.insert(pane_id, *size);
-                    self.shared.daemon.resize_pane(pane_id, *size, immediate);
+                    self.shared.update(cx, |shared, _| {
+                        shared.last_reported_sizes.insert(pane_id, *size);
+                        shared.daemon.resize_pane(pane_id, *size, immediate);
+                    });
                 }
             }
             TerminalCanvasEvent::Focused(focused_pane_id) => {
@@ -3828,7 +3841,7 @@ impl WorkspaceView {
                 let changed = prev_pane != Some(focused);
                 if changed {
                     let _ = self.win.workspace.select_pane(focused);
-                    self.reconcile_agent_composer_target();
+                    self.reconcile_agent_composer_target(cx);
                     self.sync_find_after_pane_switch(prev_pane, cx);
                     cx.notify();
                 }
@@ -3869,7 +3882,9 @@ impl WorkspaceView {
                 }
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
-            TerminalCanvasEvent::Scroll(to) => self.shared.daemon.scroll_pane(pane_id, *to),
+            TerminalCanvasEvent::Scroll(to) => {
+                self.shared.read(cx).daemon.scroll_pane(pane_id, *to)
+            }
             TerminalCanvasEvent::ContextMenu(position) => {
                 if !self.has_overlay()
                     && !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
@@ -3882,9 +3897,10 @@ impl WorkspaceView {
                     || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView);
                 if !covered || matches!(input, MouseInput::Release { .. }) {
                     if matches!(input, MouseInput::Press { .. } | MouseInput::Wheel { .. }) {
-                        self.shared.resume.memory.note_input(pane_id);
+                        self.shared
+                            .update(cx, |shared, _| shared.resume.memory.note_input(pane_id));
                     }
-                    self.shared.daemon.mouse_input(pane_id, *input);
+                    self.shared.read(cx).daemon.mouse_input(pane_id, *input);
                 }
             }
         }
@@ -3894,7 +3910,7 @@ impl WorkspaceView {
         if lines == 0 {
             return;
         }
-        let Some(entry) = self.shared.panes.get(&pane_id) else {
+        let Some(entry) = self.shared.read(cx).panes.get(&pane_id) else {
             return;
         };
         let viewport = entry.canvas.read(cx).viewport();
@@ -3905,7 +3921,7 @@ impl WorkspaceView {
             });
             return;
         }
-        if self.shared.daemon.takes_mouse() {
+        if self.shared.read(cx).daemon.takes_mouse() {
             // The daemon makes the arrow keys, from the modes the program has when they get there.
             // One that tracks the mouse keeps them: with Shift held there is no history to move.
             if !viewport.key_mode_state().mouse_tracking {
@@ -3914,8 +3930,10 @@ impl WorkspaceView {
                     at: MousePosition::default(),
                     mods: KeyModifiers::default(),
                 };
-                self.shared.resume.memory.note_input(pane_id);
-                self.shared.daemon.mouse_input(pane_id, input);
+                self.shared.update(cx, |shared, _| {
+                    shared.resume.memory.note_input(pane_id);
+                    shared.daemon.mouse_input(pane_id, input);
+                });
             }
             return;
         }
@@ -3934,31 +3952,10 @@ impl WorkspaceView {
         for _ in 0..steps {
             bytes.extend_from_slice(seq);
         }
-        self.shared.resume.memory.note_input(pane_id);
-        self.shared.daemon.send_input_async(pane_id, bytes);
-    }
-
-    /// One event, whole: the next one is judged against what this one did to the window.
-    fn take_daemon_event(
-        &mut self,
-        event: DaemonUiEvent,
-        effects: &mut Vec<WindowEffect>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Terminal output is drawn by its own canvas. What else shows it asks for the window:
-        // [`WindowEffect::ShowOutput`], and a `RedrawPane` when the grid changes size.
-        let output = matches!(
-            event,
-            DaemonUiEvent::RenderDelta { .. } | DaemonUiEvent::KeyModeChanged { .. }
-        );
-        self.shared.handle_daemon_event(event, effects, cx);
-        if !output {
-            effects.push(WindowEffect::Redraw);
-        }
-        self.apply_window_effects(effects, window, cx);
-        self.open_clicked_notification(window, cx);
-        self.sync_notifications(cx);
+        self.shared.update(cx, |shared, _| {
+            shared.resume.memory.note_input(pane_id);
+            shared.daemon.send_input_async(pane_id, bytes);
+        });
     }
 
     fn sync_existing_panes(
@@ -3990,16 +3987,15 @@ impl WorkspaceView {
             let cols = summary.size.cols.max(1);
             let rows = summary.size.rows.max(1);
             let status = summary.status;
-            let target_canvas =
-                if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx) {
+            let target_canvas = self.ensure_pane_entry(pane_id, cols, rows, window, cx);
+            let effective_status = self.shared.update(cx, |shared, _| {
+                if let Some(entry) = shared.panes.get_mut(&pane_id) {
                     entry.status = status;
                     entry.title = summary.title.clone();
                     entry.cwd = summary.cwd.clone();
-                    Some(entry.canvas.clone())
-                } else {
-                    None
-                };
-            let effective_status = self.shared.effective_pane_status(pane_id);
+                }
+                shared.effective_pane_status(pane_id)
+            });
             if let Some(canvas) = target_canvas {
                 canvas.update(cx, |canvas, cx| {
                     canvas.set_pane_status(effective_status, cx);
@@ -4015,8 +4011,8 @@ impl WorkspaceView {
         // First hydration on connect restores persisted workspace order, colors, collapse flags,
         // pinned tabs, and custom tab/pane names for live panes.
         let mut hydrated_panes: HashSet<PaneId> = HashSet::new();
-        if !self.shared.persisted_hydrated && self.win.workspace.projects().is_empty() {
-            let saved_workspaces = self.shared.persisted_ui.workspaces.clone();
+        if !self.shared.read(cx).persisted_hydrated && self.win.workspace.projects().is_empty() {
+            let saved_workspaces = self.shared.read(cx).persisted_ui.workspaces.clone();
             let mut saved_active = None;
             for ws in saved_workspaces {
                 let ws_color = ws.resolved_color();
@@ -4046,12 +4042,12 @@ impl WorkspaceView {
                             .and_then(|s| s.cwd.as_deref())
                             .and_then(sanitize_local_cwd)
                     })
-                    .unwrap_or_else(|| self.shared.default_cwd.clone());
+                    .unwrap_or_else(|| self.shared.read(cx).default_cwd.clone());
                 self.watch_path(&root_path);
                 let ws_name = if !ws.name.trim().is_empty() && ws.name.trim() != "/" {
                     ws.name.clone()
                 } else {
-                    default_workspace_name(&root_path, self.shared.home_dir.as_deref())
+                    default_workspace_name(&root_path, self.shared.read(cx).home_dir.as_deref())
                 };
 
                 let Some(project_id) = self.add_empty_workspace(&ws_name, root_path.clone()) else {
@@ -4069,13 +4065,18 @@ impl WorkspaceView {
                 let mut pinned_tab_ids: Vec<TabId> = Vec::new();
                 let mut selected_tab = None;
                 for (persisted_tab, live_panes) in matched_tabs {
-                    self.shared.resume.adopt_tab(&persisted_tab, &live_panes);
+                    self.shared.update(cx, |shared, _| {
+                        shared.resume.adopt_tab(&persisted_tab, &live_panes)
+                    });
                     let Some(&first_pane) = live_panes.first() else {
                         continue;
                     };
                     let tab_id = self.alloc_tab_id();
-                    let initial_title =
-                        self.initial_title_for_summary(summary_by_id.get(&first_pane), &root_path);
+                    let initial_title = self.initial_title_for_summary(
+                        summary_by_id.get(&first_pane),
+                        &root_path,
+                        cx,
+                    );
                     let live = live_panes.iter().map(|&pane| (pane.0, pane)).collect();
                     if let Some(root) = split_of(&persisted_tab, &live) {
                         // Its terminals then get a tab each, below.
@@ -4112,26 +4113,30 @@ impl WorkspaceView {
                 if let Some(tab_id) = selected_tab {
                     let _ = self.win.workspace.select_tab(project_id, tab_id);
                 }
-                self.queue_recall(project_id, ws.recall);
+                self.queue_recall(project_id, ws.recall, cx);
             }
             if let Some(project_id) = saved_active {
                 let _ = self.win.workspace.select_project(project_id);
             }
-            self.shared.persisted_hydrated = true;
+            self.shared
+                .update(cx, |shared, _| shared.persisted_hydrated = true);
         }
 
         if for_waiting_tabs {
-            let recorded = self.adopt_recorded(&summary_by_id);
+            let recorded = self.adopt_recorded(&summary_by_id, cx);
             ordered_ids.retain(|pane_id| !recorded.contains(pane_id));
             let tree = &self.win.workspace;
-            self.shared
-                .resume
-                .hold_unrecorded(&mut ordered_ids, |pane| tree.contains_pane(pane));
+            self.shared.update(cx, |shared, _| {
+                shared
+                    .resume
+                    .hold_unrecorded(&mut ordered_ids, |pane| tree.contains_pane(pane))
+            });
         }
 
         if summary_by_id.is_empty() {
             if self.win.workspace.projects().is_empty() {
-                let cwd = self.new_terminal_cwd(self.shared.default_cwd.clone(), None, None);
+                let cwd =
+                    self.new_terminal_cwd(self.shared.read(cx).default_cwd.clone(), None, None, cx);
                 self.spawn_pane_request(cwd, None, SpawnPurpose::Initial, cx);
             }
             return;
@@ -4147,15 +4152,16 @@ impl WorkspaceView {
                 .cwd
                 .as_deref()
                 .and_then(sanitize_local_cwd)
-                .unwrap_or_else(|| self.shared.default_cwd.clone());
+                .unwrap_or_else(|| self.shared.read(cx).default_cwd.clone());
 
             if !self.win.workspace.contains_pane(pane_id) {
-                let tab_title = self.initial_title_for_summary(Some(summary), &pane_cwd);
+                let tab_title = self.initial_title_for_summary(Some(summary), &pane_cwd, cx);
                 if let Some(existing_project_id) = self.find_project_by_path(&pane_cwd) {
                     self.add_tab_to(existing_project_id, &tab_title, pane_id);
                 } else {
                     let saved_meta = self
                         .shared
+                        .read(cx)
                         .persisted_ui
                         .find_workspace_by_root(&pane_cwd)
                         .cloned();
@@ -4164,7 +4170,10 @@ impl WorkspaceView {
                         .filter(|ws| !ws.name.trim().is_empty() && ws.name.trim() != "/")
                         .map(|ws| ws.name.clone())
                         .unwrap_or_else(|| {
-                            default_workspace_name(&pane_cwd, self.shared.home_dir.as_deref())
+                            default_workspace_name(
+                                &pane_cwd,
+                                self.shared.read(cx).home_dir.as_deref(),
+                            )
                         });
                     let added = self.add_workspace(&project_name, &pane_cwd, &tab_title, pane_id);
                     if let Some((project_id, ws)) = added.zip(saved_meta) {
@@ -4180,8 +4189,9 @@ impl WorkspaceView {
                 }
             }
 
-            self.refresh_tab_metadata_for_pane(pane_id);
+            self.refresh_tab_metadata_for_pane(pane_id, cx);
             self.shared
+                .read(cx)
                 .daemon
                 .attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             attached_any = true;
@@ -4196,7 +4206,7 @@ impl WorkspaceView {
         }
 
         if attached_any {
-            self.reconcile_agent_composer_target();
+            self.reconcile_agent_composer_target(cx);
             self.sync_focus(window, cx);
         }
     }
@@ -4205,14 +4215,15 @@ impl WorkspaceView {
         &self,
         summary: Option<&PaneSummary>,
         fallback_cwd: &Path,
+        cx: &App,
     ) -> String {
         let osc = summary
             .and_then(|s| s.title.as_deref())
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| self.shared.read(cx).sanitize(raw));
         let cwd = summary
             .and_then(|s| s.cwd.as_deref())
-            .map(|raw| self.sanitize_path(raw));
-        let fallback = self.sanitized_tab_fallback_title(fallback_cwd);
+            .map(|raw| self.sanitize_path(raw, cx));
+        let fallback = self.sanitized_tab_fallback_title(fallback_cwd, cx);
         smart_session_title(None, osc.as_deref(), cwd.as_deref(), &fallback)
     }
 
@@ -4232,46 +4243,47 @@ impl WorkspaceView {
         rows: u16,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<&mut PaneEntry> {
-        match self.shared.panes.entry(pane_id) {
-            Entry::Occupied(entry) => Some(entry.into_mut()),
-            Entry::Vacant(slot) => {
-                let viewport = match TerminalViewport::new(cols, rows)
-                    .or_else(|_| TerminalViewport::new(DEFAULT_COLS, DEFAULT_ROWS))
-                {
-                    Ok(viewport) => viewport,
-                    Err(err) => {
-                        tracing::error!(%pane_id, error = %err, "failed to allocate terminal viewport");
-                        return None;
-                    }
-                };
-                let canvas = cx.new(|cx| {
-                    let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
-                    self.win.terminal_font.apply_to(&mut canvas, cx);
-                    canvas.set_copy_on_select(
-                        self.win
-                            .copy_on_select
-                            .choice
-                            .unwrap_or(text_keys::COPY_ON_SELECT_DEFAULT),
-                    );
-                    canvas
-                });
-                let canvas_sub =
-                    cx.subscribe_in(&canvas, window, move |view, canvas, event, window, cx| {
-                        view.handle_canvas_event(pane_id, canvas, event, window, cx);
-                    });
-                Some(slot.insert(PaneEntry {
-                    canvas,
-                    told_cwd: false,
-                    _canvas_sub: canvas_sub,
-                    status: PaneStatus::Idle,
-                    title: None,
-                    cwd: None,
-                    last_exit_code: None,
-                    last_applied_seq: None,
-                }))
-            }
+    ) -> Option<Entity<TerminalCanvas>> {
+        if let Some(entry) = self.shared.read(cx).panes.get(&pane_id) {
+            return Some(entry.canvas.clone());
         }
+        let viewport = match TerminalViewport::new(cols, rows)
+            .or_else(|_| TerminalViewport::new(DEFAULT_COLS, DEFAULT_ROWS))
+        {
+            Ok(viewport) => viewport,
+            Err(err) => {
+                tracing::error!(%pane_id, error = %err, "failed to allocate terminal viewport");
+                return None;
+            }
+        };
+        let canvas = cx.new(|cx| {
+            let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
+            self.win.terminal_font.apply_to(&mut canvas, cx);
+            canvas.set_copy_on_select(
+                self.win
+                    .copy_on_select
+                    .choice
+                    .unwrap_or(text_keys::COPY_ON_SELECT_DEFAULT),
+            );
+            canvas
+        });
+        let canvas_sub =
+            cx.subscribe_in(&canvas, window, move |view, canvas, event, window, cx| {
+                view.handle_canvas_event(pane_id, canvas, event, window, cx);
+            });
+        let entry = PaneEntry {
+            canvas: canvas.clone(),
+            told_cwd: false,
+            _canvas_sub: canvas_sub,
+            status: PaneStatus::Idle,
+            title: None,
+            cwd: None,
+            last_exit_code: None,
+            last_applied_seq: None,
+        };
+        self.shared
+            .update(cx, |shared, _| shared.panes.insert(pane_id, entry));
+        Some(canvas)
     }
 
     fn on_pane_spawned(
@@ -4301,31 +4313,33 @@ impl WorkspaceView {
             .as_deref()
             .and_then(Path::to_str)
             .and_then(sanitize_local_cwd);
-        if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx)
-            && entry.cwd.is_none()
-            && let Some(cwd) = valid_initial_cwd.as_ref()
-        {
-            entry.cwd = Some(cwd.to_string_lossy().into_owned());
-        }
+        self.ensure_pane_entry(pane_id, cols, rows, window, cx);
+        self.shared.update(cx, |shared, _| {
+            shared.fill_cwd(pane_id, valid_initial_cwd.as_deref())
+        });
         if let Some(cwd) = valid_initial_cwd.as_ref() {
             self.watch_path(cwd);
         }
 
-        let effective_cwd = valid_initial_cwd.unwrap_or_else(|| self.shared.default_cwd.clone());
+        let effective_cwd =
+            valid_initial_cwd.unwrap_or_else(|| self.shared.read(cx).default_cwd.clone());
 
         match purpose {
             SpawnPurpose::Initial => {
-                let saved_meta = (!self.shared.persisted_hydrated)
+                let saved_meta = (!self.shared.read(cx).persisted_hydrated)
                     .then(|| {
                         self.shared
+                            .read(cx)
                             .persisted_ui
                             .find_workspace_by_root(&effective_cwd)
                             .cloned()
                     })
                     .flatten();
-                let default_ws_name =
-                    default_workspace_name(&effective_cwd, self.shared.home_dir.as_deref());
-                let default_tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
+                let default_ws_name = default_workspace_name(
+                    &effective_cwd,
+                    self.shared.read(cx).home_dir.as_deref(),
+                );
+                let default_tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
                 let project_name = saved_meta
                     .as_ref()
                     .filter(|ws| !ws.name.trim().is_empty() && ws.name.trim() != "/")
@@ -4343,15 +4357,18 @@ impl WorkspaceView {
                         .workspace
                         .set_project_collapsed(project_id, ws.collapsed);
                 }
-                self.shared.persisted_hydrated = true;
+                self.shared
+                    .update(cx, |shared, _| shared.persisted_hydrated = true);
             }
             SpawnPurpose::NewTab { project_id } => {
-                let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
+                let tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
                 if self.add_tab_to(project_id, &tab_title, pane_id) {
                     let _ = self.win.workspace.set_project_collapsed(project_id, false);
                 } else {
-                    let ws_name =
-                        default_workspace_name(&effective_cwd, self.shared.home_dir.as_deref());
+                    let ws_name = default_workspace_name(
+                        &effective_cwd,
+                        self.shared.read(cx).home_dir.as_deref(),
+                    );
                     self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id);
                 }
             }
@@ -4362,24 +4379,26 @@ impl WorkspaceView {
                     .split_pane(target_pane, axis, pane_id)
                     .is_err()
                 {
-                    let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
+                    let tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
                     if let Some(project_id) = self.win.workspace.active_project_id() {
                         self.add_tab_to(project_id, &tab_title, pane_id);
                     } else {
-                        let ws_name =
-                            default_workspace_name(&effective_cwd, self.shared.home_dir.as_deref());
+                        let ws_name = default_workspace_name(
+                            &effective_cwd,
+                            self.shared.read(cx).home_dir.as_deref(),
+                        );
                         self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id);
                     }
                 }
             }
             SpawnPurpose::NewWorkspace { name, root_path } => {
                 self.watch_path(&root_path);
-                let tab_title = self.sanitized_tab_fallback_title(&root_path);
+                let tab_title = self.sanitized_tab_fallback_title(&root_path, cx);
                 self.add_workspace(&name, &root_path, &tab_title, pane_id);
             }
             SpawnPurpose::Recall { .. } | SpawnPurpose::Reopen { .. } => {}
             SpawnPurpose::Restart { replacing_pane } => {
-                self.cleanup_closed_pane_control_plane(replacing_pane);
+                self.cleanup_closed_pane_control_plane(replacing_pane, cx);
                 if self
                     .win
                     .workspace
@@ -4387,50 +4406,65 @@ impl WorkspaceView {
                     .is_ok()
                 {
                     let close_outcome = self.win.workspace.close_pane(replacing_pane);
-                    if let Some(removed) = self.shared.panes.remove(&replacing_pane) {
+                    if let Some(removed) = self
+                        .shared
+                        .update(cx, |shared, _| shared.panes.remove(&replacing_pane))
+                    {
                         removed
                             .canvas
                             .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
                     }
-                    self.shared.last_reported_sizes.remove(&replacing_pane);
+                    self.shared.update(cx, |shared, _| {
+                        shared.last_reported_sizes.remove(&replacing_pane)
+                    });
                     if let Ok(ClosePaneOutcome::Promoted {
                         new_active_pane, ..
                     }) = close_outcome
                     {
-                        self.refresh_tab_metadata_for_pane(new_active_pane);
+                        self.refresh_tab_metadata_for_pane(new_active_pane, cx);
                     }
-                    self.shared.daemon.close_pane(replacing_pane, false);
+                    self.shared
+                        .read(cx)
+                        .daemon
+                        .close_pane(replacing_pane, false);
                     self.prune_stale_overlays();
                 } else {
-                    let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
+                    let tab_title = self.sanitized_tab_fallback_title(&effective_cwd, cx);
                     if let Some(project_id) = self.win.workspace.active_project_id() {
                         self.add_tab_to(project_id, &tab_title, pane_id);
                     } else {
-                        let ws_name =
-                            default_workspace_name(&effective_cwd, self.shared.home_dir.as_deref());
+                        let ws_name = default_workspace_name(
+                            &effective_cwd,
+                            self.shared.read(cx).home_dir.as_deref(),
+                        );
                         self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id);
                     }
                 }
             }
         }
 
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         self.evict_hidden_tab_images(Some(window), cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
         self.shared
+            .read(cx)
             .daemon
             .attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
-        self.shared.daemon.list_pane_pids();
-        if !std::mem::take(&mut self.shared.hold_spawn_save) {
-            self.schedule_ui_state_save();
+        self.shared.read(cx).daemon.list_pane_pids();
+        let hold = self
+            .shared
+            .update(cx, |shared, _| std::mem::take(&mut shared.hold_spawn_save));
+        if !hold {
+            self.schedule_ui_state_save(cx);
         }
     }
 
     fn sync_pane_attention(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        let effective = self.shared.effective_pane_status(pane_id);
+        let effective = self.shared.read(cx).effective_pane_status(pane_id);
         if let Some(canvas) = self
             .shared
+            .read(cx)
             .panes
             .get(&pane_id)
             .map(|entry| entry.canvas.clone())
@@ -4439,18 +4473,18 @@ impl WorkspaceView {
                 canvas.set_pane_status(effective, cx);
             });
         }
-        self.refresh_tab_metadata_for_pane(pane_id);
+        self.refresh_tab_metadata_for_pane(pane_id, cx);
     }
 
     fn sync_all_pane_attention(&mut self, cx: &mut Context<Self>) {
-        let pane_ids: Vec<PaneId> = self.shared.panes.keys().copied().collect();
+        let pane_ids: Vec<PaneId> = self.shared.read(cx).panes.keys().copied().collect();
         for pane_id in pane_ids {
             self.sync_pane_attention(pane_id, cx);
         }
     }
 
-    fn refresh_tab_metadata_for_pane(&mut self, pane_id: PaneId) {
-        self.forget_ended_wait(pane_id);
+    fn refresh_tab_metadata_for_pane(&mut self, pane_id: PaneId, cx: &mut App) {
+        self.forget_ended_wait(pane_id, cx);
         let target_tab = self
             .win
             .workspace
@@ -4464,19 +4498,25 @@ impl WorkspaceView {
             return;
         };
 
-        let cursor_state = aggregate_cursor_state(
-            tab_pane_ids
-                .iter()
-                .map(|id| pane_status_to_cursor_state(self.shared.effective_pane_status(*id))),
-        );
+        let cursor_state = aggregate_cursor_state(tab_pane_ids.iter().map(|id| {
+            pane_status_to_cursor_state(self.shared.read(cx).effective_pane_status(*id))
+        }));
 
-        let resolved_title = self.shared.panes.get(&tab_active_pane).and_then(|entry| {
-            let osc = entry.title.as_deref().map(|raw| self.sanitize(raw));
-            let cwd = entry.cwd.as_deref().map(|raw| self.sanitize_path(raw));
-            let resumed = self.resumed_name(tab_active_pane);
-            let resolved = smart_session_title(resumed, osc.as_deref(), cwd.as_deref(), "");
-            (!resolved.is_empty()).then_some(resolved)
-        });
+        let resolved_title = self
+            .shared
+            .read(cx)
+            .panes
+            .get(&tab_active_pane)
+            .and_then(|entry| {
+                let osc = entry
+                    .title
+                    .as_deref()
+                    .map(|raw| self.shared.read(cx).sanitize(raw));
+                let cwd = entry.cwd.as_deref().map(|raw| self.sanitize_path(raw, cx));
+                let resumed = self.resumed_name(tab_active_pane, cx);
+                let resolved = smart_session_title(resumed, osc.as_deref(), cwd.as_deref(), "");
+                (!resolved.is_empty()).then_some(resolved)
+            });
 
         let _ = self
             .win
@@ -4484,12 +4524,13 @@ impl WorkspaceView {
             .set_tab_metadata(tab_id, resolved_title, cursor_state);
     }
 
-    fn active_cwd(&self) -> PathBuf {
+    fn active_cwd(&self, cx: &App) -> PathBuf {
+        let shared = self.shared.read(cx);
         let pane_cwd = self
             .win
             .workspace
             .active_pane()
-            .and_then(|pane_id| self.shared.panes.get(&pane_id))
+            .and_then(|pane_id| shared.panes.get(&pane_id))
             .and_then(|p| p.cwd.as_deref());
         let project_root = self
             .win
@@ -4499,17 +4540,14 @@ impl WorkspaceView {
         resolve_quick_terminal_cwd(
             pane_cwd,
             project_root,
-            self.shared.home_dir.as_deref(),
-            &self.shared.default_cwd,
+            shared.home_dir.as_deref(),
+            &shared.default_cwd,
         )
     }
 
-    fn pane_cwd_for(&self, pane_id: PaneId) -> PathBuf {
-        let pane_cwd = self
-            .shared
-            .panes
-            .get(&pane_id)
-            .and_then(|p| p.cwd.as_deref());
+    fn pane_cwd_for(&self, pane_id: PaneId, cx: &App) -> PathBuf {
+        let shared = self.shared.read(cx);
+        let pane_cwd = shared.panes.get(&pane_id).and_then(|p| p.cwd.as_deref());
         let project_root = self
             .win
             .workspace
@@ -4520,14 +4558,14 @@ impl WorkspaceView {
         resolve_quick_terminal_cwd(
             pane_cwd,
             project_root,
-            self.shared.home_dir.as_deref(),
-            &self.shared.default_cwd,
+            shared.home_dir.as_deref(),
+            &shared.default_cwd,
         )
     }
 
     fn default_terminal_size(&self, cx: &App) -> TerminalSize {
         if let Some(pane_id) = self.win.workspace.active_pane()
-            && let Some(entry) = self.shared.panes.get(&pane_id)
+            && let Some(entry) = self.shared.read(cx).panes.get(&pane_id)
         {
             let viewport = entry.canvas.read(cx).viewport();
             return TerminalSize {
@@ -4552,13 +4590,12 @@ impl WorkspaceView {
         purpose: SpawnPurpose,
         cx: &App,
     ) {
+        let shared = self.shared.read(cx);
         let size = self.default_terminal_size(cx);
-        let validated_cwd = cwd.to_str().and_then(sanitize_local_cwd).or_else(|| {
-            self.shared
-                .default_cwd
-                .to_str()
-                .and_then(sanitize_local_cwd)
-        });
+        let validated_cwd = cwd
+            .to_str()
+            .and_then(sanitize_local_cwd)
+            .or_else(|| shared.default_cwd.to_str().and_then(sanitize_local_cwd));
         let request = SpawnPaneRequest {
             cwd: validated_cwd.map(|p| p.to_string_lossy().into_owned()),
             shell: self.shell_for_new_terminal(),
@@ -4566,16 +4603,16 @@ impl WorkspaceView {
             env: Vec::new(),
             size,
         };
-        self.shared.daemon.spawn_pane(request, title, purpose);
+        shared.daemon.spawn_pane(request, title, purpose);
     }
 
     fn action_quick_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_settings(window, cx);
         self.blur_agent_composer();
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         let project = self.win.workspace.active_project_id();
         let from = self.win.workspace.active_pane();
-        let cwd = self.new_terminal_cwd(self.active_cwd(), from, project);
+        let cwd = self.new_terminal_cwd(self.active_cwd(cx), from, project, cx);
         if let Some(project_id) = project {
             self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
         } else {
@@ -4599,13 +4636,14 @@ impl WorkspaceView {
 
     /// Asks for the tab and nothing else: a reconnect does this without the person.
     fn spawn_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
+        let shared = self.shared.read(cx);
         self.blur_agent_composer();
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         let _ = self.win.workspace.set_project_collapsed(project_id, false);
         let active = self.win.workspace.active_project_id() == Some(project_id);
         let from = self.win.workspace.active_pane().filter(|_| active);
         let cwd = if active {
-            self.active_cwd()
+            self.active_cwd(cx)
         } else {
             let project_root = self
                 .win
@@ -4617,17 +4655,17 @@ impl WorkspaceView {
             resolve_quick_terminal_cwd(
                 None,
                 project_root,
-                self.shared.home_dir.as_deref(),
-                &self.shared.default_cwd,
+                shared.home_dir.as_deref(),
+                &shared.default_cwd,
             )
         };
-        let cwd = self.new_terminal_cwd(cwd, from, Some(project_id));
+        let cwd = self.new_terminal_cwd(cwd, from, Some(project_id), cx);
         self.spawn_pane_request(cwd, None, SpawnPurpose::NewTab { project_id }, cx);
     }
 
     /// Whether a terminal action must be dropped, saying why in the footer.
     fn refuse_while_disconnected(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.shared.daemon.accepts_pane_ops() {
+        if self.shared.read(cx).daemon.accepts_pane_ops() {
             return false;
         }
         self.win.notices.offline = true;
@@ -4654,7 +4692,7 @@ impl WorkspaceView {
             return;
         }
         self.leave_settings(window, cx);
-        let cwd = self.pane_cwd_for(target_pane);
+        let cwd = self.pane_cwd_for(target_pane, cx);
         self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis }, cx);
     }
 
@@ -4715,22 +4753,26 @@ impl WorkspaceView {
         }
         for pane_id in pane_ids {
             let _ = self.win.workspace.close_pane(pane_id);
-            if let Some(removed) = self.shared.panes.remove(&pane_id) {
+            if let Some(removed) = self
+                .shared
+                .update(cx, |shared, _| shared.panes.remove(&pane_id))
+            {
                 removed
                     .canvas
                     .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
             }
-            self.shared.last_reported_sizes.remove(&pane_id);
-            self.cleanup_closed_pane_control_plane(pane_id);
-            self.shared.daemon.close_pane(pane_id, false);
+            self.shared
+                .update(cx, |shared, _| shared.last_reported_sizes.remove(&pane_id));
+            self.cleanup_closed_pane_control_plane(pane_id, cx);
+            self.shared.read(cx).daemon.close_pane(pane_id, false);
         }
         self.prune_stale_overlays();
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
-        self.shared.daemon.list_pane_pids();
-        self.schedule_ui_state_save();
+        self.shared.read(cx).daemon.list_pane_pids();
+        self.schedule_ui_state_save(cx);
     }
 
     fn action_close_workspace(
@@ -4746,7 +4788,7 @@ impl WorkspaceView {
             .projects()
             .iter()
             .any(|p| p.id == project_id && !p.tabs.is_empty())
-            || self.shared.resume.has_shells(project_id);
+            || self.shared.read(cx).resume.has_shells(project_id);
         if !has_panes {
             self.close_workspace(project_id, window, cx);
         } else {
@@ -4769,29 +4811,33 @@ impl WorkspaceView {
         let Ok(mut pane_ids) = self.win.workspace.close_project(project_id) else {
             return;
         };
-        pane_ids.extend(
-            self.shared
+        pane_ids.extend(self.shared.update(cx, |shared, _| {
+            shared
                 .resume
-                .drop_workspace(project_id, &self.win.workspace),
-        );
+                .drop_workspace(project_id, &self.win.workspace)
+        }));
         self.win.resume.standing_in.remove(&project_id);
         for pane_id in pane_ids {
-            if let Some(removed) = self.shared.panes.remove(&pane_id) {
+            if let Some(removed) = self
+                .shared
+                .update(cx, |shared, _| shared.panes.remove(&pane_id))
+            {
                 removed
                     .canvas
                     .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
             }
-            self.shared.last_reported_sizes.remove(&pane_id);
-            self.cleanup_closed_pane_control_plane(pane_id);
-            self.shared.daemon.close_pane(pane_id, false);
+            self.shared
+                .update(cx, |shared, _| shared.last_reported_sizes.remove(&pane_id));
+            self.cleanup_closed_pane_control_plane(pane_id, cx);
+            self.shared.read(cx).daemon.close_pane(pane_id, false);
         }
         self.prune_stale_overlays();
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
-        self.shared.daemon.list_pane_pids();
-        self.schedule_ui_state_save();
+        self.shared.read(cx).daemon.list_pane_pids();
+        self.schedule_ui_state_save(cx);
     }
 
     fn close_pane_local_and_remote(
@@ -4806,32 +4852,36 @@ impl WorkspaceView {
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         let prev_pane = self.win.workspace.active_pane();
         let close_outcome = self.win.workspace.close_pane(pane_id);
-        if let Some(removed) = self.shared.panes.remove(&pane_id) {
+        if let Some(removed) = self
+            .shared
+            .update(cx, |shared, _| shared.panes.remove(&pane_id))
+        {
             removed
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
-        self.shared.last_reported_sizes.remove(&pane_id);
-        self.cleanup_closed_pane_control_plane(pane_id);
+        self.shared
+            .update(cx, |shared, _| shared.last_reported_sizes.remove(&pane_id));
+        self.cleanup_closed_pane_control_plane(pane_id, cx);
         if let Ok(ClosePaneOutcome::Promoted {
             new_active_pane, ..
         }) = close_outcome
         {
-            self.refresh_tab_metadata_for_pane(new_active_pane);
+            self.refresh_tab_metadata_for_pane(new_active_pane, cx);
         }
-        self.shared.daemon.close_pane(pane_id, false);
+        self.shared.read(cx).daemon.close_pane(pane_id, false);
         self.prune_stale_overlays();
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
-        self.shared.daemon.list_pane_pids();
-        self.schedule_ui_state_save();
+        self.shared.read(cx).daemon.list_pane_pids();
+        self.schedule_ui_state_save(cx);
     }
 
-    fn action_toggle_pin_tab(&mut self, tab_id: TabId) {
+    fn action_toggle_pin_tab(&mut self, tab_id: TabId, cx: &App) {
         if self.win.workspace.toggle_pin_tab(tab_id).is_ok() {
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
         }
     }
 
@@ -4844,7 +4894,7 @@ impl WorkspaceView {
     ) {
         self.leave_settings(window, cx);
         if self.win.workspace.toggle_zoom_pane(tab_id, pane_id).is_ok() {
-            self.reconcile_agent_composer_target();
+            self.reconcile_agent_composer_target(cx);
             self.sync_focus(window, cx);
         }
     }
@@ -4857,7 +4907,7 @@ impl WorkspaceView {
         }
     }
 
-    fn action_cycle_workspace_color(&mut self) {
+    fn action_cycle_workspace_color(&mut self, cx: &App) {
         let Some(project) = self.win.workspace.active_project() else {
             return;
         };
@@ -4874,18 +4924,18 @@ impl WorkspaceView {
                 .set_project_color(project_id, next_color)
                 .is_ok()
         {
-            self.schedule_ui_state_save();
+            self.schedule_ui_state_save(cx);
         }
     }
 
     fn action_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_settings(window, cx);
         self.blur_agent_composer();
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         // A new workspace has no folder of its own yet.
         let from = self.win.workspace.active_pane();
-        let cwd = self.new_terminal_cwd(self.active_cwd(), from, None);
-        let base_name = default_workspace_name(&cwd, self.shared.home_dir.as_deref());
+        let cwd = self.new_terminal_cwd(self.active_cwd(cx), from, None, cx);
+        let base_name = default_workspace_name(&cwd, self.shared.read(cx).home_dir.as_deref());
         let name = if self
             .win
             .workspace
@@ -4923,7 +4973,7 @@ impl WorkspaceView {
 
     fn action_restart_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blur_agent_composer();
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         let Some(active_pane) = self.win.workspace.active_pane() else {
             self.action_new_tab(window, cx);
             return;
@@ -4942,7 +4992,7 @@ impl WorkspaceView {
         }
         let prev_pane = self.win.workspace.active_pane();
         let _ = self.win.workspace.focus_direction(direction);
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
     }
@@ -4969,7 +5019,7 @@ impl WorkspaceView {
         let (project_id, tab_id) = (project.id, tab.id);
         self.leave_settings(window, cx);
         let _ = self.win.workspace.select_tab(project_id, tab_id);
-        self.reconcile_agent_composer_target();
+        self.reconcile_agent_composer_target(cx);
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);
@@ -4981,7 +5031,7 @@ impl WorkspaceView {
             .win
             .workspace
             .active_pane()
-            .and_then(|pane_id| self.shared.panes.get(&pane_id))
+            .and_then(|pane_id| self.shared.read(cx).panes.get(&pane_id))
             .map(|entry| entry.canvas.clone())
         else {
             return false;
@@ -4994,7 +5044,7 @@ impl WorkspaceView {
             .win
             .workspace
             .active_pane()
-            .and_then(|id| self.shared.panes.get(&id))
+            .and_then(|id| self.shared.read(cx).panes.get(&id))
             .map(|entry| entry.canvas.clone())
         else {
             return false;
@@ -5007,7 +5057,7 @@ impl WorkspaceView {
             .win
             .workspace
             .active_pane()
-            .and_then(|id| self.shared.panes.get(&id))
+            .and_then(|id| self.shared.read(cx).panes.get(&id))
             .map(|entry| entry.canvas.clone())
         else {
             return false;
@@ -5024,6 +5074,7 @@ impl WorkspaceView {
             .unwrap_or_default();
         let hidden_canvases: Vec<Entity<TerminalCanvas>> = self
             .shared
+            .read(cx)
             .panes
             .iter()
             .filter(|&(&pane_id, _)| !visible.contains(&pane_id))
@@ -5039,16 +5090,15 @@ impl WorkspaceView {
     }
 
     fn resync_visible_kitty_images(&self, cx: &App) {
+        let shared = self.shared.read(cx);
         let Some(tab) = self.win.workspace.active_tab() else {
             return;
         };
         for pane_id in tab.root.pane_ids() {
-            if let Some(entry) = self.shared.panes.get(&pane_id)
+            if let Some(entry) = shared.panes.get(&pane_id)
                 && entry.canvas.read(cx).viewport().needs_kitty_resync()
             {
-                self.shared
-                    .daemon
-                    .attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
+                shared.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
             }
         }
     }
@@ -5072,7 +5122,7 @@ impl WorkspaceView {
             PaletteCommand::NewWorkspace => self.action_new_workspace(window, cx),
             PaletteCommand::RenameWorkspace => {
                 if let Some(project_id) = self.win.workspace.active_project_id() {
-                    self.set_sidebar_open(true);
+                    self.set_sidebar_open(true, cx);
                     self.start_inline_rename(
                         RenameTarget::Workspace(project_id),
                         RenameSurface::Sidebar,
@@ -5086,7 +5136,7 @@ impl WorkspaceView {
             PaletteCommand::RenameTab => {
                 if let Some(tab) = self.win.workspace.active_tab() {
                     let tab_id = tab.id;
-                    self.set_sidebar_open(true);
+                    self.set_sidebar_open(true, cx);
                     if let Some(project_id) = self.win.workspace.active_project_id() {
                         let _ = self.win.workspace.set_project_collapsed(project_id, false);
                     }
@@ -5116,7 +5166,7 @@ impl WorkspaceView {
                     }
                     // Single-pane unzoomed tab has no pane header bar: rename the active tab cleanly in Sidebar.
                     let tab_id = tab.id;
-                    self.set_sidebar_open(true);
+                    self.set_sidebar_open(true, cx);
                     if let Some(project_id) = self.win.workspace.active_project_id() {
                         let _ = self.win.workspace.set_project_collapsed(project_id, false);
                     }
@@ -5133,10 +5183,10 @@ impl WorkspaceView {
             PaletteCommand::TogglePinTab => {
                 if let Some(tab) = self.win.workspace.active_tab() {
                     let tab_id = tab.id;
-                    self.action_toggle_pin_tab(tab_id);
+                    self.action_toggle_pin_tab(tab_id, cx);
                 }
             }
-            PaletteCommand::CycleWorkspaceColor => self.action_cycle_workspace_color(),
+            PaletteCommand::CycleWorkspaceColor => self.action_cycle_workspace_color(cx),
             PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, window, cx),
             PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, window, cx),
             PaletteCommand::TogglePaneZoom => self.action_toggle_active_pane_zoom(window, cx),
@@ -5204,6 +5254,7 @@ impl WorkspaceView {
             PaletteCommand::ShowNotices => self.open_notices(window, cx),
             PaletteCommand::RefreshControlPlane => {
                 self.shared
+                    .read(cx)
                     .daemon
                     .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
             }
@@ -5234,7 +5285,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.win.workspace.active_pane() != Some(pane_id)
-            || !self.shared.panes.contains_key(&pane_id)
+            || !self.shared.read(cx).panes.contains_key(&pane_id)
             || self.has_modal_or_inline_focus()
             || !matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
         {
@@ -5539,7 +5590,7 @@ impl WorkspaceView {
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
         if self.win.control_plane.asks_hub.open {
             if self.win.asks_hub_deny.editing().is_some() {
-                let Some(editing_ask_id) = self.sync_asks_hub_deny_reason_editing() else {
+                let Some(editing_ask_id) = self.sync_asks_hub_deny_reason_editing(cx) else {
                     // Target ask disappeared, changed, or became non-actionable while editing:
                     // cancel editing + clear draft and swallow this keystroke so text input never
                     // leaks into a hub shortcut (`s`/`n`/`v`/`Enter`).
@@ -5570,12 +5621,12 @@ impl WorkspaceView {
                             && !mods.shift
                             && self.win.control_plane.asks_hub.selected_ask_id.as_deref()
                                 == Some(editing_ask_id.as_str())
-                            && self.ask_is_actionable(&editing_ask_id)
+                            && self.ask_is_actionable(&editing_ask_id, cx)
                         {
-                            self.resolve_ask_decision(&editing_ask_id, ApprovalDecision::Deny);
+                            self.resolve_ask_decision(&editing_ask_id, ApprovalDecision::Deny, cx);
                         } else if self.win.control_plane.asks_hub.selected_ask_id.as_deref()
                             != Some(editing_ask_id.as_str())
-                            || !self.ask_is_actionable(&editing_ask_id)
+                            || !self.ask_is_actionable(&editing_ask_id, cx)
                         {
                             self.cancel_asks_hub_deny_reason_editing();
                         }
@@ -5636,13 +5687,13 @@ impl WorkspaceView {
                     if key == "up" {
                         self.win
                             .control_plane
-                            .select_prev_ask(&self.shared.control_plane);
+                            .select_prev_ask(&self.shared.read(cx).control_plane);
                     } else {
                         self.win
                             .control_plane
-                            .select_next_ask(&self.shared.control_plane);
+                            .select_next_ask(&self.shared.read(cx).control_plane);
                     }
-                    self.scroll_asks_hub_to_selected();
+                    self.scroll_asks_hub_to_selected(cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -5652,7 +5703,7 @@ impl WorkspaceView {
                         && let Some(pane_id) = self
                             .win
                             .control_plane
-                            .selected_ask(&self.shared.control_plane)
+                            .selected_ask(&self.shared.read(cx).control_plane)
                             .and_then(|ask| ask.pane_id)
                             .filter(|pid| self.win.workspace.contains_pane(*pid))
                     {
@@ -5675,7 +5726,7 @@ impl WorkspaceView {
                         let selected = self
                             .win
                             .control_plane
-                            .selected_ask(&self.shared.control_plane)
+                            .selected_ask(&self.shared.read(cx).control_plane)
                             .map(|a| a.ask_id.clone());
                         if matches!(shortcut, HubShortcut::Approve | HubShortcut::Deny) {
                             // Also when the decision is refused: a held key does not retry.
@@ -5687,20 +5738,21 @@ impl WorkspaceView {
                         }
                         match (shortcut, selected) {
                             (HubShortcut::Approve, Some(ask_id)) => {
-                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve, cx);
                             }
                             (HubShortcut::Deny, Some(ask_id)) => {
-                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                                self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny, cx);
                             }
                             (HubShortcut::Inspect, Some(ask_id)) => {
-                                self.win
-                                    .control_plane
-                                    .toggle_inspect_ask(&self.shared.control_plane, &ask_id);
+                                self.win.control_plane.toggle_inspect_ask(
+                                    &self.shared.read(cx).control_plane,
+                                    &ask_id,
+                                );
                             }
                             (HubShortcut::Dismiss, Some(ask_id)) => {
-                                self.ask_dismiss_questions(Some(&ask_id));
+                                self.ask_dismiss_questions(Some(&ask_id), cx);
                             }
-                            (HubShortcut::DismissOld, _) => self.ask_dismiss_questions(None),
+                            (HubShortcut::DismissOld, _) => self.ask_dismiss_questions(None, cx),
                             _ => {}
                         }
                         cx.notify();
@@ -5975,7 +6027,7 @@ impl WorkspaceView {
                         if self.win.agent_composer_focused && self.paste_into_agent_composer(cx) {
                             cx.notify();
                         }
-                        if self.agent_peer_filter_captures_keys()
+                        if self.agent_peer_filter_captures_keys(cx)
                             && let Some(text) =
                                 cx.read_from_clipboard().and_then(|item| item.text())
                             && self.win.agent_peer_filter.push_str(&text)
@@ -6015,7 +6067,7 @@ impl WorkspaceView {
         }
 
         // The Agent View peer filter captures typing only while focused.
-        if in_agent_view && self.agent_peer_filter_captures_keys() {
+        if in_agent_view && self.agent_peer_filter_captures_keys(cx) {
             match key {
                 "escape" => {
                     if self.win.agent_peer_filter.query.is_empty() {
@@ -6059,7 +6111,10 @@ impl WorkspaceView {
         // Pasted input never auto-executes; sending requires an unmodified non-held `Enter`.
         if in_agent_view && self.win.agent_composer_focused {
             if self.redactor.is_none()
-                || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
+                || !matches!(
+                    self.shared.read(cx).daemon_state,
+                    DaemonConnectionState::Connected
+                )
             {
                 self.blur_agent_composer();
                 if !ks.is_modifier_key() {
@@ -6068,7 +6123,7 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
-            self.reconcile_agent_composer_target();
+            self.reconcile_agent_composer_target(cx);
             if !self.win.agent_composer_focused || self.win.agent_composer_target.is_none() {
                 if !ks.is_modifier_key() {
                     cx.stop_propagation();
@@ -6213,8 +6268,9 @@ impl WorkspaceView {
     }
 
     /// Whether the peer of that name is open; `None` when it is not in the list.
-    fn peer_open(&self, name: &str) -> Option<bool> {
+    fn peer_open(&self, name: &str, cx: &App) -> Option<bool> {
         self.shared
+            .read(cx)
             .control_plane
             .mthop_peers
             .iter()
@@ -6223,29 +6279,30 @@ impl WorkspaceView {
     }
 
     /// The peers as the Agent View shows them, sanitised.
-    fn agent_peer_items(&self) -> Vec<AgentPeerItem> {
+    fn agent_peer_items(&self, cx: &App) -> Vec<AgentPeerItem> {
+        let shared = self.shared.read(cx);
         let mut questions: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
-        for ask in &self.shared.control_plane.pending_asks {
+        for ask in &shared.control_plane.pending_asks {
             if let Some((asker, asked)) =
-                agent_question_parties(ask, &self.shared.control_plane.mthop_peers)
+                agent_question_parties(ask, &shared.control_plane.mthop_peers)
             {
-                let text = self.shared.question_texts.get(&ask.ask_id);
+                let text = shared.question_texts.get(&ask.ask_id);
                 questions.entry(asker).or_default().push(AskedQuestion {
                     asked: text.map(|text| text.asked.clone()).unwrap_or_default(),
-                    asked_open: self.peer_open(asked),
+                    asked_open: self.peer_open(asked, cx),
                     sent_at_ms: ask.created_at_ms,
                     first_line: text.map(|text| text.first_line.clone()).unwrap_or_default(),
                 });
             }
         }
 
-        self.shared
+        shared
             .control_plane
             .mthop_peers
             .iter()
             .enumerate()
             .map(|(index, peer)| {
-                let sanitized_name = self.sanitize(&peer.name);
+                let sanitized_name = shared.sanitize(&peer.name);
                 let name = if sanitized_name.trim().is_empty() {
                     SharedString::from("peer")
                 } else {
@@ -6254,10 +6311,10 @@ impl WorkspaceView {
                 let agent = peer
                     .agent
                     .as_deref()
-                    .map(|raw| self.sanitize(raw))
+                    .map(|raw| shared.sanitize(raw))
                     .filter(|s| !s.trim().is_empty())
                     .map(SharedString::from);
-                let place = self.shared.control_plane.mthop_places.get(index);
+                let place = shared.control_plane.mthop_places.get(index);
                 let link = match place.map(|place| place.location) {
                     None => PeerLink::Unknown,
                     Some(MthopPeerLocation::InPane(pane_id))
@@ -6265,7 +6322,7 @@ impl WorkspaceView {
                     {
                         PeerLink::InPane {
                             pane_id,
-                            title: SharedString::from(self.pane_display_title(pane_id)),
+                            title: SharedString::from(self.pane_display_title(pane_id, cx)),
                         }
                     }
                     Some(MthopPeerLocation::InPane(_)) => PeerLink::NotHere,
@@ -6307,16 +6364,17 @@ impl WorkspaceView {
         project: &ProjectState,
         display_title: &str,
         badge: SessionBadgeKind,
+        cx: &App,
     ) -> (Option<SharedString>, SharedString) {
-        let tab_cwd = self.pane_cwd_or_project(tab.active_pane, project);
+        let tab_cwd = self.pane_cwd_or_project(tab.active_pane, project, cx);
         let git_branch = self
-            .git_snapshot_for_path(&tab_cwd)
+            .git_snapshot_for_path(&tab_cwd, cx)
             .map(|summary| summary.head_label);
-        let folded_path = self.sanitize_path(&tab_cwd.to_string_lossy());
+        let folded_path = self.sanitize_path(&tab_cwd.to_string_lossy(), cx);
         let foreground_proc = self
             .monitor_state
             .foreground_process(tab.active_pane)
-            .map(|raw| self.sanitize(raw));
+            .map(|raw| self.shared.read(cx).sanitize(raw));
         resolve_tab_subline(
             display_title,
             git_branch.as_deref(),
@@ -6332,14 +6390,15 @@ impl WorkspaceView {
         window_width: f32,
         cx: &App,
     ) -> TitlebarState {
+        let shared = self.shared.read(cx);
         let (active_workspace, active_tab) = match self.win.workspace.active_project() {
             Some(project) => {
-                let ws_name = SharedString::from(self.sanitize(&project.name));
+                let ws_name = SharedString::from(shared.sanitize(&project.name));
                 let tab_name = project
                     .tabs
                     .iter()
                     .find(|t| t.id == project.active_tab)
-                    .map(|tab| SharedString::from(self.tab_display_title(tab, project)));
+                    .map(|tab| SharedString::from(self.tab_display_title(tab, project, cx)));
                 (Some(ws_name), tab_name)
             }
             None => (None, None),
@@ -6352,14 +6411,14 @@ impl WorkspaceView {
         };
         TitlebarState {
             sidebar_open: self.win.sidebar_open,
-            waiting: self.any_pane_waiting(),
+            waiting: self.any_pane_waiting(cx),
             is_fullscreen,
             window_width,
             active_workspace,
             active_tab,
             surface_mode: self.win.control_plane.surface_mode,
-            pending_asks_count: self.shared.control_plane.actionable_ask_count(),
-            highest_ask_priority: self.shared.control_plane.highest_priority(),
+            pending_asks_count: shared.control_plane.actionable_ask_count(),
+            highest_ask_priority: shared.control_plane.highest_priority(),
             asks_hub_open: self.win.control_plane.asks_hub.open,
             settings_shown: self.win.control_plane.settings_shown,
             update: self.app.model.read(cx).updates().notice(),
@@ -6371,30 +6430,33 @@ impl WorkspaceView {
         ask: &PendingAskSummary,
         selected_id: Option<&str>,
         expanded_id: Option<&str>,
+        cx: &App,
     ) -> AsksHubAskItem {
+        let shared = self.shared.read(cx);
         let resolvable = is_ask_resolvable(ask);
         let in_flight = ask
             .approval_id
-            .is_some_and(|id| self.shared.control_plane.is_resolution_in_flight(id));
+            .is_some_and(|id| shared.control_plane.is_resolution_in_flight(id));
         let live_pane_id = ask
             .pane_id
             .filter(|pid| self.win.workspace.contains_pane(*pid));
-        let pane_label = live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid)));
-        let parties = agent_question_parties(ask, &self.shared.control_plane.mthop_peers);
+        let pane_label =
+            live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid, cx)));
+        let parties = agent_question_parties(ask, &shared.control_plane.mthop_peers);
         let question = parties.map(|(asker, asked)| AgentQuestion {
-            asker: SharedString::from(self.sanitize(asker)),
-            asked: SharedString::from(self.sanitize(asked)),
-            asked_open: self.peer_open(asked),
+            asker: SharedString::from(shared.sanitize(asker)),
+            asked: SharedString::from(shared.sanitize(asked)),
+            asked_open: self.peer_open(asked, cx),
             age: format_age(unix_now_ms(), ask.created_at_ms).map(SharedString::from),
         });
         let expanded = expanded_id == Some(ask.ask_id.as_str());
         let is_hook = ask.source == PendingAskSource::HookApproval;
         let text = card_text(
-            |raw| self.shared.sanitize_control_plane_multiline(raw),
+            |raw| shared.sanitize_control_plane_multiline(raw),
             &ask.title,
             &ask.detail,
             is_hook,
-            self.shared.truncated_ask_ids.contains(&ask.ask_id),
+            shared.truncated_ask_ids.contains(&ask.ask_id),
         );
         // A question between agents is titled from its parties.
         let title = if question.is_some() {
@@ -6410,7 +6472,7 @@ impl WorkspaceView {
         } else if is_hook {
             SharedString::from(text.preview)
         } else {
-            SharedString::from(self.sanitize(&ask.detail))
+            SharedString::from(shared.sanitize(&ask.detail))
         };
         let reason = SharedString::from(text.reason);
         let payload_may_be_truncated = text.cut;
@@ -6447,7 +6509,7 @@ impl WorkspaceView {
         }
     }
 
-    fn build_asks_hub_feedback(&self) -> Option<AsksHubFeedback> {
+    fn build_asks_hub_feedback(&self, cx: &App) -> Option<AsksHubFeedback> {
         self.win
             .control_plane
             .asks_hub
@@ -6457,7 +6519,7 @@ impl WorkspaceView {
                 let detail = fb
                     .detail
                     .as_deref()
-                    .map(|raw| self.sanitize(raw))
+                    .map(|raw| self.shared.read(cx).sanitize(raw))
                     .filter(|s| !s.trim().is_empty());
                 AsksHubFeedback {
                     kind: fb.kind,
@@ -6466,25 +6528,25 @@ impl WorkspaceView {
             })
     }
 
-    fn build_asks_hub_model(&self) -> AsksHubModel {
+    fn build_asks_hub_model(&self, cx: &App) -> AsksHubModel {
+        let shared = self.shared.read(cx);
         let selected_id = self.win.control_plane.asks_hub.selected_ask_id.as_deref();
         let expanded_id = self.win.control_plane.asks_hub.expanded_ask_id.as_deref();
 
-        let items = self
-            .shared
+        let items = shared
             .control_plane
             .pending_asks
             .iter()
-            .map(|ask| self.build_asks_hub_item(ask, selected_id, expanded_id))
+            .map(|ask| self.build_asks_hub_item(ask, selected_id, expanded_id, cx))
             .collect();
 
-        let feedback = self.build_asks_hub_feedback();
+        let feedback = self.build_asks_hub_feedback(cx);
 
         let deny_reason_editing = self.win.asks_hub_deny.editing().is_some_and(|editing_id| {
-            selected_id == Some(editing_id) && self.ask_is_actionable(editing_id)
+            selected_id == Some(editing_id) && self.ask_is_actionable(editing_id, cx)
         });
         let deny_reason_draft = if deny_reason_editing {
-            SharedString::from(self.shared.sanitize_control_plane_text(
+            SharedString::from(shared.sanitize_control_plane_text(
                 &self.win.control_plane.asks_hub.deny_reason_draft,
                 MAX_DENY_REASON_DRAFT_BYTES,
             ))
@@ -6493,46 +6555,47 @@ impl WorkspaceView {
         };
 
         AsksHubModel {
-            level: self.shared.daemon.approval_level_in_force(),
+            level: shared.daemon.approval_level_in_force(),
             open_generation: self.win.asks_hub_generation,
-            total_count: self.shared.control_plane.total_pending_asks(),
-            blocking_count: self.shared.control_plane.blocking_ask_count(),
+            total_count: shared.control_plane.total_pending_asks(),
+            blocking_count: shared.control_plane.blocking_ask_count(),
             items,
             feedback,
             deny_reason_editing,
             deny_reason_draft,
             keys_held: self.win.asks_hub_deny.keys_held(),
-            dismiss: self.dismiss_view(),
+            dismiss: self.dismiss_view(cx),
         }
     }
 
-    fn pane_has_hook_capability(&self, pane_id: PaneId) -> bool {
-        self.shared.control_plane.hook_events.iter().any(|ev| {
+    fn pane_has_hook_capability(&self, pane_id: PaneId, cx: &App) -> bool {
+        let shared = self.shared.read(cx);
+        shared.control_plane.hook_events.iter().any(|ev| {
             ev.event.pane_id == Some(pane_id)
-                && same_run(ev.instance_id, self.shared.control_plane.hook_instance)
-        }) || self
-            .shared
+                && same_run(ev.instance_id, shared.control_plane.hook_instance)
+        }) || shared
             .control_plane
             .pending_asks
             .iter()
             .any(|ask| ask.source == PendingAskSource::HookApproval && ask.pane_id == Some(pane_id))
     }
 
-    fn pane_cwd_basename(&self, pane_id: PaneId, project: &ProjectState) -> String {
-        let cwd = self.pane_cwd_or_project(pane_id, project);
-        let folded = self.sanitize_path(&cwd.to_string_lossy());
+    fn pane_cwd_basename(&self, pane_id: PaneId, project: &ProjectState, cx: &App) -> String {
+        let cwd = self.pane_cwd_or_project(pane_id, project, cx);
+        let folded = self.sanitize_path(&cwd.to_string_lossy(), cx);
         if folded == "~" {
             return "~".to_owned();
         }
         cwd.file_name()
             .and_then(|name| name.to_str())
-            .map(|name| self.sanitize(name))
+            .map(|name| self.shared.read(cx).sanitize(name))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s != "/" && s != "\\")
             .unwrap_or(folded)
     }
 
-    fn build_agent_view_model(&self) -> AgentViewModel {
+    fn build_agent_view_model(&self, cx: &App) -> AgentViewModel {
+        let shared = self.shared.read(cx);
         let active_pane = self
             .win
             .workspace
@@ -6544,7 +6607,7 @@ impl WorkspaceView {
             .timeline_filter_pane
             .filter(|pid| self.win.workspace.contains_pane(*pid));
         let timeline_filter_label =
-            timeline_filter_pane.map(|pid| SharedString::from(self.pane_display_title(pid)));
+            timeline_filter_pane.map(|pid| SharedString::from(self.pane_display_title(pid, cx)));
 
         let mut sessions: Vec<AgentSessionItem> = Vec::new();
         let mut seen_panes: HashSet<PaneId> = HashSet::new();
@@ -6554,14 +6617,16 @@ impl WorkspaceView {
                     if !seen_panes.insert(pane_id) {
                         continue;
                     }
-                    let status = self.shared.effective_pane_status(pane_id);
+                    let status = shared.effective_pane_status(pane_id);
                     sessions.push(AgentSessionItem {
                         pane_id,
-                        title: SharedString::from(self.pane_display_title(pane_id)),
-                        cwd_basename: SharedString::from(self.pane_cwd_basename(pane_id, project)),
-                        badge: self.pane_badge(pane_id),
+                        title: SharedString::from(self.pane_display_title(pane_id, cx)),
+                        cwd_basename: SharedString::from(
+                            self.pane_cwd_basename(pane_id, project, cx),
+                        ),
+                        badge: self.pane_badge(pane_id, cx),
                         cursor_state: pane_status_to_cursor_state(status),
-                        has_hook_capability: self.pane_has_hook_capability(pane_id),
+                        has_hook_capability: self.pane_has_hook_capability(pane_id, cx),
                         is_active_pane: active_pane == Some(pane_id),
                         is_timeline_filtered: timeline_filter_pane == Some(pane_id),
                     });
@@ -6569,18 +6634,17 @@ impl WorkspaceView {
             }
         }
 
-        let peers = self.agent_peer_items();
+        let peers = self.agent_peer_items(cx);
 
         let expanded_ask_id = self.win.agent_view_expanded_ask_id.as_deref();
         let inline_approvals: Vec<AsksHubAskItem> =
-            filter_inline_approvals(&self.shared.control_plane.pending_asks)
+            filter_inline_approvals(&shared.control_plane.pending_asks)
                 .into_iter()
-                .map(|ask| self.build_asks_hub_item(ask, None, expanded_ask_id))
+                .map(|ask| self.build_asks_hub_item(ask, None, expanded_ask_id, cx))
                 .collect();
 
         let redactor_available = self.redactor.is_some();
-        let timeline: Vec<AgentTimelineItem> = self
-            .shared
+        let timeline: Vec<AgentTimelineItem> = shared
             .control_plane
             .timeline
             .iter()
@@ -6590,7 +6654,7 @@ impl WorkspaceView {
                     .pane_id
                     .filter(|pid| self.win.workspace.contains_pane(*pid));
                 let pane_label =
-                    live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid)));
+                    live_pane_id.map(|pid| SharedString::from(self.pane_display_title(pid, cx)));
                 let expanded = !ev.event_id.is_empty()
                     && self.win.expanded_timeline_events.contains(&ev.event_id);
                 // `ev.kind` and `ev.summary` are already redacted and sanitized on `TimelineSnapshot`
@@ -6627,12 +6691,12 @@ impl WorkspaceView {
             })
             .collect();
 
-        let daemon_connected = matches!(self.shared.daemon_state, DaemonConnectionState::Connected);
+        let daemon_connected = matches!(shared.daemon_state, DaemonConnectionState::Connected);
         let composer_target_pane = self.resolve_agent_composer_target_pane();
         let composer_target_label =
-            composer_target_pane.map(|pid| SharedString::from(self.pane_display_title(pid)));
+            composer_target_pane.map(|pid| SharedString::from(self.pane_display_title(pid, cx)));
         let composer_draft = if redactor_available {
-            SharedString::from(self.shared.sanitize_control_plane_text(
+            SharedString::from(shared.sanitize_control_plane_text(
                 &self.win.agent_composer_draft,
                 MAX_COMPOSER_DRAFT_BYTES,
             ))
@@ -6654,15 +6718,14 @@ impl WorkspaceView {
         AgentViewModel {
             total_panes: sessions.len(),
             total_peers: peers.len(),
-            mthop_bus: self.shared.control_plane.mthop_bus,
+            mthop_bus: shared.control_plane.mthop_bus,
             mthop_cmd_copied: self.win.copied_command == Some(MTHOP_INSTALL_COMMAND),
-            total_pending_asks: self.shared.control_plane.total_pending_asks(),
-            agent_questions_count: self
-                .shared
+            total_pending_asks: shared.control_plane.total_pending_asks(),
+            agent_questions_count: shared
                 .control_plane
                 .total_pending_asks()
-                .saturating_sub(self.shared.control_plane.actionable_ask_count()),
-            blocking_asks_count: self.shared.control_plane.blocking_ask_count(),
+                .saturating_sub(shared.control_plane.actionable_ask_count()),
+            blocking_asks_count: shared.control_plane.blocking_ask_count(),
             now_ms: unix_now_ms(),
             peer_filter: SharedString::from(self.win.agent_peer_filter.query.clone()),
             peer_filter_focused: self.win.agent_peer_filter_focused,
@@ -6673,14 +6736,10 @@ impl WorkspaceView {
                 .peer_notice
                 .as_ref()
                 .map(|notice| notice.text.clone()),
-            resuming: self.shared.peer_resume.map(|pending| pending.key),
-            can_forget: self.shared.control_plane.mthop_can_forget,
+            resuming: shared.peer_resume.map(|pending| pending.key),
+            can_forget: shared.control_plane.mthop_can_forget,
             forget_age: self.win.forget_age.age,
-            forgetting: self
-                .shared
-                .forgetting
-                .as_ref()
-                .map(|(_, plan)| plan.clone()),
+            forgetting: shared.forgetting.as_ref().map(|(_, plan)| plan.clone()),
             peer_report: self.win.peer_forget.report.clone(),
             peer_report_fading: self.win.peer_forget.fading,
             peer_list_area: self.win.peer_list_area.clone(),
@@ -6689,17 +6748,17 @@ impl WorkspaceView {
                 || self.win.update.dialog_open()
                 || self.win.workspace_close.is_some()
                 || self.win.quota.sheet_open(),
-            quota_low: self.shared.quota.low_accounts(unix_now_ms()),
-            offer_account_resume: self.shared.daemon.takes_quota(),
+            quota_low: shared.quota.low_accounts(unix_now_ms()),
+            offer_account_resume: shared.daemon.takes_quota(),
             cursor_view: self.win.agent_peer_cursor_view.clone(),
-            highest_ask_priority: self.shared.control_plane.highest_priority(),
+            highest_ask_priority: shared.control_plane.highest_priority(),
             timeline_filter_pane,
             timeline_filter_label,
             focused_pane_id: active_pane,
             sessions,
             peers,
             inline_approvals,
-            feedback: self.build_asks_hub_feedback(),
+            feedback: self.build_asks_hub_feedback(cx),
             timeline,
             composer_target_pane,
             composer_target_label,
@@ -6712,7 +6771,8 @@ impl WorkspaceView {
         }
     }
 
-    fn build_sidebar_items(&self) -> Vec<SidebarProjectItem> {
+    fn build_sidebar_items(&self, cx: &App) -> Vec<SidebarProjectItem> {
+        let shared = self.shared.read(cx);
         let now = Instant::now();
         // Settings is the selected entry while on screen.
         let shows_terminals = !self.win.control_plane.settings_shown;
@@ -6727,7 +6787,7 @@ impl WorkspaceView {
             .iter()
             .map(|project| {
                 let is_active_project = active_project_id == Some(project.id);
-                let git = self.git_snapshot_for_path(&project.root_path);
+                let git = self.git_snapshot_for_path(&project.root_path, cx);
                 let tabs = project
                     .tabs
                     .iter()
@@ -6738,11 +6798,11 @@ impl WorkspaceView {
                             .pane_ids()
                             .into_iter()
                             .map(|pane_id| {
-                                let status = self.shared.effective_pane_status(pane_id);
+                                let status = shared.effective_pane_status(pane_id);
                                 SidebarPaneItem {
                                     id: pane_id,
-                                    label: SharedString::from(self.pane_display_title(pane_id)),
-                                    badge: self.pane_badge(pane_id),
+                                    label: SharedString::from(self.pane_display_title(pane_id, cx)),
+                                    badge: self.pane_badge(pane_id, cx),
                                     active: is_active_project
                                         && tab.id == project.active_tab
                                         && tab.active_pane == pane_id,
@@ -6751,10 +6811,10 @@ impl WorkspaceView {
                             })
                             .collect();
 
-                        let title = self.tab_display_title(tab, project);
-                        let badge = self.tab_badge(tab);
+                        let title = self.tab_display_title(tab, project, cx);
+                        let badge = self.tab_badge(tab, cx);
                         let (subline_branch, subline_detail) =
-                            self.build_tab_subline(tab, project, &title, badge);
+                            self.build_tab_subline(tab, project, &title, badge, cx);
                         // The numbers work from Settings too.
                         let shortcut_hint =
                             if self.win.workspace.active_project_id() == Some(project.id) {
@@ -6774,7 +6834,7 @@ impl WorkspaceView {
                             active: shows_terminals && tab.id == project.active_tab,
                             hovered: self.win.hovered_sidebar_tab == Some(tab.id),
                             cursor_state: tab.cursor_state,
-                            waiting: self.sidebar_waiting(tab),
+                            waiting: self.sidebar_waiting(tab, cx),
                             panes,
                         }
                     })
@@ -6782,7 +6842,7 @@ impl WorkspaceView {
 
                 SidebarProjectItem {
                     id: project.id,
-                    name: SharedString::from(self.sanitize(&project.name)),
+                    name: SharedString::from(shared.sanitize(&project.name)),
                     color: project.color,
                     collapsed: project.collapsed,
                     body_mounted: !project.collapsed
@@ -6802,27 +6862,28 @@ impl WorkspaceView {
     }
 
     fn build_footer_model(&self, cx: &App) -> FooterModel {
-        let cwd = self.active_cwd();
+        let shared = self.shared.read(cx);
+        let cwd = self.active_cwd(cx);
         let cwd_display = format_footer_cwd(
             self.redactor.as_deref(),
             &cwd.to_string_lossy(),
-            self.shared.home_dir.as_deref(),
+            shared.home_dir.as_deref(),
         );
-        let git = self.git_snapshot_for_path(&cwd);
+        let git = self.git_snapshot_for_path(&cwd, cx);
 
-        let (cols, rows, pane_status) = match self.win.workspace.active_pane().and_then(|pane_id| {
-            self.shared
-                .panes
-                .get(&pane_id)
-                .map(|entry| (pane_id, entry))
-        }) {
+        let (cols, rows, pane_status) = match self
+            .win
+            .workspace
+            .active_pane()
+            .and_then(|pane_id| shared.panes.get(&pane_id).map(|entry| (pane_id, entry)))
+        {
             Some((pane_id, entry)) => {
                 let viewport = entry.canvas.read(cx).viewport();
                 (
                     viewport.cols(),
                     viewport.rows(),
-                    matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-                        .then(|| self.shared.effective_pane_status(pane_id)),
+                    matches!(shared.daemon_state, DaemonConnectionState::Connected)
+                        .then(|| shared.effective_pane_status(pane_id)),
                 )
             }
             None => (DEFAULT_COLS, DEFAULT_ROWS, None),
@@ -6845,7 +6906,7 @@ impl WorkspaceView {
         let pane_status = pane_status.filter(|_| on_screen);
 
         FooterModel {
-            daemon_state: self.shared.daemon_state.clone(),
+            daemon_state: shared.daemon_state.clone(),
             cwd_display,
             git,
             size: on_screen.then_some((cols, rows)),
@@ -6855,11 +6916,11 @@ impl WorkspaceView {
                 .workspace
                 .active_pane()
                 .filter(|_| on_screen)
-                .and_then(|pane_id| self.shared.pane_waiting(pane_id))
+                .and_then(|pane_id| shared.pane_waiting(pane_id))
                 .map(crate::attention::Waiting::label),
             telemetry,
             monitor_open: self.win.monitor_modal_open,
-            daemon_notice: match &self.shared.daemon_build {
+            daemon_notice: match &shared.daemon_build {
                 DaemonBuild::Current => None,
                 DaemonBuild::Unknown => {
                     Some(SharedString::from(format!("{DAEMON_VERSION_UNKNOWN} ·")))
@@ -6873,7 +6934,7 @@ impl WorkspaceView {
                     env!("CARGO_PKG_VERSION")
                 ))),
             },
-            daemon_restart_offered: self.shared.daemon_build.offers_restart(),
+            daemon_restart_offered: shared.daemon_build.offers_restart(),
             resumed_behind: self.win.resumed_behind.is_some(),
             dialog_open: self.win.daemon_restart_dialog.is_some()
                 || self.win.peer_forget.dialog.is_some()
@@ -6889,26 +6950,28 @@ impl WorkspaceView {
         &self,
         tab: &TabState,
         project: &ProjectState,
+        cx: &App,
     ) -> HashMap<PaneId, PaneHeaderInfo> {
         let mut map = HashMap::new();
-        let resumable = self.resumable_panes();
+        let resumable = self.resumable_panes(cx);
         for pane_id in tab.root.pane_ids() {
-            let status = self.shared.effective_pane_status(pane_id);
+            let status = self.shared.read(cx).effective_pane_status(pane_id);
             map.insert(
                 pane_id,
                 PaneHeaderInfo {
-                    title: SharedString::from(self.pane_display_title(pane_id)),
-                    badge: self.pane_badge(pane_id),
+                    title: SharedString::from(self.pane_display_title(pane_id, cx)),
+                    badge: self.pane_badge(pane_id, cx),
                     cursor_state: pane_status_to_cursor_state(status),
-                    resume: self.resume_header(pane_id, &resumable),
-                    agent: self.agent_header(pane_id, tab, project),
+                    resume: self.resume_header(pane_id, &resumable, cx),
+                    agent: self.agent_header(pane_id, tab, project, cx),
                 },
             );
         }
         map
     }
 
-    fn build_monitor_modal_model(&self) -> MonitorModalModel {
+    fn build_monitor_modal_model(&self, cx: &App) -> MonitorModalModel {
+        let shared = self.shared.read(cx);
         let active_pane = self.win.workspace.active_pane();
         let mut rows: Vec<MonitorModalPaneRow> = Vec::new();
         let mut seen: HashSet<PaneId> = HashSet::new();
@@ -6919,16 +6982,16 @@ impl WorkspaceView {
                 continue;
             }
             seen.insert(usage.pane_id);
-            let status = self.shared.effective_pane_status(usage.pane_id);
+            let status = shared.effective_pane_status(usage.pane_id);
             rows.push(MonitorModalPaneRow {
                 pane_id: usage.pane_id,
-                title: SharedString::from(self.pane_display_title(usage.pane_id)),
-                badge: self.pane_badge(usage.pane_id),
+                title: SharedString::from(self.pane_display_title(usage.pane_id, cx)),
+                badge: self.pane_badge(usage.pane_id, cx),
                 cursor_state: pane_status_to_cursor_state(status),
                 foreground_process: usage
                     .foreground_process
                     .as_deref()
-                    .map(|p| SharedString::from(self.sanitize(p))),
+                    .map(|p| SharedString::from(shared.sanitize(p))),
                 process_count: usage.process_count,
                 cpu_percent: usage.cpu_percent,
                 rss_bytes: usage.rss_bytes,
@@ -6944,11 +7007,11 @@ impl WorkspaceView {
                     if !seen.insert(pane_id) {
                         continue;
                     }
-                    let status = self.shared.effective_pane_status(pane_id);
+                    let status = shared.effective_pane_status(pane_id);
                     rows.push(MonitorModalPaneRow {
                         pane_id,
-                        title: SharedString::from(self.pane_display_title(pane_id)),
-                        badge: self.pane_badge(pane_id),
+                        title: SharedString::from(self.pane_display_title(pane_id, cx)),
+                        badge: self.pane_badge(pane_id, cx),
                         cursor_state: pane_status_to_cursor_state(status),
                         foreground_process: None,
                         process_count: 0,
@@ -6993,7 +7056,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |project_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.set_sidebar_open(true);
+                        this.set_sidebar_open(true, cx);
                         this.start_inline_rename(
                             RenameTarget::Workspace(project_id),
                             RenameSurface::Sidebar,
@@ -7014,7 +7077,7 @@ impl WorkspaceView {
                             .set_project_color(project_id, color)
                             .is_ok()
                         {
-                            this.schedule_ui_state_save();
+                            this.schedule_ui_state_save(cx);
                         }
                         if let Some(menu) = this.win.context_menu.as_mut()
                             && let ContextMenuKind::Workspace {
@@ -7076,7 +7139,7 @@ impl WorkspaceView {
                 Rc::new(move |tab_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_toggle_pin_tab(tab_id);
+                        this.action_toggle_pin_tab(tab_id, cx);
                         cx.notify();
                     });
                 })
@@ -7087,7 +7150,7 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
                         let _ = this.win.workspace.select_tab(project_id, tab_id);
-                        this.reconcile_agent_composer_target();
+                        this.reconcile_agent_composer_target(cx);
                         this.action_split(SplitAxis::Horizontal, window, cx);
                         cx.notify();
                     });
@@ -7099,7 +7162,7 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
                         let _ = this.win.workspace.select_tab(project_id, tab_id);
-                        this.reconcile_agent_composer_target();
+                        this.reconcile_agent_composer_target(cx);
                         this.action_split(SplitAxis::Vertical, window, cx);
                         cx.notify();
                     });
@@ -7204,11 +7267,13 @@ impl WorkspaceView {
         &self,
         theme: &TermothTheme,
         view: WeakEntity<Self>,
+        cx: &App,
     ) -> AnyElement {
+        let shared = self.shared.read(cx);
         let (label_font, label_size, label_lh) = ui_label_font(theme);
         let (body_font, body_size, body_lh) = ui_body_font(theme);
 
-        let content = match self.shared.daemon_state {
+        let content = match shared.daemon_state {
             DaemonConnectionState::Connecting | DaemonConnectionState::Reconnecting => div()
                 .flex()
                 .flex_col()
@@ -7246,7 +7311,7 @@ impl WorkspaceView {
                             .child("Daemon disconnected"),
                     );
 
-                if let Some(err) = self.shared.daemon_error.as_deref() {
+                if let Some(err) = shared.daemon_error.as_deref() {
                     card = card.child(
                         div()
                             .font(body_font)
@@ -7275,7 +7340,7 @@ impl WorkspaceView {
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, _, cx| {
                             let _ = reconnect_view.update(cx, |this, cx| {
-                                this.request_reconnect();
+                                this.request_reconnect(cx);
                                 cx.notify();
                             });
                         })
@@ -7363,6 +7428,7 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
                         this.shared
+                            .read(cx)
                             .daemon
                             .refresh_control_plane(this.win.control_plane.timeline_filter_pane);
                         cx.notify();
@@ -7402,7 +7468,7 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.set_timeline_filter(pane_id);
+                        this.set_timeline_filter(pane_id, cx);
                         cx.notify();
                     });
                 })
@@ -7412,7 +7478,7 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.toggle_timeline_filter_pane(pane_id);
+                        this.toggle_timeline_filter_pane(pane_id, cx);
                         cx.notify();
                     });
                 })
@@ -7431,7 +7497,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve, cx);
                         cx.notify();
                     });
                 })
@@ -7441,7 +7507,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                        this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny, cx);
                         cx.notify();
                     });
                 })
@@ -7451,7 +7517,7 @@ impl WorkspaceView {
                 Rc::new(move |ask_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.toggle_agent_view_inspect_ask(&ask_id);
+                        this.toggle_agent_view_inspect_ask(&ask_id, cx);
                         cx.notify();
                     });
                 })
@@ -7471,7 +7537,7 @@ impl WorkspaceView {
                 Rc::new(move |event_id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.toggle_timeline_event_expanded(&event_id);
+                        this.toggle_timeline_event_expanded(&event_id, cx);
                         cx.notify();
                     });
                 })
@@ -7577,9 +7643,9 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_hook_pane_labels();
-        self.sync_exact_command();
-        self.sync_resume_commands();
+        self.sync_hook_pane_labels(cx);
+        self.sync_exact_command(cx);
+        self.sync_resume_commands(cx);
         // Safety net: if a drag ended outside any drop target (or outside the window), clean up
         // the ghost placeholder immediately on the very next frame and persist any live reorder.
         if self.win.live_drag.is_some() && !cx.has_active_drag() {
@@ -7590,7 +7656,7 @@ impl Render for WorkspaceView {
         if is_fullscreen != self.win.was_fullscreen {
             self.win.was_fullscreen = is_fullscreen;
             if cfg!(target_os = "macos") {
-                self.shared.daemon.begin_fullscreen_resize_settle();
+                self.shared.read(cx).daemon.begin_fullscreen_resize_settle();
             }
             if self.win.context_menu.take().is_some() {
                 let view = cx.entity().downgrade();
@@ -7796,7 +7862,7 @@ impl Render for WorkspaceView {
             // Drags snap the accordions so drop-target geometry never moves under the pointer.
             let animate_accordion = !theme.source.reduced_motion && self.win.live_drag.is_none();
             self.sync_section_motion(animate_accordion);
-            let sidebar_projects = self.build_sidebar_items();
+            let sidebar_projects = self.build_sidebar_items(cx);
             let sidebar_actions = SidebarActions {
                 on_toggle_collapse_project: {
                     let view = view.clone();
@@ -7930,7 +7996,7 @@ impl Render for WorkspaceView {
                             this.leave_settings(window, cx);
                             if matches!(this.win.control_plane.surface_mode, SurfaceMode::AgentView)
                             {
-                                this.leave_agent_view_surface();
+                                this.leave_agent_view_surface(cx);
                             }
                             let prev_pane = this.win.workspace.active_pane();
                             let _ = this.win.workspace.select_tab(project_id, tab_id);
@@ -7962,7 +8028,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_toggle_pin_tab(tab_id);
+                            this.action_toggle_pin_tab(tab_id, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -8073,7 +8139,7 @@ impl Render for WorkspaceView {
                             this.leave_settings(window, cx);
                             if matches!(this.win.control_plane.surface_mode, SurfaceMode::AgentView)
                             {
-                                this.leave_agent_view_surface();
+                                this.leave_agent_view_surface(cx);
                             }
                             let prev_pane = this.win.workspace.active_pane();
                             let _ = this.win.workspace.select_pane(pane_id);
@@ -8282,7 +8348,7 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        this.request_reconnect();
+                        this.request_reconnect(cx);
                         cx.notify();
                     });
                 })
@@ -8334,7 +8400,7 @@ impl Render for WorkspaceView {
                 width: px(agent_content_w),
                 height: px(agent_content_h),
             };
-            let agent_model = self.build_agent_view_model();
+            let agent_model = self.build_agent_view_model(cx);
             let roster_border = PanelBorder {
                 panel: Panel::AgentRoster,
                 width: self.win.panels.widths.shown(
@@ -8371,7 +8437,7 @@ impl Render for WorkspaceView {
             let active_pane = active_tab.active_pane;
             let zoomed_pane = active_tab.zoomed_pane;
             let split_pane_count = split_root.pane_count();
-            let pane_headers = self.build_pane_headers(active_tab, project);
+            let pane_headers = self.build_pane_headers(active_tab, project, cx);
 
             let on_resize: SplitResizeCallback = {
                 let view = view.clone();
@@ -8423,7 +8489,7 @@ impl Render for WorkspaceView {
                             this.dismiss_inline_rename_if_active(window, cx);
                             if matches!(this.win.control_plane.surface_mode, SurfaceMode::AgentView)
                             {
-                                this.leave_agent_view_surface();
+                                this.leave_agent_view_surface(cx);
                             }
                             let prev_pane = this.win.workspace.active_pane();
                             let _ = this.win.workspace.select_pane(pane_id);
@@ -8487,7 +8553,7 @@ impl Render for WorkspaceView {
                                 .swap_panes(tab_id, pane_a, pane_b)
                                 .is_ok()
                             {
-                                this.schedule_ui_state_save();
+                                this.schedule_ui_state_save(cx);
                                 this.sync_focus(window, cx);
                                 cx.notify();
                             }
@@ -8553,7 +8619,6 @@ impl Render for WorkspaceView {
                 on_dismiss_rename,
             };
 
-            let panes = &self.shared.panes;
             let pane_theme = theme.clone();
             let render_pane = |pane_id: PaneId,
                                is_focused: bool,
@@ -8561,32 +8626,28 @@ impl Render for WorkspaceView {
                                _window: &mut Window,
                                cx: &mut App|
              -> AnyElement {
-                if let Some(entry) = panes.get(&pane_id) {
+                let entry = self.shared.read(cx).panes.get(&pane_id);
+                let pane_canvas = entry.map(|entry| entry.canvas.clone());
+                if let Some(canvas) = &pane_canvas {
                     // The find bar keeps the focus, not the mouse of the active pane.
                     let active_under_find =
                         is_focused && self.win.find_bar.open && self.win.inline_rename.is_none();
-                    entry.canvas.update(cx, |canvas, _| {
+                    canvas.update(cx, |canvas, _| {
                         canvas.set_active_under_find(active_under_find);
                     });
                 }
                 let canvas = path_drop::target(
                     pane_id,
                     view.clone(),
-                    render_pane_canvas(
-                        pane_id,
-                        panes.get(&pane_id).map(|entry| entry.canvas.clone()),
-                        &pane_theme,
-                    ),
+                    render_pane_canvas(pane_id, pane_canvas.clone(), &pane_theme),
                 );
                 if !(is_focused && self.win.find_bar.open) {
                     return canvas;
                 }
-                let (chosen, height) = panes.get(&pane_id).map_or((None, px(0.0)), |entry| {
-                    entry.canvas.read(cx).chosen_match_area()
-                });
-                let can_jump = panes
-                    .get(&pane_id)
-                    .is_some_and(|entry| !entry.canvas.read(cx).viewport().alt_screen());
+                let pane_canvas = pane_canvas.as_ref().map(|canvas| canvas.read(cx));
+                let (chosen, height) =
+                    pane_canvas.map_or((None, px(0.0)), |canvas| canvas.chosen_match_area());
+                let can_jump = pane_canvas.is_some_and(|canvas| !canvas.viewport().alt_screen());
                 let place = FindPlace {
                     left: span.left,
                     width: span.width,
@@ -8632,7 +8693,7 @@ impl Render for WorkspaceView {
             };
             render_split_node(&split_root, &split_ctx, window, cx)
         } else {
-            self.render_empty_or_status_canvas(&theme, view.clone())
+            self.render_empty_or_status_canvas(&theme, view.clone(), cx)
         };
 
         let mut workspace_area = div()
@@ -8886,8 +8947,10 @@ impl Render for WorkspaceView {
                         this.win.arrow_down.release_may_be_lost(Instant::now());
                     }
                     this.win.command_down = event.modifiers.platform;
-                    for pane in this.shared.panes.values() {
-                        pane.canvas.update(cx, |canvas, cx| {
+                    let panes = this.shared.read(cx).panes.values();
+                    let canvases: Vec<_> = panes.map(|pane| pane.canvas.clone()).collect();
+                    for canvas in canvases {
+                        canvas.update(cx, |canvas, cx| {
                             canvas.modifiers_changed(event.modifiers, window, cx);
                         });
                     }
@@ -8908,11 +8971,11 @@ impl Render for WorkspaceView {
         // A card whose time is up leaves in this frame.
         self.place_mthop_notice(&theme, window, cx);
         // Before the overlays, so that each of them covers it.
-        root = root.children(self.render_mthop_notice(&theme, window, view.clone()));
+        root = root.children(self.render_mthop_notice(&theme, window, view.clone(), cx));
 
         // Opaque floating System & Termoth Monitor modal (zero backdrop blur).
         if self.win.monitor_modal_open {
-            let modal_model = self.build_monitor_modal_model();
+            let modal_model = self.build_monitor_modal_model(cx);
             let modal_actions = MonitorModalActions {
                 on_dismiss: {
                     let view = view.clone();
@@ -8958,7 +9021,7 @@ impl Render for WorkspaceView {
 
         // Opaque `Cmd+J` / `Ctrl+Shift+J` Pending Asks Hub overlay (zero backdrop blur).
         if self.win.control_plane.asks_hub.open {
-            let asks_model = self.build_asks_hub_model();
+            let asks_model = self.build_asks_hub_model(cx);
             let asks_actions = AsksHubActions {
                 on_open_level: {
                     let view = view.clone();
@@ -8985,6 +9048,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.shared
+                                .read(cx)
                                 .daemon
                                 .refresh_control_plane(this.win.control_plane.timeline_filter_pane);
                             this.check_dismiss_support(cx);
@@ -9009,7 +9073,7 @@ impl Render for WorkspaceView {
                             if this
                                 .win
                                 .control_plane
-                                .select_ask(&this.shared.control_plane, &ask_id)
+                                .select_ask(&this.shared.read(cx).control_plane, &ask_id)
                             {
                                 cx.notify();
                             }
@@ -9020,7 +9084,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
+                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Approve, cx);
                             cx.notify();
                         });
                     })
@@ -9029,7 +9093,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
+                            this.resolve_ask_decision(&ask_id, ApprovalDecision::Deny, cx);
                             cx.notify();
                         });
                     })
@@ -9041,7 +9105,7 @@ impl Render for WorkspaceView {
                             this.act_on_ask(&ask_id);
                             this.win
                                 .control_plane
-                                .toggle_inspect_ask(&this.shared.control_plane, &ask_id);
+                                .toggle_inspect_ask(&this.shared.read(cx).control_plane, &ask_id);
                             cx.notify();
                         });
                     })
@@ -9059,7 +9123,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.begin_deny_reason(ask_id);
+                            this.begin_deny_reason(ask_id, cx);
                             cx.notify();
                         });
                     })
@@ -9077,7 +9141,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.ask_dismiss_questions(Some(&ask_id));
+                            this.ask_dismiss_questions(Some(&ask_id), cx);
                             cx.notify();
                         });
                     })
@@ -9086,7 +9150,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.ask_dismiss_questions(None);
+                            this.ask_dismiss_questions(None, cx);
                             cx.notify();
                         });
                     })
@@ -9101,7 +9165,7 @@ impl Render for WorkspaceView {
                     })
                 },
             };
-            self.show_followed_ask();
+            self.show_followed_ask(cx);
             root = root.child(render_asks_hub(
                 &theme,
                 &asks_model,
@@ -9109,25 +9173,21 @@ impl Render for WorkspaceView {
                 &self.win.asks_hub_scroll_handle,
                 &asks_actions,
             ));
-            self.see_mthop_rows(window);
+            self.see_mthop_rows(window, cx);
         }
         self.wake_for_mthop_notice(cx);
 
         if self.win.control_plane.inspector_open {
+            let plane = &self.shared.read(cx).control_plane;
             let model = HookInspectorModel {
                 state: &self.win.hook_inspector,
                 status: HistoryStatus {
-                    connected: self
-                        .shared
-                        .control_plane
-                        .active_connection_generation()
-                        .is_some(),
-                    loaded: self.shared.control_plane.hook_events_loaded,
-                    load_failed: self.shared.control_plane.hook_events_failed,
-                    full_pending: self.shared.control_plane.hook_full_pending,
-                    cut: self.shared.control_plane.hook_cut,
-                    older_daemon: self.shared.control_plane.hook_events_loaded
-                        && self.shared.control_plane.hook_instance.is_none(),
+                    connected: plane.active_connection_generation().is_some(),
+                    loaded: plane.hook_events_loaded,
+                    load_failed: plane.hook_events_failed,
+                    full_pending: plane.hook_full_pending,
+                    cut: plane.hook_cut,
+                    older_daemon: plane.hook_events_loaded && plane.hook_instance.is_none(),
                 },
             };
             let actions = self.build_hook_inspector_actions(view.clone());
@@ -9140,7 +9200,7 @@ impl Render for WorkspaceView {
         }
 
         // Under the dialogs, which take the keys first.
-        root = root.children(self.render_quota(&theme, viewport_size, view.clone()));
+        root = root.children(self.render_quota(&theme, viewport_size, view.clone(), cx));
 
         root = root.children(self.render_paste_warning(&theme, view.clone()));
 
@@ -9231,7 +9291,7 @@ impl Render for WorkspaceView {
         }
 
         root = root.children(self.render_dismiss_confirmation(&theme, view.clone()));
-        root = root.children(self.render_app_restart(&theme, view.clone()));
+        root = root.children(self.render_app_restart(&theme, view.clone(), cx));
         root = root.children(self.render_workspace_close(&theme, view.clone()));
 
         // Opaque `Cmd/Ctrl+Shift+P` Command Palette overlay (zero backdrop blur).
@@ -9267,7 +9327,7 @@ impl Render for WorkspaceView {
             let menu_actions = self.build_context_menu_actions(view);
             let offer = match menu_state.kind {
                 ContextMenuKind::Pane { pane_id, .. } => {
-                    self.resume_header(pane_id, &self.resumable_panes())
+                    self.resume_header(pane_id, &self.resumable_panes(cx), cx)
                 }
                 _ => None,
             };

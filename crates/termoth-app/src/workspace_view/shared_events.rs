@@ -18,7 +18,7 @@ use crate::runtime::{DaemonBuild, DaemonUiEvent};
 
 impl SharedState {
     /// Takes a daemon event into the shared state and lists, in order, what it asks of the
-    /// windows. It knows no window: [`super::WorkspaceView::apply_window_effects`] does that part.
+    /// windows. It knows no window: [`super::daemon_pump`] does that part.
     pub(super) fn handle_daemon_event(
         &mut self,
         event: DaemonUiEvent,

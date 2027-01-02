@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{Context, ScrollHandle, SharedString, WeakEntity};
+use gpui::{App, Context, ScrollHandle, SharedString, WeakEntity};
 use termoth_protocol::{PaneId, PaneStatus};
 use termoth_pty::process_cwd;
 use termoth_ui::layout::ProjectId;
@@ -113,12 +113,12 @@ impl WorkspaceView {
 
     /// The folder `pane`'s shell is in, when the terminal never told of a move and is no longer
     /// where it says: some shells report no folder at all.
-    fn unreported_folder(&self, pane: PaneId) -> Option<PathBuf> {
-        let entry = self.shared.panes.get(&pane).filter(|entry| {
+    fn unreported_folder(&self, pane: PaneId, cx: &App) -> Option<PathBuf> {
+        let shared = self.shared.read(cx);
+        let entry = shared.panes.get(&pane).filter(|entry| {
             !entry.told_cwd && !matches!(entry.status, PaneStatus::Exited { .. })
         })?;
-        let pid = self
-            .shared
+        let pid = shared
             .pane_pids
             .1
             .iter()
@@ -143,6 +143,7 @@ impl WorkspaceView {
         usual: PathBuf,
         from: Option<PaneId>,
         project: Option<ProjectId>,
+        cx: &App,
     ) -> PathBuf {
         let chosen = match self.win.new_terminals.saved.choice.folder() {
             StartFolder::Focused => None,
@@ -154,7 +155,12 @@ impl WorkspaceView {
                 .find(|candidate| Some(candidate.id) == project)
                 .and_then(|project| project.root_path.to_str())
                 .and_then(sanitize_local_cwd),
-            StartFolder::Home => self.shared.home_dir.as_deref().and_then(sanitize_local_cwd),
+            StartFolder::Home => self
+                .shared
+                .read(cx)
+                .home_dir
+                .as_deref()
+                .and_then(sanitize_local_cwd),
         };
         if let Some(chosen) = chosen {
             let folder = chosen.clone();
@@ -162,7 +168,7 @@ impl WorkspaceView {
                 return chosen;
             }
         }
-        from.and_then(|pane| self.unreported_folder(pane))
+        from.and_then(|pane| self.unreported_folder(pane, cx))
             .unwrap_or(usual)
     }
 

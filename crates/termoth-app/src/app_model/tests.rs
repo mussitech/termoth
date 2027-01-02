@@ -1,4 +1,4 @@
-use gpui::{Context, Empty, IntoElement, Render, Subscription, TestAppContext, Window};
+use gpui::{App, Context, Empty, IntoElement, Render, Subscription, TestAppContext, Window};
 
 use super::*;
 use crate::chrome::panel_resize::PanelResize;
@@ -68,7 +68,7 @@ impl ShowsChoices for Probe {
         &mut self.link
     }
 
-    fn choice_fields(&mut self) -> ChoiceFields<'_> {
+    fn choice_fields(&mut self, _: &App) -> ChoiceFields<'_> {
         ChoiceFields {
             panels: &mut self.panels,
             forget_age: &mut self.forget_age,
@@ -80,7 +80,7 @@ impl ShowsChoices for Probe {
             paste_warning: &mut self.paste_warning,
             copy_on_select: &mut self.copy_on_select,
             clipboard_write: &mut self.clipboard_write,
-            notify: &mut self.notify,
+            notify: self.notify,
         }
     }
 
@@ -115,14 +115,14 @@ fn share_and_count(cx: &mut TestAppContext) -> Result<(), Box<dyn std::error::Er
         assert!(saver.is_some_and(|saver| saver.save_choice(Choice::PasteWarning, &false)));
         probe.choose_everything();
         cx.notify();
-        probe.shown_choices()
+        probe.shown_choices(cx)
     })?;
     cx.run_until_parked();
     assert!(file.exists());
     // Saved by the window that chose; the other one only follows.
     std::fs::remove_file(&file)?;
     second.update(cx, |probe, _, cx| {
-        assert_eq!(probe.shown_choices(), chosen);
+        assert_eq!(probe.shown_choices(cx), chosen);
         cx.notify();
     })?;
     cx.run_until_parked();

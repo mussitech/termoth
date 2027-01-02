@@ -66,6 +66,7 @@ impl WorkspaceView {
         }
         let Some(canvas) = self
             .shared
+            .read(cx)
             .panes
             .get(&pane_id)
             .map(|entry| entry.canvas.clone())
@@ -77,14 +78,16 @@ impl WorkspaceView {
         self.sync_find_after_pane_switch(before, cx);
         self.sync_focus(window, cx);
         let bracketed = canvas.update(cx, |canvas, cx| canvas.begin_paste(cx));
-        self.shared.resume.memory.note_input(pane_id);
+        self.shared
+            .update(cx, |shared, _| shared.resume.memory.note_input(pane_id));
         // The sidebar's detection, which also reads the title an agent under `node` sets.
-        let agent = self.agent_kind(pane_id).is_some()
+        let agent = self.agent_kind(pane_id, cx).is_some()
             || matches!(
-                self.pane_badge(pane_id),
+                self.pane_badge(pane_id, cx),
                 SessionBadgeKind::Claude | SessionBadgeKind::Antigravity | SessionBadgeKind::Codex
             );
         self.shared
+            .read(cx)
             .daemon
             .send_dropped_paths(pane_id, paths.to_vec(), bracketed, agent);
         cx.notify();

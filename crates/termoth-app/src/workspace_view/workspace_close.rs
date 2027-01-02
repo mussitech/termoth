@@ -121,7 +121,7 @@ impl WorkspaceView {
     }
 
     /// The terminals of a workspace.
-    fn terminals_of(&self, project_id: ProjectId) -> Vec<Terminal> {
+    fn terminals_of(&self, project_id: ProjectId, cx: &App) -> Vec<Terminal> {
         let mut panes: Vec<Terminal> = self
             .win
             .workspace
@@ -132,12 +132,17 @@ impl WorkspaceView {
             .flat_map(|tab| tab.root.pane_ids())
             .map(|pane| (pane, false))
             .collect();
-        panes.extend(self.shared.resume.shells_of(project_id));
+        panes.extend(self.shared.read(cx).resume.shells_of(project_id));
         panes
     }
 
     /// The terminals that closing `target` ends. Quitting also ends those the daemon lists.
-    fn terminals_ending(&self, target: CloseTarget, listed: &[PanePidInfo]) -> Vec<Terminal> {
+    fn terminals_ending(
+        &self,
+        target: CloseTarget,
+        listed: &[PanePidInfo],
+        cx: &App,
+    ) -> Vec<Terminal> {
         match target {
             CloseTarget::Pane(pane) | CloseTarget::Restart(pane) => vec![(pane, false)],
             CloseTarget::Tab(tab_id) => self
@@ -150,14 +155,14 @@ impl WorkspaceView {
                 .flat_map(|tab| tab.root.pane_ids())
                 .map(|pane| (pane, false))
                 .collect(),
-            CloseTarget::Workspace(project) => self.terminals_of(project),
+            CloseTarget::Workspace(project) => self.terminals_of(project, cx),
             CloseTarget::Quit => {
                 let mut all: Vec<Terminal> = self
                     .win
                     .workspace
                     .projects()
                     .iter()
-                    .flat_map(|project| self.terminals_of(project.id))
+                    .flat_map(|project| self.terminals_of(project.id, cx))
                     .collect();
                 let known: BTreeSet<PaneId> = all.iter().map(|&(pane, _)| pane).collect();
                 all.extend(
@@ -179,8 +184,9 @@ impl WorkspaceView {
         shells: &[(PaneId, ShellJobs)],
         cx: &App,
     ) -> AtStake {
+        let shared = self.shared.read(cx);
         let facts = terminals.iter().map(|&(pane, untouched)| {
-            let entry = self.shared.panes.get(&pane);
+            let entry = shared.panes.get(&pane);
             PaneFacts {
                 pane,
                 status: entry.map(|entry| entry.status),
@@ -198,16 +204,14 @@ impl WorkspaceView {
                     let canvas = entry.canvas.read(cx);
                     canvas.viewport().key_mode_state().bracketed_paste
                 }),
-                session: self
-                    .shared
+                session: shared
                     .control_plane
                     .mthop_places
                     .iter()
                     .any(|place| place.location == MthopPeerLocation::InPane(pane)),
             }
         });
-        let approvals = self
-            .shared
+        let approvals = shared
             .control_plane
             .pending_asks
             .iter()
@@ -225,7 +229,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shared.leaving || self.is_quit_pending() || self.refuse_while_disconnected(cx) {
+        if self.shared.read(cx).leaving
+            || self.is_quit_pending()
+            || self.refuse_while_disconnected(cx)
+        {
             return;
         }
         self.dismiss_inline_rename_if_active(window, cx);
@@ -246,13 +253,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if target != CloseTarget::Quit {
-            let terminals = self.terminals_ending(target, &[]);
-            let (daemon_pid, listed) = self.shared.pane_pids.clone();
+            let terminals = self.terminals_ending(target, &[], cx);
+            let (daemon_pid, listed) = self.shared.read(cx).pane_pids.clone();
             self.sample_for_close(target, terminals, daemon_pid, &listed, window, cx);
             return;
         }
         // Who else uses the daemon, and what it runs now.
-        let looked = self.shared.daemon.look_for_apps();
+        let looked = self.shared.read(cx).daemon.look_for_apps();
         let look = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let found = looked.await.unwrap_or(Look::NoAnswer);
             let _ = this.update_in(cx, |view, window, cx| {
@@ -270,13 +277,13 @@ impl WorkspaceView {
     fn looked_before_quit(&mut self, found: Look, window: &mut Window, cx: &mut Context<Self>) {
         let (daemon_pid, listed) = match found {
             // A daemon this app hosts ends with it, whoever else is connected.
-            Look::Apps(apps) if apps.others == 0 || self.shared.daemon.hosts_daemon() => {
+            Look::Apps(apps) if apps.others == 0 || self.shared.read(cx).daemon.hosts_daemon() => {
                 (Some(apps.daemon_pid), apps.panes)
             }
             Look::Apps(_) => return self.say_terminals_stay(Stays::OtherApp, window, cx),
             Look::TooOld => return self.say_terminals_stay(Stays::OldDaemon, window, cx),
             // What was last listed is still read, and the daemon still decides.
-            Look::NoAnswer => self.shared.pane_pids.clone(),
+            Look::NoAnswer => self.shared.read(cx).pane_pids.clone(),
         };
         if self.ask_before_closing() == AskBeforeClosing::Never {
             self.leave(true, cx);
@@ -291,7 +298,7 @@ impl WorkspaceView {
         {
             self.win.workspace_close = None;
         }
-        let terminals = self.terminals_ending(CloseTarget::Quit, &listed);
+        let terminals = self.terminals_ending(CloseTarget::Quit, &listed, cx);
         self.sample_for_close(
             CloseTarget::Quit,
             terminals,
@@ -432,7 +439,7 @@ impl WorkspaceView {
             CloseTarget::Tab(tab) => self.close_tab(tab, window, cx),
             CloseTarget::Workspace(project) => self.close_workspace(project, window, cx),
             CloseTarget::Restart(pane) => {
-                let cwd = self.pane_cwd_for(pane);
+                let cwd = self.pane_cwd_for(pane, cx);
                 let purpose = SpawnPurpose::Restart {
                     replacing_pane: pane,
                 };
@@ -443,17 +450,22 @@ impl WorkspaceView {
     }
 
     /// The workspace of a terminal, as a person knows it.
-    fn workspace_name_of(&self, pane: PaneId) -> Option<SharedString> {
+    fn workspace_name_of(&self, pane: PaneId, cx: &App) -> Option<SharedString> {
         self.win
             .workspace
             .projects()
             .iter()
-            .find(|project| self.terminals_of(project.id).iter().any(|t| t.0 == pane))
-            .map(|project| self.sanitize(&project.name).into())
+            .find(|project| {
+                self.terminals_of(project.id, cx)
+                    .iter()
+                    .any(|t| t.0 == pane)
+            })
+            .map(|project| self.shared.read(cx).sanitize(&project.name).into())
     }
 
     /// What is named in the question: each program and where it runs, then each approval.
-    fn names_at_stake(&self, target: CloseTarget, stake: &AtStake) -> Vec<ListedName> {
+    fn names_at_stake(&self, target: CloseTarget, stake: &AtStake, cx: &App) -> Vec<ListedName> {
+        let shared = self.shared.read(cx);
         let listed = |name: String, word: &str, place: Option<SharedString>| ListedName {
             name: name.into(),
             asked: place.map(|place| (SharedString::from(word.to_owned()), place)),
@@ -470,21 +482,21 @@ impl WorkspaceView {
                 .iter()
                 .find(|p| p.id == project)
         {
-            names.push(listed(self.sanitize(&project.name), "", None));
+            names.push(listed(shared.sanitize(&project.name), "", None));
         }
         for (&pane, (what, process)) in &stake.running {
             let name = match (process, what) {
-                (Some(process), _) => self.sanitize(process),
+                (Some(process), _) => shared.sanitize(process),
                 (None, Running::Agent) => "an agent".to_owned(),
                 (None, _) => "something".to_owned(),
             };
-            let place = self.workspace_name_of(pane);
+            let place = self.workspace_name_of(pane, cx);
             let stays = stake.may_stay.get(&pane);
             let noted = stays.is_some() && stays == process.as_ref();
             // Another user's program under an agent has its own line.
             let other = stays
                 .filter(|_| !noted)
-                .map(|job| (self.sanitize(job), true));
+                .map(|job| (shared.sanitize(job), true));
             for (name, may_stay) in std::iter::once((name, noted)).chain(other) {
                 if seen.insert((name.clone(), place.clone(), may_stay)) {
                     let mut listed = listed(name, "in", place.clone());
@@ -494,14 +506,13 @@ impl WorkspaceView {
             }
         }
         for &(pane, approval_id) in &stake.approvals {
-            let title = self
-                .shared
+            let title = shared
                 .control_plane
                 .pending_asks
                 .iter()
                 .find(|ask| ask.pane_id == pane && ask.approval_id == approval_id)
-                .map_or_else(|| "approval".to_owned(), |ask| self.sanitize(&ask.title));
-            let place = pane.and_then(|pane| self.workspace_name_of(pane));
+                .map_or_else(|| "approval".to_owned(), |ask| shared.sanitize(&ask.title));
+            let place = pane.and_then(|pane| self.workspace_name_of(pane, cx));
             names.push(listed(title, "waiting in", place));
         }
         names
@@ -534,7 +545,7 @@ impl WorkspaceView {
         if !seen.approvals.is_empty() {
             body.push_str(" No waiting approval is approved.");
         }
-        let names = self.names_at_stake(target, &seen);
+        let names = self.names_at_stake(target, &seen, cx);
         let dialog = CloseDialog {
             target,
             seen,

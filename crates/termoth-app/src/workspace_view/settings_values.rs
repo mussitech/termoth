@@ -119,6 +119,7 @@ impl WorkspaceView {
 
     /// The row of `setting`. `Reset` is offered while what it shows is not the default.
     pub(super) fn setting_state(&self, setting: &Setting, cx: &App) -> RowState {
+        let shared = self.shared.read(cx);
         let mut state = match setting.id {
             SettingId::StartFolder => self.start_folder_state(),
             SettingId::Shell => self.shell_state(),
@@ -132,15 +133,15 @@ impl WorkspaceView {
                     .map(SharedString::from),
                 ..on_off(self.update_checks_enabled(cx), SettingsCommand::Updates)
             },
-            SettingId::DaemonConnection => only(match self.shared.daemon_state {
-                DaemonConnectionState::Connected if self.shared.daemon_embedded => "Embedded",
+            SettingId::DaemonConnection => only(match shared.daemon_state {
+                DaemonConnectionState::Connected if shared.daemon_embedded => "Embedded",
                 DaemonConnectionState::Connected => "Connected",
                 DaemonConnectionState::Connecting => "Connecting",
                 DaemonConnectionState::Reconnecting => "Reconnecting",
                 DaemonConnectionState::Disconnected => "Disconnected",
             }),
             SettingId::ShellIntegration | SettingId::AgentEnv => only(
-                if matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
+                if matches!(shared.daemon_state, DaemonConnectionState::Connected) {
                     "Active"
                 } else {
                     "Waiting for daemon"
@@ -168,6 +169,7 @@ impl WorkspaceView {
                             |size| SettingsCommand::Daemon(DaemonSettingsCommand::History(size)),
                         ),
                         not_saved(model.daemon_unsaved().history(), mib, "MB"),
+                        cx,
                     )
                 }
             }
@@ -214,6 +216,7 @@ impl WorkspaceView {
                             )
                             .into()
                         }),
+                        cx,
                     )
                 }
             }
@@ -226,7 +229,7 @@ impl WorkspaceView {
                     SettingsCommand::ForgetAge,
                 )
             },
-            SettingId::Notify => self.notify_state(),
+            SettingId::Notify => self.notify_state(cx),
             SettingId::DataLayout => only(state_folder()),
             SettingId::DataHistory => only("Same folder"),
             SettingId::DataCommands => only("Never stored"),
@@ -403,8 +406,8 @@ impl WorkspaceView {
         }
     }
 
-    fn notify_state(&self) -> RowState {
-        let notifications = &self.shared.notifications;
+    fn notify_state(&self, cx: &App) -> RowState {
+        let notifications = &self.shared.read(cx).notifications;
         let refused = match notifications.permission.filter(|_| notifications.on) {
             Some(Permission::Refused) => {
                 Some("Refused by macOS. Allow Termoth in System Settings, Notifications.")
@@ -432,10 +435,11 @@ impl WorkspaceView {
     /// The chosen level, and whether the daemon is on it. Either way one line says so, so that
     /// nothing moves.
     fn approval_level_state(&self, cx: &App) -> RowState {
+        let shared = self.shared.read(cx);
         let model = self.app.model.read(cx);
         let chosen = model.approval_level();
-        let in_force = self.shared.daemon.approval_level_in_force();
-        let connected = matches!(self.shared.daemon_state, DaemonConnectionState::Connected);
+        let in_force = shared.daemon.approval_level_in_force();
+        let connected = matches!(shared.daemon_state, DaemonConnectionState::Connected);
         let differs: Option<SharedString> = match in_force {
             _ if !connected => {
                 Some("Not in force: no daemon is connected. It is sent on connecting.".into())
@@ -444,14 +448,14 @@ impl WorkspaceView {
             Some(level) => {
                 Some(format!("Not in force yet: the daemon is at {}.", level.label()).into())
             }
-            None if self.shared.daemon.daemon_has_no_levels() => Some(
+            None if shared.daemon.daemon_has_no_levels() => Some(
                 "Not in force: this daemon is older and has no levels until it is restarted, \
                  which closes every terminal."
                     .into(),
             ),
             None => Some("The daemon has not said which level it is at yet.".into()),
         };
-        let problem = if self.shared.daemon.saves_settings() {
+        let problem = if shared.daemon.saves_settings() {
             model.daemon_unsaved().approval_level().map(|unsaved| {
                 format!(
                     "Could not save {}. Still {}; trying again.",
@@ -484,11 +488,17 @@ impl WorkspaceView {
     }
 
     /// Adds what a setting the daemon applies has to say.
-    fn daemon_state_of(&self, state: RowState, unsaved: Option<SharedString>) -> RowState {
-        let nowhere = (!self.shared.daemon.saves_settings()).then(|| NOWHERE.into());
+    fn daemon_state_of(
+        &self,
+        state: RowState,
+        unsaved: Option<SharedString>,
+        cx: &App,
+    ) -> RowState {
+        let shared = self.shared.read(cx);
+        let nowhere = (!shared.daemon.saves_settings()).then(|| NOWHERE.into());
         RowState {
             problem: unsaved.or(nowhere),
-            warning: (self.shared.daemon.daemon_takes_settings() == Some(false))
+            warning: (shared.daemon.daemon_takes_settings() == Some(false))
                 .then(|| OLD_DAEMON.into()),
             ..state
         }

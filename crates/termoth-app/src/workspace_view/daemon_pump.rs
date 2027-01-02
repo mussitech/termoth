@@ -1,0 +1,174 @@
+//! Takes what the daemon says, one event after the other: into [`SharedState`] once, then what it
+//! asks of the windows, in order, before the next event is looked at.
+//!
+//! It runs for the process, outside every window, model and view, so each of them is free to be
+//! read and updated in turn.
+
+use gpui::{AnyWindowHandle, App, Entity, Task, WeakEntity, Window};
+
+use super::shared_state::SharedState;
+use super::window_effects::WindowEffect;
+use super::{Context, WorkspaceView};
+use crate::app_model::{AppModel, WindowKey};
+use crate::runtime::DaemonUiEvent;
+
+const MAX_DAEMON_EVENT_BATCH: usize = 32;
+
+/// Where the effects for a window are delivered.
+#[derive(Debug, Clone)]
+pub(crate) struct WindowAddress {
+    pub(super) handle: AnyWindowHandle,
+    pub(super) view: WeakEntity<WorkspaceView>,
+}
+
+/// A window that is open during a batch.
+struct OpenWindow {
+    key: WindowKey,
+    handle: AnyWindowHandle,
+    view: Entity<WorkspaceView>,
+    /// A dialog in it awaited an answer before the event.
+    awaited: bool,
+}
+
+impl OpenWindow {
+    fn update(
+        &self,
+        cx: &mut App,
+        change: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+    ) {
+        let updated = self.handle.update(cx, |_, window, cx| {
+            self.view.update(cx, |view, cx| change(view, window, cx));
+        });
+        if let Err(err) = updated {
+            tracing::debug!(error = %err, "a window closed before it heard of a daemon event");
+        }
+    }
+}
+
+/// Runs until the daemon's channel, the model or the state is gone.
+pub(crate) fn pump_daemon_events(
+    shared: WeakEntity<SharedState>,
+    model: WeakEntity<AppModel>,
+    events: async_channel::Receiver<DaemonUiEvent>,
+    cx: &App,
+) -> Task<()> {
+    cx.spawn(async move |cx| {
+        // Kept from batch to batch, so that a frame of output allocates nothing for them.
+        let mut batch = Vec::with_capacity(MAX_DAEMON_EVENT_BATCH);
+        let mut windows = Vec::new();
+        let mut effects = Vec::new();
+        while let Ok(first) = events.recv().await {
+            batch.push(first);
+            while batch.len() < MAX_DAEMON_EVENT_BATCH {
+                match events.try_recv() {
+                    Ok(event) => batch.push(event),
+                    Err(_) => break,
+                }
+            }
+            // One update for the batch, so that it draws each window once.
+            let alive = cx.update(|cx| {
+                let (Some(shared), Some(model)) = (shared.upgrade(), model.upgrade()) else {
+                    return false;
+                };
+                // No window opens or closes inside the update.
+                windows.extend(
+                    model
+                        .read(cx)
+                        .windows()
+                        .iter()
+                        .filter_map(|(key, address)| {
+                            Some(OpenWindow {
+                                key,
+                                handle: address.handle,
+                                view: address.view.upgrade()?,
+                                awaited: false,
+                            })
+                        }),
+                );
+                for event in batch.drain(..) {
+                    take_event(event, &shared, &model, &mut windows, &mut effects, cx);
+                }
+                // Not held past the update, or a closed window's view would never be released.
+                windows.clear();
+                true
+            });
+            if !alive {
+                break;
+            }
+        }
+    })
+}
+
+/// One event, whole: the next one is judged against what this one did to the windows.
+fn take_event(
+    event: DaemonUiEvent,
+    shared: &Entity<SharedState>,
+    model: &Entity<AppModel>,
+    windows: &mut [OpenWindow],
+    effects: &mut Vec<WindowEffect>,
+    cx: &mut App,
+) {
+    // Terminal output is drawn by its own canvas. What else shows it asks for the window:
+    // [`WindowEffect::ShowOutput`], and a `RedrawPane` when the grid changes size.
+    let output = matches!(
+        event,
+        DaemonUiEvent::RenderDelta { .. } | DaemonUiEvent::KeyModeChanged { .. }
+    );
+    for window in &mut *windows {
+        window.awaited = window.view.read(cx).awaits_answer();
+    }
+    shared.update(cx, |shared, cx| {
+        shared.handle_daemon_event(event, effects, cx)
+    });
+    if !output {
+        effects.push(WindowEffect::Redraw);
+    }
+    for effect in effects.drain(..) {
+        deliver(effect, model, windows, cx);
+    }
+    for open in &*windows {
+        // A window is entered only for a reason: most events are output, and ask nothing of it.
+        if shared.read(cx).notifications.awaits_click() {
+            open.update(cx, |view, window, cx| {
+                view.open_clicked_notification(window, cx)
+            });
+        }
+        open.view.update(cx, |view, cx| {
+            view.sync_notifications(cx);
+            view.note_dialog_gone(open.awaited);
+        });
+    }
+}
+
+/// Hands `effect` to the windows it is for.
+fn deliver(effect: WindowEffect, model: &Entity<AppModel>, windows: &[OpenWindow], cx: &mut App) {
+    let holder = |pane_id, cx: &App| {
+        windows
+            .iter()
+            .find(|open| open.view.read(cx).win.workspace.contains_pane(pane_id))
+            .map(|open| open.key)
+    };
+    let mut left = Some(effect);
+    for (index, open) in windows.iter().enumerate() {
+        // Asked for each effect: an earlier one may have moved the pane.
+        let taken = left.take_if(|effect| {
+            open.view.read(cx).wants(effect)
+                && model
+                    .read(cx)
+                    .windows()
+                    .receives(open.key, effect.audience(), |pane_id| holder(pane_id, cx))
+        });
+        let Some(effect) = taken else {
+            if left.is_none() {
+                break;
+            }
+            continue;
+        };
+        if index + 1 < windows.len() {
+            left = effect.for_another_window();
+        }
+        open.update(cx, |view, window, cx| {
+            view.apply_window_effect(effect, window, cx);
+        });
+    }
+}

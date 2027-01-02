@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Entity};
+use gpui::{App, Context, Entity};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{LayoutError, ProjectId, TabId};
 
@@ -14,7 +14,7 @@ impl ShowsChoices for WorkspaceView {
         &mut self.app
     }
 
-    fn choice_fields(&mut self) -> ChoiceFields<'_> {
+    fn choice_fields(&mut self, cx: &App) -> ChoiceFields<'_> {
         ChoiceFields {
             panels: &mut self.win.panels,
             forget_age: &mut self.win.forget_age.age,
@@ -26,7 +26,7 @@ impl ShowsChoices for WorkspaceView {
             paste_warning: &mut self.win.pastes.warning.choice,
             copy_on_select: &mut self.win.copy_on_select.choice,
             clipboard_write: &mut self.win.clipboard_write.choice,
-            notify: &mut self.shared.notifications.on,
+            notify: self.shared.read(cx).notifications.on,
         }
     }
 
