@@ -64,7 +64,7 @@ impl SettingsSection {
     pub const fn sentence(self) -> &'static str {
         match self {
             Self::General => "How new terminals open, and how Termoth stays up to date.",
-            Self::Appearance => "What you change here shows in the terminal below.",
+            Self::Appearance => "Font and text size show in the terminal below.",
             Self::WindowsTabs => "What happens when you close a terminal, a window or Termoth.",
             Self::Terminal => "What each terminal keeps, copies and pastes.",
             Self::Keyboard => "Every shortcut Termoth answers to.",
