@@ -6853,6 +6853,13 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                "k" => {
+                    if !in_agent_view {
+                        self.action_clear(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 "a" => {
                     if !in_agent_view {
                         self.action_select_all(cx);

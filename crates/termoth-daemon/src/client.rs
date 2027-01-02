@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
-    AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
-    DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
+    AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, CLEAR_PANE_MIN_MINOR,
+    ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome, FindStep,
     HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
     LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
@@ -587,6 +587,25 @@ impl DaemonClient {
         self.daemon_minor
             .get()
             .is_some_and(|minor| *minor >= MOUSE_MIN_MINOR)
+    }
+
+    /// Whether the daemon is known to take [`Self::clear_pane`].
+    #[must_use]
+    pub fn takes_clear(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= CLEAR_PANE_MIN_MINOR)
+    }
+
+    /// Clears a pane's history and screen without waiting for a reply. `false` from a daemon too
+    /// old to do it.
+    pub async fn clear_pane(&self, pane_id: PaneId) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < CLEAR_PANE_MIN_MINOR {
+            return Ok(false);
+        }
+        self.send_fire_and_forget(ClientMessage::ClearPane { pane_id })
+            .await?;
+        Ok(true)
     }
 
     /// Tells an attached pane what the person did with the mouse, without waiting for a reply.

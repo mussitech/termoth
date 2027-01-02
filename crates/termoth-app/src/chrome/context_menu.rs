@@ -85,6 +85,7 @@ pub struct TerminalMenuActions {
     pub on_copy: UiAction,
     pub on_paste: UiAction,
     pub on_select_all: UiAction,
+    pub on_clear: UiAction,
     pub on_search: UiAction,
 }
 
@@ -116,7 +117,7 @@ pub fn render_context_menu(
     let (label_font, _, label_lh) = ui_label_font(theme);
 
     let estimated_height = match state.kind {
-        ContextMenuKind::Terminal { .. } => 248.0,
+        ContextMenuKind::Terminal { .. } => 278.0,
         ContextMenuKind::Workspace { .. } => 266.0,
         ContextMenuKind::Tab { .. } => 196.0,
         ContextMenuKind::Pane { .. } => {
@@ -660,6 +661,12 @@ pub fn render_context_menu(
                 "\u{f065}",
                 "Select All",
                 &terminal.on_select_all,
+            ))
+            .child(entry(
+                "ctx-term-clear",
+                "\u{f12d}",
+                "Clear",
+                &terminal.on_clear,
             ))
             .child(divider())
             .child(entry(

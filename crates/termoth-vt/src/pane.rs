@@ -57,15 +57,15 @@ use termoth_vt_sys::{
     GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL, GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE,
     GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING, GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED,
     GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
-    GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
-    GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, GHOSTTY_TERMINAL_DATA_MODE,
-    GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
-    GHOSTTY_TERMINAL_DATA_SCROLLBAR, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,
-    GHOSTTY_TERMINAL_DATA_VT_GROUND, GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR,
-    GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
-    GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL,
-    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+    GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+    GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, GHOSTTY_TERMINAL_DATA_MEMORY_USAGE,
+    GHOSTTY_TERMINAL_DATA_MODE, GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2,
+    GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+    GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, GHOSTTY_TERMINAL_DATA_VT_GROUND,
+    GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES,
+    GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+    GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+    GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
@@ -977,6 +977,40 @@ impl GhosttyPane {
             // synchronously while no other reference to `effect_sink` exists.
             unsafe { ghostty_terminal_vt_write(self.terminal.0, bytes.as_ptr(), bytes.len()) };
         }
+    }
+
+    /// Forgets the history and the screen above the cursor's line, as `Cmd+K` does in any
+    /// terminal. Nothing is sent to the program. `false`, and nothing changes, on the alternate
+    /// screen, whose program owns what is drawn, and while a sequence is half read.
+    ///
+    /// shortcut: of a line wrapped over several rows only the cursor's stays; keep them all if
+    /// that is missed.
+    pub fn clear_screen_and_history(&mut self) -> Result<bool, VtError> {
+        if self.alt_screen_active()?
+            || !self.query_bool_data(GHOSTTY_TERMINAL_DATA_VT_GROUND, "terminal_get(VT_GROUND)")?
+        {
+            return Ok(false);
+        }
+        let mut row: u16 = 0;
+        // SAFETY: `row` matches the output type of `GHOSTTY_TERMINAL_DATA_CURSOR_Y`.
+        let res = unsafe {
+            ghostty_terminal_get(
+                self.terminal.0,
+                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                (&raw mut row).cast::<c_void>(),
+            )
+        };
+        check_result(res, "terminal_get(CURSOR_Y)")?;
+        if row > 0 {
+            // Scroll up, then follow the line: no saved cursor or mode is touched.
+            self.write(format!("\x1b[{row}S\x1b[{row}A").as_bytes());
+        }
+        self.write(b"\x1b[3J");
+        let _ = self.effect_sink.drain_effects();
+        self.layout += 1;
+        self.search = None;
+        self.scroll_to_bottom()?;
+        Ok(true)
     }
 
     /// Writes `bytes`, and turns mouse tracking off where the shell's prompt returns with it still

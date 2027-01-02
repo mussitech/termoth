@@ -1145,6 +1145,15 @@ async fn dispatch_client_message(
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
             }
         }
+        ClientMessage::ClearPane { pane_id } => {
+            let Some(handle) = state.get_pane(pane_id) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.clear().await {
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
+                Err(err) => optional_reply(req_id, error_reply("clear_failed", &err)),
+            }
+        }
         ClientMessage::FindInPane {
             pane_id,
             query,

@@ -797,6 +797,7 @@ enum InputAction {
     Bytes(Vec<u8>),
     Scroll(ScrollTo),
     Mouse(MouseInput),
+    Clear,
 }
 
 /// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
@@ -1634,6 +1635,9 @@ impl DaemonBridge {
                                         .await
                                         .map(|_| ())
                                 }
+                                InputAction::Clear => run_rpc(input_client.clear_pane(cmd.pane_id))
+                                    .await
+                                    .map(|_| ()),
                                 InputAction::Mouse(input) => {
                                     run_rpc(input_client.mouse_input(cmd.pane_id, input))
                                         .await
@@ -2253,6 +2257,30 @@ impl DaemonBridge {
         if sent.is_none() {
             tracing::debug!(%pane_id, "dropping a mouse event: no room in the fast lane, or its press had none");
         }
+    }
+
+    /// Clears the history and screen of `pane_id` without waiting for a reply. `false` when the
+    /// connected daemon is too old to do it; nothing is sent then.
+    pub fn clear_pane(&self, pane_id: PaneId) -> bool {
+        let Some(guard) = self.pane_connection() else {
+            return false;
+        };
+        let takes = guard
+            .client
+            .as_ref()
+            .is_some_and(|client| client.takes_clear());
+        if takes
+            && let Some(tx) = guard.input_tx.as_ref()
+            && tx
+                .try_send(InputCommand {
+                    pane_id,
+                    action: InputAction::Clear,
+                })
+                .is_err()
+        {
+            tracing::debug!(%pane_id, "dropping a clear because the fast-lane queue is full or closed");
+        }
+        takes
     }
 
     /// Moves the view of `pane_id` over its history without waiting for a reply.

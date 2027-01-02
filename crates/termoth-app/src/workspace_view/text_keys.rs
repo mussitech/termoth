@@ -4,7 +4,10 @@ use gpui::{Context, Modifiers};
 
 use crate::state_persist::Choice;
 
-use super::{WorkspaceView, is_chrome_primary_modifier, is_chrome_secondary_shift_modifier};
+use super::{
+    DaemonConnectionState, DaemonNotice, WorkspaceView, is_chrome_primary_modifier,
+    is_chrome_secondary_shift_modifier,
+};
 
 /// `Cmd+Shift+P` on macOS, `Ctrl+Shift+P` elsewhere.
 pub(super) fn is_palette_shortcut(mods: &Modifiers, key: &str) -> bool {
@@ -38,6 +41,24 @@ impl WorkspaceView {
             entry
                 .canvas
                 .update(cx, |canvas, _| canvas.set_copy_on_select(on));
+        }
+    }
+
+    /// `Cmd+K` (`Ctrl+Shift+K`): the daemon forgets the pane's history and the screen above the
+    /// cursor. A full-screen program is left as it is.
+    pub(super) fn action_clear(&mut self, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.workspace.active_pane() else {
+            return;
+        };
+        if !matches!(self.daemon_state, DaemonConnectionState::Connected) {
+            return;
+        }
+        if !self.daemon.clear_pane(pane_id) {
+            self.notices.daemon_failed(DaemonNotice {
+                text: "Clear failed: restart the daemon to use it.".to_owned(),
+                important: false,
+            });
+            cx.notify();
         }
     }
 

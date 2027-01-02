@@ -791,3 +791,30 @@ fn vt_find_goes_past_a_cell_with_more_marks_than_are_read() -> Result<(), Box<dy
     assert_eq!(find(&mut pane, "needle", true, FindStep::Nearest)?.0, 1);
     Ok(())
 }
+
+#[test]
+fn clear_keeps_the_cursor_line_and_leaves_a_full_screen_program_alone() -> Result<(), Box<dyn Error>>
+{
+    let mut pane = GhosttyPane::new(default_grid())?;
+    for line in 0..40 {
+        pane.feed(format!("old {line}\r\n").as_bytes())?;
+    }
+    pane.feed(b"prompt$ ")?;
+    let plain = FormatOpts {
+        format: FormatKind::Plain,
+        ..FormatOpts::default()
+    };
+
+    pane.feed(b"\x1b[?1049hfull screen")?;
+    assert!(!pane.clear_screen_and_history()?);
+    assert!(pane.format(&plain)?.contains("full screen"));
+    pane.feed(b"\x1b[?1049l")?;
+
+    assert!(pane.clear_screen_and_history()?);
+    let left = pane.format(&plain)?;
+    assert!(
+        left.contains("prompt$") && !left.contains("old "),
+        "{left:?}"
+    );
+    Ok(())
+}

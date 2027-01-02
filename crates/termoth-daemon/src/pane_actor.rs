@@ -139,6 +139,7 @@ enum ResizeOutcome {
 }
 
 pub(crate) enum PaneCmd {
+    Clear,
     Attach {
         req_id: u64,
         client_id: ClientId,
@@ -505,6 +506,14 @@ impl PaneHandle {
         }
         self.scrolls.push(client_id, to);
         Ok(())
+    }
+
+    /// Forgets the history and the screen above the cursor.
+    pub(crate) async fn clear(&self) -> Result<(), DaemonError> {
+        self.cmd_tx
+            .send(PaneCmd::Clear)
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
     }
 
     /// Asks for a search of the history. The receiver fails once it will not be answered.
@@ -1288,6 +1297,10 @@ impl PaneActor {
                 }
                 None
             }
+            PaneCmd::Clear => {
+                self.handle_clear();
+                None
+            }
             PaneCmd::Resize { size, reply } => {
                 let batch = coalesce_queued_resizes(&mut self.cmd_rx, size, reply);
                 let res = self.handle_resize(batch.latest_size);
@@ -1595,6 +1608,17 @@ impl PaneActor {
                 .any(|sub| sub.in_flight_seq.is_none())
         {
             self.flush_render_deltas();
+        }
+    }
+
+    fn handle_clear(&mut self) {
+        match self.vt.clear_screen_and_history() {
+            Ok(true) => {
+                self.end_find();
+                self.viewport_may_have_moved(None);
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(pane_id = %self.pane_id, error = %err, "VT clear error"),
         }
     }
 

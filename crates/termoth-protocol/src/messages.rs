@@ -69,6 +69,10 @@ pub const MTHOP_DISMISS_MIN_MINOR: u16 = 13;
 /// [`ClientMessage::ScrollPane`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const SCROLL_MIN_MINOR: u16 = 14;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ClearPane`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const CLEAR_PANE_MIN_MINOR: u16 = 24;
+
 /// Where to move a pane's viewport. The daemon clamps every value to the retained history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScrollTo {
@@ -1284,6 +1288,11 @@ pub enum ClientMessage {
     /// [`DaemonMessage::AgentStates`]. Send only when the daemon's `Pong` reports at least
     /// [`PANE_WAITS_MIN_MINOR`].
     ReadAgentStates,
+    /// Forgets a pane's history and the screen above its cursor. Nothing on the alternate
+    /// screen. Send only when the daemon's `Pong` reports at least [`CLEAR_PANE_MIN_MINOR`].
+    ClearPane {
+        pane_id: PaneId,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1375,6 +1384,10 @@ impl fmt::Debug for ClientMessage {
             Self::ReadMthopDismissSupport => f.write_str("ReadMthopDismissSupport"),
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ReadAgentStates => f.write_str("ReadAgentStates"),
+            Self::ClearPane { pane_id } => f
+                .debug_struct("ClearPane")
+                .field("pane_id", pane_id)
+                .finish(),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
             Self::SetDaemonSettings(settings) => {
                 f.debug_tuple("SetDaemonSettings").field(settings).finish()
@@ -1492,6 +1505,7 @@ impl ClientMessage {
             | Self::DismissMthopQuestions { .. }
             | Self::ReadAgentReports
             | Self::ReadAgentStates
+            | Self::ClearPane { .. }
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings

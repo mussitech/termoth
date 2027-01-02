@@ -53,6 +53,7 @@ impl WorkspaceView {
                 this.action_paste_to_active_canvas(cx);
             }),
             on_select_all: run(|this, _, cx| this.action_select_all(cx)),
+            on_clear: run(|this, _, cx| this.action_clear(cx)),
             on_search: run(|this, window, cx| this.toggle_find_bar(window, cx)),
         }
     }

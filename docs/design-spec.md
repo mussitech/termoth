@@ -204,8 +204,9 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 ### Selecting
 
 - Drag selects, `Option`/`Alt` drag selects a rectangle, `Shift`+click extends, and `Shift`+drag selects over a program that takes the mouse. Select all takes what is on screen.
+- Clear (`⌘K`, `Ctrl+Shift+K`) forgets the history and the screen above the cursor's line. It does nothing to a full-screen program.
 - `Copy on select` (off by default) copies when the selection is let go.
-- A right click on a terminal whose program does not take the mouse opens its menu: Copy, Paste, Select All, Search, Split Right, Split Down, Close Pane.
+- A right click on a terminal whose program does not take the mouse opens its menu: Copy, Paste, Select All, Clear, Search, Split Right, Split Down, Close Pane.
 
 ### Files dropped on a terminal
 
