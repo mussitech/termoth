@@ -284,25 +284,22 @@ pub fn name_of_executable(path: &std::path::Path) -> Option<String> {
 }
 
 /// [`name_of_executable`] of the file a process runs, or the kernel's name for it, cut at 15
-/// bytes, when that file may not be told. A program may rename its main thread, as `node` does,
-/// so the kernel's name comes second. Never its arguments or environment.
+/// bytes, as `linux_process_name` chooses. Never its arguments or environment.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_name(pid: u32) -> Option<String> {
-    std::fs::read_link(format!("/proc/{pid}/exe"))
+    let program = std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
         .and_then(|path| name_of_executable(&path))
         // The link says so once the file was replaced, as by an upgrade.
         .map(|name| {
             name.strip_suffix(" (deleted)")
                 .map_or(name.clone(), str::to_owned)
-        })
-        // `busybox` is every program it is linked as, `sh` among them.
-        .filter(|name| name != "busybox")
-        .or_else(|| {
-            let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-            Some(name.trim_end_matches('\n').to_owned())
-        })
+        });
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|name| name.trim_end_matches('\n').to_owned());
+    termoth_protocol::linux_process_name(program, comm)
 }
 
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for

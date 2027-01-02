@@ -153,6 +153,31 @@ pub fn reads_dropped_paths(name: &str) -> bool {
         || matches!(base_name(name).as_str(), "gemini" | "aider" | "opencode")
 }
 
+/// The name of a Linux process, from the file name of the program it runs and its `comm`. The
+/// program's name wins, as a thread may rename itself, unless `comm` is that of an agent: a script
+/// run through its shebang (`aider` under `python3`) is only named there. A shell, `busybox` or a way
+/// to another place is never taken for an agent, and neither is a `comm` of 15 bytes, which the
+/// kernel may have cut.
+#[must_use]
+pub fn linux_process_name(program: Option<String>, comm: Option<String>) -> Option<String> {
+    let Some(program) = program else {
+        return comm;
+    };
+    // `busybox` is every program it is linked as, `sh` among them.
+    let busybox = program == "busybox";
+    match comm {
+        Some(comm) if comm.len() < 15 && reads_dropped_paths(&comm) => {
+            if busybox || is_shell_or_wrapper(&program) || shows_another_place(&program) {
+                Some(program)
+            } else {
+                Some(comm)
+            }
+        }
+        Some(comm) if busybox => Some(comm),
+        _ => (!busybox).then_some(program),
+    }
+}
+
 /// Whether `name` may be an agent under another name: a JavaScript runtime, or an executable
 /// named by its version. Only the app's agent detection can tell.
 #[must_use]
@@ -182,4 +207,30 @@ pub fn is_shell_or_wrapper(name: &str) -> bool {
             | "openconsole"
             | "script"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linux_process_name;
+
+    #[test]
+    fn an_agent_comm_never_covers_a_shell_or_another_place() {
+        for (program, comm, name) in [
+            (Some("python3.12"), Some("aider"), Some("aider")),
+            (Some("node"), Some("gemini"), Some("gemini")),
+            (Some("node"), Some("MainThread"), Some("node")),
+            (Some("bash"), Some("aider"), Some("bash")),
+            (Some("dash"), Some("codex"), Some("dash")),
+            (Some("ssh"), Some("claude"), Some("ssh")),
+            (Some("busybox"), Some("aider"), Some("busybox")),
+            (Some("busybox"), Some("sh"), Some("sh")),
+            (Some("busybox"), None, None),
+            (Some("helper"), Some("codex-x86_64-un"), Some("helper")),
+            (Some("vim"), None, Some("vim")),
+            (None, Some("aider"), Some("aider")),
+        ] {
+            let told = linux_process_name(program.map(str::to_owned), comm.map(str::to_owned));
+            assert_eq!(told.as_deref(), name, "{program:?} {comm:?}");
+        }
+    }
 }

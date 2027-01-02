@@ -54,8 +54,8 @@ pub use messages::{
     TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{
-    CodingAgent, Quoting, is_shell_or_wrapper, may_host_an_agent, reads_dropped_paths,
-    shows_another_place,
+    CodingAgent, Quoting, is_shell_or_wrapper, linux_process_name, may_host_an_agent,
+    reads_dropped_paths, shows_another_place,
 };
 pub use settings::{DAEMON_SETTINGS_MIN_MINOR, DaemonSettings};
 

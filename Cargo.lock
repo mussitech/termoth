@@ -6490,6 +6490,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "thiserror 2.0.28",
+ "termoth-protocol",
  "tracing",
  "windows-sys 0.61.2",
 ]
