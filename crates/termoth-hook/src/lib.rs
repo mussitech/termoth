@@ -19,7 +19,9 @@ pub mod payload;
 
 use std::time::Duration;
 
-use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
+use termoth_daemon::{
+    DaemonClient, IpcEndpoint, MAX_BROKER_APPROVAL_TIMEOUT_MS, default_ipc_endpoint,
+};
 use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
@@ -82,12 +84,15 @@ pub async fn pane_of_daemon(
 /// informational event the other half of its time.
 const PANE_CHECK_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// How long the daemon has to say how long an approval waits.
+const DAEMON_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Runs the full fail-closed hook pipeline on raw stdin bytes and returns the exact stdout JSON.
 ///
 /// Never panics and never returns an approval decision on error: every failure path resolves to
 /// [`FAIL_CLOSED_PASSTHROUGH_JSON`] (`{}`).
 pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> String {
-    execute_hook_bytes_after(raw_stdin, options, Duration::ZERO).await
+    run_hook(raw_stdin, options, Duration::ZERO, None).await
 }
 
 /// [`execute_hook_bytes`] for a caller that already `spent` time waiting on the daemon, which comes
@@ -96,6 +101,36 @@ pub async fn execute_hook_bytes_after(
     raw_stdin: &[u8],
     options: &HookRunOptions,
     spent: Duration,
+) -> String {
+    run_hook(raw_stdin, options, spent, None).await
+}
+
+/// [`execute_hook_bytes_after`], except that an approval waits as long as the daemon was set to,
+/// and `options.timeout_ms` only when it was set to nothing or does not answer.
+pub async fn execute_hook_bytes_with_daemon_wait(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    spent: Duration,
+) -> String {
+    run_hook(raw_stdin, options, spent, Some(DAEMON_WAIT_TIMEOUT)).await
+}
+
+/// [`execute_hook_bytes_with_daemon_wait`] with another limit for the daemon's answer, so that a
+/// test does not depend on how fast the machine is.
+#[doc(hidden)]
+pub async fn execute_hook_bytes_with_daemon_wait_within(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    answer_limit: Duration,
+) -> String {
+    run_hook(raw_stdin, options, Duration::ZERO, Some(answer_limit)).await
+}
+
+async fn run_hook(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    spent: Duration,
+    daemon_answer_limit: Option<Duration>,
 ) -> String {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         tracing::debug!(
@@ -161,29 +196,42 @@ pub async fn execute_hook_bytes_after(
         PreparedHook::Approval {
             agent,
             event,
-            request,
-        } => match submit_approval(
-            &endpoint,
-            request,
-            Some(detail),
-            exact::exact_command(raw_stdin),
-        )
-        .await
-        {
-            Ok(result) => format_decision_json_with_redactor(
-                agent,
-                &event,
-                result.outcome,
-                result.reason.as_deref(),
-                &redactor,
-            ),
-            Err(err) => {
-                tracing::debug!(
-                    error = %err,
-                    "approval IPC exchange failed; falling back fail-closed"
-                );
-                FAIL_CLOSED_PASSTHROUGH_JSON.to_owned()
+            mut request,
+        } => {
+            let asked = match daemon_answer_limit {
+                Some(limit) => ipc::ask_approval_wait(&endpoint, limit).await,
+                None => None,
+            };
+            let open = asked.map(|(open, wait_ms)| {
+                if let Some(wait_ms) = wait_ms {
+                    request.timeout_ms = wait_ms.min(MAX_BROKER_APPROVAL_TIMEOUT_MS);
+                }
+                open
+            });
+            match ipc::submit_approval_on(
+                open,
+                &endpoint,
+                request,
+                Some(detail),
+                exact::exact_command(raw_stdin),
+            )
+            .await
+            {
+                Ok(result) => format_decision_json_with_redactor(
+                    agent,
+                    &event,
+                    result.outcome,
+                    result.reason.as_deref(),
+                    &redactor,
+                ),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "approval IPC exchange failed; falling back fail-closed"
+                    );
+                    FAIL_CLOSED_PASSTHROUGH_JSON.to_owned()
+                }
             }
-        },
+        }
     }
 }

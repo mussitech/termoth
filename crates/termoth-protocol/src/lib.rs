@@ -13,6 +13,7 @@ mod frame;
 mod hooks;
 mod messages;
 mod process_names;
+mod settings;
 
 pub use exact::{
     EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
@@ -50,6 +51,7 @@ pub use messages::{
     TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper, shows_another_place};
+pub use settings::{DAEMON_SETTINGS_MIN_MINOR, DaemonSettings};
 
 /// Errors returned while encoding, framing, or validating IPC messages.
 #[derive(Debug, thiserror::Error)]
@@ -854,7 +856,8 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&ClientMessage::ListPacks)?, [23]);
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
-        assert!(postcard::from_bytes::<ClientMessage>(&[41]).is_err());
+        // The next free one, with bytes enough that only the discriminant can be refused.
+        assert!(postcard::from_bytes::<ClientMessage>(&[44, 0, 0, 0, 0, 0, 0, 0]).is_err());
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
@@ -1017,6 +1020,30 @@ mod tests {
         };
         assert_eq!(postcard::to_allocvec(&reply)?, [35, 1, 1, 1, b'a']);
         assert_eq!(MTHOP_SESSION_ACCOUNTS_MIN_MINOR, 18);
+        let request = ClientMessage::FindInPane {
+            pane_id: PaneId(1),
+            query: "a".to_owned(),
+            case_sensitive: true,
+            step: FindStep::Nearest,
+        };
+        assert_eq!(postcard::to_allocvec(&request)?, [41, 1, 1, b'a', 1, 0]);
+        let reply = DaemonMessage::FindResult {
+            pane_id: PaneId(1),
+            outcome: FindOutcome::Stopped,
+        };
+        assert_eq!(postcard::to_allocvec(&reply)?, [36, 1, 1]);
+        assert_eq!(FIND_MIN_MINOR, 19);
+        let settings = DaemonSettings {
+            history_bytes: Some(1),
+            approval_wait_ms: None,
+        };
+        let request = ClientMessage::SetDaemonSettings(settings);
+        assert_eq!(postcard::to_allocvec(&request)?, [42, 1, 1, 0]);
+        let request = ClientMessage::GetDaemonSettings;
+        assert_eq!(postcard::to_allocvec(&request)?, [43]);
+        let reply = DaemonMessage::DaemonSettings(settings);
+        assert_eq!(postcard::to_allocvec(&reply)?, [37, 1, 1, 0]);
+        assert_eq!(DAEMON_SETTINGS_MIN_MINOR, 20);
         const { assert!(PROTOCOL_MINOR >= LIST_PACKS_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= DAEMON_INFO_MIN_MINOR) };
         const { assert!(PROTOCOL_MINOR >= EXACT_COMMAND_MIN_MINOR) };
