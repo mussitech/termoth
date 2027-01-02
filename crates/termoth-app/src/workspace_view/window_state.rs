@@ -143,4 +143,6 @@ pub(super) struct WindowState {
     pub(super) _focus_lost_sub: Subscription,
     pub(super) _window_activation_sub: Subscription,
     pub(super) _exact_view_sub: Subscription,
+    pub(super) _app_quit_sub: Subscription,
+    pub(super) _pid_poll_task: Task<()>,
 }

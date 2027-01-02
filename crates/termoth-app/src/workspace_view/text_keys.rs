@@ -53,11 +53,13 @@ impl WorkspaceView {
 
     pub(super) fn apply_copy_on_select(&self, cx: &mut Context<Self>) {
         let on = self.copy_on_select();
-        for entry in self.shared.panes.values() {
-            entry
-                .canvas
-                .update(cx, |canvas, _| canvas.set_copy_on_select(on));
-        }
+        self.shared.update(cx, |shared, cx| {
+            for entry in shared.panes.values() {
+                entry
+                    .canvas
+                    .update(cx, |canvas, _| canvas.set_copy_on_select(on));
+            }
+        });
     }
 
     /// Whether a program in the focused pane may put text on the clipboard.
@@ -93,7 +95,7 @@ impl WorkspaceView {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             // The title is a program's to set: quoted, and never read as a second notice.
             let pane = self
-                .pane_display_title(pane_id)
+                .pane_display_title(pane_id, cx)
                 .replace('"', "'")
                 .replace('\u{b7}', "-");
             let said = format!("Copied {size} to clipboard from \"{pane}\"");
@@ -104,8 +106,11 @@ impl WorkspaceView {
 
     /// Copies all the pane holds, which the daemon has.
     pub(super) fn copy_all(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        if matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
-            self.shared.daemon.copy_pane_text(pane_id);
+        if matches!(
+            self.shared.read(cx).daemon_state,
+            DaemonConnectionState::Connected
+        ) {
+            self.shared.read(cx).daemon.copy_pane_text(pane_id);
         } else {
             self.copy_failed("Copy failed: the daemon is not connected.", cx);
         }
@@ -147,10 +152,13 @@ impl WorkspaceView {
         let Some(pane_id) = self.win.workspace.active_pane() else {
             return;
         };
-        if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
+        if !matches!(
+            self.shared.read(cx).daemon_state,
+            DaemonConnectionState::Connected
+        ) {
             return;
         }
-        if !self.shared.daemon.clear_pane(pane_id) {
+        if !self.shared.read(cx).daemon.clear_pane(pane_id) {
             self.win.notices.daemon_failed(DaemonNotice {
                 text: "Clear failed: restart the daemon to use it.".to_owned(),
                 important: false,
@@ -159,10 +167,8 @@ impl WorkspaceView {
             return;
         }
         // What was selected is gone.
-        if let Some(entry) = self.shared.panes.get(&pane_id) {
-            entry
-                .canvas
-                .update(cx, |canvas, cx| canvas.clear_selection(cx));
+        if let Some(canvas) = self.canvas_of(Some(pane_id), cx) {
+            canvas.update(cx, |canvas, cx| canvas.clear_selection(cx));
         }
     }
 
@@ -171,7 +177,7 @@ impl WorkspaceView {
             .win
             .workspace
             .active_pane()
-            .and_then(|pane_id| self.shared.panes.get(&pane_id))
+            .and_then(|pane_id| self.shared.read(cx).panes.get(&pane_id))
             .map(|entry| entry.canvas.clone());
         if let Some(canvas) = canvas {
             canvas.update(cx, |canvas, cx| canvas.select_all(cx));

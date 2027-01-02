@@ -1,16 +1,17 @@
-//! What is the same for every window of the process, and quiet: one [`AppModel`] entity, whatever
-//! the number of windows.
+//! What is the same for every window of the process: one [`AppModel`] entity, whatever the number
+//! of windows. What the daemon says lives in an entity of its own, [`SharedState`].
 //!
-//! A window updates the model. The model never updates a window: it emits [`ModelEvent`] and the
-//! windows that subscribe follow in the same turn, so no model or window is updated while it
-//! already is.
+//! A window updates the model. An update of the model never updates a window: it emits
+//! [`ModelEvent`] and the windows that subscribe follow in the same turn, so no model or window is
+//! updated while it already is. Daemon events reach the windows through a task that the model
+//! holds, which runs outside every update of it.
 
 use std::cell::Cell;
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use termoth_redact::Redactor;
 use termoth_ui::layout::{ProjectId, TabId};
 
@@ -22,6 +23,7 @@ use crate::new_terminals::NewTerminalChoice;
 use crate::reduced_motion::MotionChoice;
 use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path};
 use crate::terminal_font::TerminalFontChoice;
+use crate::workspace_view::{SharedState, WindowAddress, pump_daemon_events};
 
 mod daemon_settings;
 mod live;
@@ -136,7 +138,14 @@ pub struct AppModel {
     daemon: DaemonSettingsState,
     live: live::Live,
     update: update::UpdateState,
-    windows: windows::Windows,
+    windows: windows::Windows<WindowAddress>,
+    /// From the first window to the last one.
+    connected: Option<Connected>,
+}
+
+struct Connected {
+    shared: Entity<SharedState>,
+    _pump: Task<()>,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -205,6 +214,7 @@ impl AppModel {
             live: live::Live::default(),
             update,
             windows: windows::Windows::default(),
+            connected: None,
         }
     }
 
@@ -233,15 +243,35 @@ impl AppModel {
         Rc::clone(&self.ids)
     }
 
-    pub(crate) fn open_window(&mut self) -> WindowKey {
-        self.windows.open()
+    /// The state the windows share, and with it the daemon connection, made for the first one.
+    pub(crate) fn shared_state(&mut self, cx: &mut Context<Self>) -> Entity<SharedState> {
+        if let Some(connected) = &self.connected {
+            return connected.shared.clone();
+        }
+        let (state, events) = SharedState::start(self, cx);
+        let shared = cx.new(|_| state);
+        let pump = pump_daemon_events(shared.downgrade(), cx.weak_entity(), events, cx);
+        self.connected = Some(Connected {
+            shared: shared.clone(),
+            _pump: pump,
+        });
+        shared
+    }
+
+    pub(crate) fn open_window(&mut self, address: WindowAddress) -> WindowKey {
+        self.windows.open(address)
     }
 
     pub(crate) fn close_window(&mut self, key: WindowKey) {
         self.windows.close(key);
+        if self.windows.is_empty() {
+            // The connection ends with the last view's handle. Quitting does not always drop the
+            // model, and a daemon that runs in this process must be ended.
+            self.connected = None;
+        }
     }
 
-    pub(crate) fn windows(&self) -> &windows::Windows {
+    pub(crate) fn windows(&self) -> &windows::Windows<WindowAddress> {
         &self.windows
     }
 

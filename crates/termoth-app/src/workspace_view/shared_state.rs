@@ -1,12 +1,19 @@
-//! What the whole process will share and `AppModel` does not hold yet: the daemon connection and
-//! its event pump, the control plane, the pane runtimes, what hangs on a pane id and kept answers.
+//! What the whole process shares: the daemon connection, the control plane, the
+//! pane runtimes, what hangs on a pane id and kept answers.
+//!
+//! It is one entity, which a window reads with `read(cx)` and changes with `update(cx, ..)`.
+//! Inside an update nothing reads or updates the same entity, a view or the model again, as GPUI
+//! panics on it: what a window must do is returned as a
+//! [`WindowEffect`](super::window_effects::WindowEffect). Nobody notifies the entity, as every
+//! window that read it in a frame would be drawn again.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{Subscription, Task};
+use gpui::App;
 use termoth_protocol::{PaneId, PanePidInfo, TerminalSize};
 use termoth_redact::Redactor;
 
@@ -14,19 +21,20 @@ use super::agent_bar::AgentBar;
 use super::dismiss::DismissRequests;
 use super::notifications::Notifications;
 use super::resume::ResumeState;
-use super::{PaneEntry, PendingResume, QuestionText, quota};
-use crate::app_model::WindowKey;
+use super::{PaneEntry, PendingResume, QuestionText, quota, resolve_startup_cwd};
+use crate::app_model::{AppModel, WindowKey};
+use crate::chrome::current_home_dir;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::ControlPlaneState;
 use crate::git_bridge::GitBridge;
 use crate::monitor_bridge::MonitorBridge;
 use crate::mthop_notice::QuestionNotices;
-use crate::runtime::{DaemonBridge, DaemonBuild, DaemonStamp};
+use crate::runtime::{DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent, TokioRuntimeGlobal};
 use crate::state_persist::PersistedUiState;
 
-/// One per process once there are several windows; the view holds it until then.
-pub(super) struct SharedState {
+/// One per process, held by [`AppModel`]; each window keeps a handle.
+pub(crate) struct SharedState {
     /// Handles to what `AppModel` holds, for what runs with no window.
     pub(super) redactor: Option<Rc<Redactor>>,
     pub(super) git: Option<Rc<GitBridge>>,
@@ -70,8 +78,79 @@ pub(super) struct SharedState {
     pub(super) default_cwd: PathBuf,
     pub(super) home_dir: Option<String>,
     pub(super) last_reported_sizes: HashMap<PaneId, TerminalSize>,
-    pub(super) _app_quit_sub: Subscription,
-    pub(super) _daemon_pump: Task<()>,
     pub(super) resume: ResumeState,
-    pub(super) _pid_poll_task: Task<()>,
+}
+
+impl SharedState {
+    /// Connects to `termothd`, or starts it. Also returns what it says.
+    pub(crate) fn start(
+        app: &AppModel,
+        cx: &App,
+    ) -> (Self, async_channel::Receiver<DaemonUiEvent>) {
+        let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
+        let (daemon, events) = DaemonBridge::start_with(rt_handle, app.settings_link());
+        let home_dir = current_home_dir();
+        let process_cwd = std::env::current_dir().ok();
+        let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
+        let git = app.git();
+        if let Some(git) = git.as_ref() {
+            git.watch_dir(default_cwd.clone());
+        }
+        let persisted_ui = app.opened().clone();
+        let state = Self {
+            redactor: app.redactor(),
+            git,
+            monitor: app.monitor(),
+            panes: HashMap::new(),
+            daemon,
+            daemon_state: DaemonConnectionState::Connecting,
+            daemon_embedded: false,
+            daemon_error: None,
+            daemon_build: DaemonBuild::Current,
+            layout_daemon: persisted_ui.daemon_stamp(),
+            hold_spawn_save: false,
+            hold_autosave: Cell::new(false),
+            control_plane: ControlPlaneState::default(),
+            truncated_ask_ids: HashSet::new(),
+            question_texts: HashMap::new(),
+            mthop_questions: QuestionNotices::default(),
+            pane_pids: (None, Vec::new()),
+            peer_resume: None,
+            quota: quota::QuotaState::default(),
+            resume_unheard: false,
+            dismiss: DismissRequests::default(),
+            forgetting: None,
+            waiting_seen_ms: HashMap::new(),
+            agent_bar: AgentBar::default(),
+            persisted_ui,
+            persisted_hydrated: false,
+            leaving: false,
+            notifications: Notifications::new(),
+            default_cwd,
+            home_dir,
+            last_reported_sizes: HashMap::new(),
+            resume: ResumeState::default(),
+        };
+        (state, events)
+    }
+
+    /// Gives a terminal not yet told where it is the folder it was asked to open in.
+    pub(super) fn fill_cwd(&mut self, pane_id: PaneId, cwd: Option<&Path>) {
+        if let Some(entry) = self.panes.get_mut(&pane_id)
+            && entry.cwd.is_none()
+        {
+            entry.cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+        }
+    }
+}
+
+impl fmt::Debug for SharedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedState")
+            .field("daemon_state", &self.daemon_state)
+            .field("daemon_embedded", &self.daemon_embedded)
+            .field("control_plane", &self.control_plane)
+            .field("pane_count", &self.panes.len())
+            .finish_non_exhaustive()
+    }
 }

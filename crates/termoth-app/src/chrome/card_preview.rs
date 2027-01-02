@@ -1,16 +1,13 @@
 //! What the collapsed card of an approval previews, and what it says about why it waits.
 
 use std::ops::Range;
-use std::sync::Arc;
 
-use gpui::{
-    Div, FontFeatures, HighlightStyle, ParentElement, SharedString, Styled, StyledText, div,
-};
+use gpui::{Div, HighlightStyle, ParentElement, SharedString, Styled, StyledText, div};
 use termoth_protocol::QUESTION_TOOLS;
 use termoth_ui::TermothTheme;
 
 use crate::chrome::asks_hub::ask_preview_box;
-use crate::chrome::mono_metric_font;
+use crate::chrome::{mono_metric_font, without_ligatures};
 use crate::exact_view::{ExactLines, SegmentKind, SpanKind};
 
 /// Whether the redacted text of an approval leaves out part of what runs, so that only the exact
@@ -35,6 +32,38 @@ pub(crate) fn without_titled_notice<'a>(title: &str, command: &'a str) -> &'a st
         }
         _ => command,
     }
+}
+
+/// Whether the title of a hook approval says that its tool is the one that asks for a plan to be
+/// approved: `<event> ExitPlanMode`, or `ExitPlanMode: <description>`, after any notices.
+#[must_use]
+pub(crate) fn is_plan_title(title: &str) -> bool {
+    let mut words = after_notices(title).split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("ExitPlanMode:"), _, _) => true,
+        (Some(event), Some("ExitPlanMode"), None) => !event.ends_with(':'),
+        _ => false,
+    }
+}
+
+/// `title` without the notices that lead it. A folder in one may hold brackets of its own.
+fn after_notices(mut title: &str) -> &str {
+    while title.starts_with('[') {
+        let mut depth = 0usize;
+        let end = title.char_indices().find(|(_, ch)| {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(rest) = end.and_then(|(at, _)| title.get(at + 1..)) else {
+            break;
+        };
+        title = rest.trim_start();
+    }
+    title
 }
 
 /// Whether a title names a tool that asks the person something, which no level answers for them.
@@ -137,11 +166,7 @@ pub(crate) fn render_exact_preview(
         })
         .collect();
     // A ligature would draw `!=` and its like as signs that are not in the command.
-    let (mut font, _, _) = mono_metric_font(theme);
-    font.features = FontFeatures(Arc::new(vec![
-        ("calt".to_owned(), 0),
-        ("liga".to_owned(), 0),
-    ]));
+    let font = without_ligatures(mono_metric_font(theme).0);
     let text = StyledText::new(line.clone()).with_highlights(highlights);
     let preview = ask_preview_box(theme)
         .font(font)

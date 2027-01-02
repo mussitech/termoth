@@ -17,6 +17,7 @@ impl WorkspaceView {
     pub(super) fn choose_level(&mut self, level: ApprovalLevel, cx: &mut Context<Self>) {
         let failed = self
             .shared
+            .read(cx)
             .daemon
             .choose_approval_level(level)
             .err()
@@ -35,13 +36,18 @@ impl WorkspaceView {
         // The file is the truth: the model's copy may be behind it.
         let held = self
             .shared
+            .read(cx)
             .daemon
             .saved_daemon_settings(DaemonSettingsChoice::default())
             .is_some_and(|saved| saved.holds(command));
         let failed = if held {
             None
         } else {
-            self.shared.daemon.choose_daemon_setting(command).err()
+            self.shared
+                .read(cx)
+                .daemon
+                .choose_daemon_setting(command)
+                .err()
         };
         self.app.model.update(cx, |model, cx| {
             model.note_daemon_setting(command, failed, cx);

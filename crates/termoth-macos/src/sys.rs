@@ -1,4 +1,5 @@
-//! Minimal Objective-C runtime and Foundation calls for the app delegate.
+//! Minimal Objective-C runtime and Foundation calls for the app delegate, and CoreGraphics ones
+//! for the window drag.
 //!
 //! All `unsafe` interactions in `termoth-macos` are strictly confined to this module and
 //! documented with explicit `// SAFETY:` invariants.
@@ -8,8 +9,14 @@ use std::cell::OnceCell;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, msg_send, sel};
+use objc2_core_foundation::{CFDictionary, CFString, CFType, CGRect};
+use objc2_core_graphics::{
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowBounds,
+};
 
 use super::{AppleEvent, HookError, QUIT_REASON, is_persons_quit};
+use crate::gesture::Point;
 
 /// The delegate class `gpui_platform_macos` registers when the binary loads.
 const DELEGATE_CLASS: &std::ffi::CStr = c"GPUIApplicationDelegate";
@@ -102,6 +109,28 @@ fn current_event() -> Option<AppleEvent> {
         code
     });
     Some(AppleEvent { class, id, reason })
+}
+
+/// Where the window server has one window, from the top left of the main display. It follows a
+/// drag the server runs itself, and needs no permission to record the screen.
+pub(crate) fn server_origin(window_number: isize) -> Option<Point> {
+    let number = u32::try_from(window_number).ok()?;
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, number)?;
+    // SAFETY: the list holds one dictionary for each window, whose keys are strings and whose
+    // values are Core Foundation objects.
+    let list = unsafe { list.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    let info = list.get(0)?;
+    // SAFETY: a constant string that CoreGraphics exports and never changes.
+    let key = unsafe { kCGWindowBounds };
+    let bounds = info.get(key)?.downcast::<CFDictionary>().ok()?;
+    let mut rect = CGRect::default();
+    // SAFETY: `bounds` is the dictionary form of a rectangle that the key above holds, and `rect`
+    // is a valid place to write one.
+    let read = unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &raw mut rect) };
+    read.then_some(Point {
+        x: rect.origin.x,
+        y: rect.origin.y,
+    })
 }
 
 fn on_main_thread() -> bool {

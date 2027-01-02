@@ -6,18 +6,17 @@
 
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, FontFeatures,
-    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId,
-    ParentElement, Pixels, ScrollHandle, SharedString, Style, Styled, StyledText, Window, div,
-    point, px, relative, size, uniform_list,
+    AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, Font, GlobalElementId,
+    HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels,
+    ScrollHandle, SharedString, Style, Styled, StyledText, Window, div, point, px, relative, size,
+    uniform_list,
 };
 use termoth_ui::TermothTheme;
 
-use crate::chrome::{caption_font, chrome_hairline, mono_metric_font};
+use crate::chrome::{caption_font, chrome_hairline, mono_metric_font, without_ligatures};
 use crate::exact_view::{
     DisplayRow, ExactContent, ExactLines, ExactSurface, OutOfView, Paging, SegmentKind, SpanKind,
     rows_on_screen,
@@ -53,13 +52,9 @@ pub(crate) fn render_exact_command_block(
     id: SharedString,
     list: &ScrollHandle,
 ) -> AnyElement {
-    let (mut font, font_size, line_height) = mono_metric_font(theme);
+    let (font, font_size, line_height) = mono_metric_font(theme);
     // A ligature would draw `!=` and its like as signs that are not in the command.
-    font.features = FontFeatures(Arc::new(vec![
-        ("calt".to_owned(), 0),
-        ("liga".to_owned(), 0),
-        ("tnum".to_owned(), 1),
-    ]));
+    let font = without_ligatures(font);
     let style = BlockStyle {
         font,
         font_size,
@@ -172,7 +167,7 @@ struct Seat {
 
 /// Scrolls the list to show the block whole when the card opens, and again when the block moves or
 /// grows while it was shown. A person who scrolled away from it is left alone.
-fn keep_in_view(
+pub(crate) fn keep_in_view(
     id: &GlobalElementId,
     list: &ScrollHandle,
     bounds: Bounds<Pixels>,
@@ -575,6 +570,22 @@ impl Element for ExactBlock {
     }
 }
 
+/// How a mark or an added sign differs from the text around it.
+pub(crate) fn span_highlight(kind: SpanKind, error: Hsla, dim: Hsla) -> HighlightStyle {
+    match kind {
+        SpanKind::Text => HighlightStyle::default(),
+        SpanKind::Mark => HighlightStyle {
+            color: Some(error),
+            background_color: Some(error.alpha(0.18)),
+            ..HighlightStyle::default()
+        },
+        SpanKind::Sign => HighlightStyle {
+            color: Some(dim),
+            ..HighlightStyle::default()
+        },
+    }
+}
+
 fn render_row(style: &BlockStyle, lines: &ExactLines, row: &DisplayRow) -> Div {
     let row_box = div()
         .w_full()
@@ -608,15 +619,7 @@ fn render_row(style: &BlockStyle, lines: &ExactLines, row: &DisplayRow) -> Div {
                     background_color: Some(style.tint.alpha(0.08)),
                     ..HighlightStyle::default()
                 },
-                SpanKind::Mark => HighlightStyle {
-                    color: Some(style.error),
-                    background_color: Some(style.error.alpha(0.18)),
-                    ..HighlightStyle::default()
-                },
-                SpanKind::Sign => HighlightStyle {
-                    color: Some(style.dim),
-                    ..HighlightStyle::default()
-                },
+                SpanKind::Mark | SpanKind::Sign => span_highlight(*kind, style.error, style.dim),
             };
             (range, highlight)
         })

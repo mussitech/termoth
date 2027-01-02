@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, Pixels, ScrollHandle, Size, WeakEntity, Window};
+use gpui::{AnyElement, App, Context, Pixels, ScrollHandle, Size, WeakEntity, Window};
 use termoth_protocol::{
     CodingAgent, MthopQuota, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
 };
@@ -278,30 +278,32 @@ impl QuotaState {
 
 impl WorkspaceView {
     /// Asks the daemon off the UI thread, unless a fresh answer or a read is already there.
-    pub(super) fn read_quota(&mut self, refresh: bool) {
-        if self.shared.quota.reading
-            || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
-            || (!refresh && !self.shared.quota.is_stale())
-        {
-            return;
-        }
-        self.shared.quota.reading = self.shared.daemon.read_mthop_quota(refresh);
+    pub(super) fn read_quota(&mut self, refresh: bool, cx: &mut App) {
+        self.shared.update(cx, |shared, _| {
+            if shared.quota.reading
+                || !matches!(shared.daemon_state, DaemonConnectionState::Connected)
+                || (!refresh && !shared.quota.is_stale())
+            {
+                return;
+            }
+            shared.quota.reading = shared.daemon.read_mthop_quota(refresh);
+        });
     }
 
     /// The sheet of a connection that went, as its quota did: another one may be another
     /// daemon, with other accounts.
-    pub(super) fn reset_quota_sheet(&mut self) {
+    pub(super) fn reset_quota_sheet(&mut self, cx: &mut App) {
         self.win.quota = QuotaSheet::default();
         if matches!(
             self.win.control_plane.surface_mode,
             super::SurfaceMode::AgentView
         ) {
-            self.read_quota(false);
+            self.read_quota(false, cx);
         }
     }
 
-    pub(super) fn follow_quota(&mut self) {
-        self.win.quota.follow(&self.shared.quota.answer);
+    pub(super) fn follow_quota(&mut self, cx: &App) {
+        self.win.quota.follow(&self.shared.read(cx).quota.answer);
     }
 
     pub(super) fn open_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -316,7 +318,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some((name, tool)) = self
-            .agent_peer_items()
+            .agent_peer_items(cx)
             .into_iter()
             .find(|peer| peer.key == session.key && peer.link == PeerLink::Resumable)
             .filter(offers_account_resume)
@@ -329,11 +331,12 @@ impl WorkspaceView {
         };
         let current = self
             .shared
+            .read(cx)
             .control_plane
             .mthop_accounts
             .iter()
             .find(|on| on.key == session.key)
-            .map(|on| self.sanitize(&on.account));
+            .map(|on| self.shared.read(cx).sanitize(&on.account));
         let choice = ResumeChoice {
             session,
             name,
@@ -348,7 +351,7 @@ impl WorkspaceView {
     fn show_quota_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
         let quota = &mut self.win.quota;
-        quota.targets = sheet_targets(&sheet, &self.shared.quota.answer);
+        quota.targets = sheet_targets(&sheet, &self.shared.read(cx).quota.answer);
         quota.sheet = sheet;
         quota.keys = KeyFocus::default();
         // Holds the account that is shown focused from the start.
@@ -360,7 +363,7 @@ impl WorkspaceView {
         quota.scroll = ScrollHandle::new();
         quota.row = PeerCursorView::default();
         quota.row.reveal();
-        self.read_quota(false);
+        self.read_quota(false, cx);
         self.sync_focus(window, cx);
     }
 
@@ -373,7 +376,7 @@ impl WorkspaceView {
         let Sheet::Resume(choice) = &self.win.quota.sheet else {
             return;
         };
-        if choice.sent || self.shared.peer_resume.is_some() {
+        if choice.sent || self.shared.read(cx).peer_resume.is_some() {
             return;
         }
         let sent = self.send_peer_resume(choice.session, Some(account), cx);
@@ -401,7 +404,7 @@ impl WorkspaceView {
             Ok(MthopResumeOutcome::Refused(why)) => Some(*why),
             _ => None,
         };
-        match self.read_resume_outcome(outcome, &pane) {
+        match self.read_resume_outcome(outcome, &pane, cx) {
             Ok(pane_id) => {
                 if in_sheet {
                     // Closed first, so that the new tab can take the focus.
@@ -411,17 +414,17 @@ impl WorkspaceView {
             }
             Err(reason) if in_sheet => {
                 if refused == Some(MthopResumeRefusal::UnknownAccount) {
-                    self.read_quota(true);
+                    self.read_quota(true, cx);
                 }
                 if refused.is_some() {
-                    self.shared.daemon.list_mthop_peers();
+                    self.shared.read(cx).daemon.list_mthop_peers();
                 }
                 if let Sheet::Resume(choice) = &mut self.win.quota.sheet {
                     choice.sent = false;
                     choice.notice = Some(reason);
                 }
             }
-            Err(reason) => self.say_about_resume(reason),
+            Err(reason) => self.say_about_resume(reason, cx),
         }
     }
 
@@ -446,7 +449,7 @@ impl WorkspaceView {
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
                 scroll_by_key(&self.win.quota.scroll, key);
             }
-            "r" if !held => self.read_quota(true),
+            "r" if !held => self.read_quota(true, cx),
             "enter" | "space" if !held => {
                 let quota = &mut self.win.quota;
                 quota.hold_for_scroll();
@@ -473,7 +476,7 @@ impl WorkspaceView {
                 }
                 match acted {
                     Some(QuotaFocus::Account(account)) => self.resume_on_account(account, cx),
-                    Some(QuotaFocus::Refresh) => self.read_quota(true),
+                    Some(QuotaFocus::Refresh) => self.read_quota(true, cx),
                     Some(QuotaFocus::Close) => self.dismiss_quota(window, cx),
                     None => {}
                 }
@@ -488,20 +491,22 @@ impl WorkspaceView {
         theme: &TermothTheme,
         viewport: Size<Pixels>,
         view: WeakEntity<Self>,
+        cx: &App,
     ) -> Option<AnyElement> {
+        let shared = self.shared.read(cx);
         let choice = match &self.win.quota.sheet {
             Sheet::Closed => return None,
             Sheet::Overview => None,
             Sheet::Resume(choice) => Some(choice),
         };
         let sheet = QuotaSheetView {
-            answer: &self.shared.quota.answer,
-            reading: self.shared.quota.reading,
+            answer: &shared.quota.answer,
+            reading: shared.quota.reading,
             now_ms: unix_now_ms(),
             focus: self.win.quota.keys.shown(&self.win.quota.targets),
             choice,
             row: &self.win.quota.row,
-            other_resume_pending: self.shared.peer_resume.is_some(),
+            other_resume_pending: shared.peer_resume.is_some(),
         };
         let actions = QuotaSheetActions {
             on_close: {
@@ -517,7 +522,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.read_quota(true);
+                        this.read_quota(true, cx);
                         cx.notify();
                     });
                 })

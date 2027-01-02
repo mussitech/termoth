@@ -23,6 +23,7 @@ impl WorkspaceView {
         };
         let has_selection = self
             .shared
+            .read(cx)
             .panes
             .get(&pane_id)
             .is_some_and(|entry| entry.canvas.read(cx).has_selection());

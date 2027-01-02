@@ -69,6 +69,8 @@ pub struct Segment {
     pub text: String,
     /// In order, covering all of `text`.
     pub spans: Vec<(Range<usize>, SpanKind)>,
+    /// A run of spaces that opens a line stays as it is up to this many.
+    kept_indent: usize,
 }
 
 impl fmt::Debug for Segment {
@@ -464,6 +466,7 @@ impl Segment {
     }
 
     fn push_plain(&mut self, plain: &str) {
+        let opens_line = self.text.is_empty() || self.text.ends_with('\n');
         let (mut copied, mut spaces, mut marks) = (0, 0, None::<usize>);
         // The closing `None` ends a run of spaces at the end of the piece.
         let chars = plain.char_indices().map(|(at, ch)| (at, Some(ch)));
@@ -471,7 +474,10 @@ impl Segment {
             if ch == Some(' ') {
                 spaces += 1;
             } else {
-                if spaces >= SPACE_RUN_MARK {
+                // Spaces with nothing after them are not indentation.
+                let indent =
+                    ch.is_some() && opens_line && at == spaces && spaces <= self.kept_indent;
+                if spaces >= SPACE_RUN_MARK && !indent {
                     self.push(SpanKind::Text, plain.get(copied..at - spaces).unwrap_or(""));
                     self.push(SpanKind::Mark, &format!("‹space ×{spaces}›"));
                     copied = at;
@@ -502,11 +508,31 @@ impl Segment {
 /// `text` with every character that could hide or reorder something written out, and every long
 /// stretch of nothing counted.
 fn drawn(kind: SegmentKind, text: &str) -> Segment {
+    drawn_indented(kind, text, 0)
+}
+
+/// [`drawn`] for text a person reads as text, such as a plan: indentation up to `kept_indent`
+/// spaces is left as it is. Above zero, real line breaks get no `↵`, since they are lines here,
+/// and a text of nothing but blanks is marked, since it would look empty.
+pub(crate) fn drawn_indented(kind: SegmentKind, text: &str, kept_indent: usize) -> Segment {
     let mut out = Segment {
         kind,
         text: String::new(),
         spans: Vec::new(),
+        kept_indent,
     };
+    let prose = kept_indent > 0;
+    if prose && !text.is_empty() && text.chars().all(char::is_whitespace) {
+        let unit = if text.bytes().all(|byte| byte == b' ') {
+            "space"
+        } else {
+            "blank"
+        };
+        let mark = format!("‹{unit} ×{}›", text.chars().count());
+        out.push(SpanKind::Mark, &mark);
+        return out;
+    }
+    let line_sign = if prose { "" } else { "↵" };
     let blank = |line: &str| line.bytes().all(|byte| byte == b' ');
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
@@ -529,12 +555,12 @@ fn drawn(kind: SegmentKind, text: &str) -> Segment {
                 let (count, extra) = (run.len(), format!(", space ×{spaces}"));
                 let extra = if spaces == 0 { "" } else { &extra };
                 out.push(SpanKind::Mark, &format!("‹blank line ×{count}{extra}›"));
-                out.push(SpanKind::Sign, "↵");
+                out.push(SpanKind::Sign, line_sign);
                 out.push(SpanKind::Text, "\n");
             } else {
                 for line in run {
                     out.push_line(line);
-                    out.push(SpanKind::Sign, "↵");
+                    out.push(SpanKind::Sign, line_sign);
                     out.push(SpanKind::Text, "\n");
                 }
             }
@@ -545,7 +571,7 @@ fn drawn(kind: SegmentKind, text: &str) -> Segment {
         }
         out.push_line(line);
         if lines.peek().is_some() {
-            out.push(SpanKind::Sign, "↵");
+            out.push(SpanKind::Sign, line_sign);
             out.push(SpanKind::Text, "\n");
         }
     }
@@ -581,28 +607,35 @@ impl ExactViewState {
         target
     }
 
-    /// Takes a reply only for the card on screen. A command also replaces an earlier failure, which
-    /// may be the late answer to an older request.
+    /// Whether `reply` is for the card on screen and still counts. A command also replaces an
+    /// earlier failure, which may be the late answer to an older request.
+    #[must_use]
+    pub fn takes(&self, target: ExactTarget, reply: &ExactReply) -> bool {
+        self.held.as_ref().is_some_and(|(held, content)| {
+            let waiting = match content {
+                ExactContent::Loading => true,
+                ExactContent::Ready(_) => false,
+                ExactContent::Unavailable | ExactContent::Failed => {
+                    matches!(reply, ExactReply::Command(_))
+                }
+            };
+            *held == target && waiting
+        })
+    }
+
+    /// Takes a reply only if [`Self::takes`] says so.
     pub fn apply(&mut self, target: ExactTarget, reply: ExactReply) {
-        let Some((held, content)) = self.held.as_mut() else {
+        if !self.takes(target, &reply) {
+            return;
+        }
+        let Some((_, content)) = self.held.as_mut() else {
             return;
         };
-        let waiting = match content {
-            ExactContent::Loading => true,
-            ExactContent::Ready(_) => false,
-            ExactContent::Unavailable | ExactContent::Failed => {
-                matches!(reply, ExactReply::Command(_))
-            }
+        *content = match reply {
+            ExactReply::Command(command) => ExactContent::Ready(Rc::new(ExactLines::new(&command))),
+            ExactReply::Unavailable => ExactContent::Unavailable,
+            ExactReply::Failed => ExactContent::Failed,
         };
-        if *held == target && waiting {
-            *content = match reply {
-                ExactReply::Command(command) => {
-                    ExactContent::Ready(Rc::new(ExactLines::new(&command)))
-                }
-                ExactReply::Unavailable => ExactContent::Unavailable,
-                ExactReply::Failed => ExactContent::Failed,
-            };
-        }
     }
 
     /// Pages the held command on `surface`: first the block's own rows, then the list around it

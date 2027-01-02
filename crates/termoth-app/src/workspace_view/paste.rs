@@ -53,7 +53,10 @@ impl WorkspaceView {
     /// Whether text pasted or dropped now reaches a terminal, said in the footer when not. A
     /// field that holds the keys, such as the find bar, does not stop it.
     pub(super) fn takes_paste(&mut self, cx: &mut Context<Self>) -> bool {
-        let why = if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
+        let why = if !matches!(
+            self.shared.read(cx).daemon_state,
+            DaemonConnectionState::Connected
+        ) {
             "Not pasted: the daemon is not connected."
         } else if self.has_overlay()
             || self.win.inline_rename.is_some()
@@ -73,8 +76,10 @@ impl WorkspaceView {
 
     pub(super) fn send_pasted(&mut self, pane_id: PaneId, bytes: &[u8], cx: &mut Context<Self>) {
         if self.takes_paste(cx) {
-            self.shared.resume.memory.note_input(pane_id);
-            self.shared.daemon.send_input_async(pane_id, bytes.to_vec());
+            self.shared.update(cx, |shared, _| {
+                shared.resume.memory.note_input(pane_id);
+                shared.daemon.send_input_async(pane_id, bytes.to_vec());
+            });
         }
     }
 

@@ -91,7 +91,7 @@ fn activate_app(raise: bool, cx: &mut App) -> bool {
     workspace_window(cx).is_some_and(|window| {
         window
             .update(cx, |view, window, cx| {
-                let stays = !view.shared.leaving && !view.is_quit_under_way();
+                let stays = !view.shared.read(cx).leaving && !view.is_quit_under_way();
                 if stays && raise {
                     bring_forward(window, cx);
                 }

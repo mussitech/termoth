@@ -159,6 +159,7 @@ impl WorkspaceView {
         self.win.terminal_font.missing = missing;
         let canvases: Vec<Entity<TerminalCanvas>> = self
             .shared
+            .read(cx)
             .panes
             .values()
             .map(|entry| entry.canvas.clone())

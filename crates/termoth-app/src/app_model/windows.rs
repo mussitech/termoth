@@ -31,22 +31,41 @@ pub enum Audience {
 }
 
 /// The open windows, in the order they opened.
-#[derive(Debug, Default)]
-pub struct Windows {
-    open: Vec<WindowKey>,
+#[derive(Debug)]
+pub struct Windows<A> {
+    /// With where each is reached.
+    open: Vec<(WindowKey, A)>,
     last: u64,
 }
 
-impl Windows {
-    pub fn open(&mut self) -> WindowKey {
+impl<A> Default for Windows<A> {
+    fn default() -> Self {
+        Self {
+            open: Vec::new(),
+            last: 0,
+        }
+    }
+}
+
+impl<A> Windows<A> {
+    pub fn open(&mut self, address: A) -> WindowKey {
         self.last = self.last.saturating_add(1);
         let key = WindowKey(self.last);
-        self.open.push(key);
+        self.open.push((key, address));
         key
     }
 
     pub fn close(&mut self, key: WindowKey) {
-        self.open.retain(|open| *open != key);
+        self.open.retain(|(open, _)| *open != key);
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (WindowKey, &A)> {
+        self.open.iter().map(|(key, address)| (*key, address))
     }
 
     /// Whether the window `key` is one an effect for `audience` is for. `holder` says which
@@ -58,8 +77,8 @@ impl Windows {
         audience: Audience,
         holder: impl FnOnce(PaneId) -> Option<WindowKey>,
     ) -> bool {
-        let open = |key: &WindowKey| self.open.contains(key);
-        let first = self.open.first().copied();
+        let open = |key: &WindowKey| self.open.iter().any(|(open, _)| open == key);
+        let first = self.open.first().map(|(key, _)| *key);
         let one = match audience {
             Audience::Every => return open(&key),
             Audience::First => first,
@@ -79,9 +98,9 @@ mod tests {
     #[test]
     fn an_effect_for_a_closed_window_is_skipped_or_taken_by_one_other() {
         let mut windows = Windows::default();
-        let (first, second, third) = (windows.open(), windows.open(), windows.open());
+        let (first, second, third) = (windows.open(()), windows.open(()), windows.open(()));
         let pane = PaneId(7);
-        let takers = |windows: &Windows, audience, holder| {
+        let takers = |windows: &Windows<()>, audience, holder| {
             [first, second, third]
                 .into_iter()
                 .filter(|key| windows.receives(*key, audience, |_| holder))
@@ -102,6 +121,6 @@ mod tests {
             takers(&windows, Audience::Holder(pane), Some(second)),
             [first]
         );
-        assert_ne!(windows.open(), second);
+        assert_ne!(windows.open(()), second);
     }
 }

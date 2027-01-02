@@ -19,7 +19,7 @@ impl WorkspaceView {
             let _ = this.update(cx, |this, cx| {
                 if this.win.control_plane.expire_applied_feedback(shown) {
                     // The cards move up under the pointer.
-                    this.arm_approval_surface_mount_guard();
+                    this.arm_approval_surface_mount_guard(cx);
                     cx.notify();
                 }
             });
