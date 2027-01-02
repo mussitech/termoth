@@ -364,6 +364,23 @@ fn security_fail_closed_clipboard_kitty_medium_and_effect_budget_contract()
             .any(|e| matches!(e, VtEffect::ClipboardWrite { .. }))
     );
 
+    // The refusal takes the write back also when it echoes the program's `id`.
+    let with_id = writable.feed(
+        b"\x1b]5522;type=write:id=a1\x1b\\\x1b]5522;type=wdata:id=a1:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\\x1b]5522;type=wdata:id=a1\x1b\\",
+    )?;
+    // Answered at all, so that no write below is a refusal and not a sequence left unread.
+    assert!(with_id.effects.iter().any(|e| matches!(
+        e,
+        VtEffect::WritePty(reply)
+            if reply.starts_with(b"\x1b]5522;type=write:status=EPERM:id=a1")
+    )));
+    assert!(
+        !with_id
+            .effects
+            .iter()
+            .any(|e| matches!(e, VtEffect::ClipboardWrite { .. }))
+    );
+
     // (b) Kitty graphics file medium (`t=f`) must be rejected fail-closed even for
     // an existing, valid 1x1 RGBA host file.
     let tmp_path =
