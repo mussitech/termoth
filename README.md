@@ -47,6 +47,8 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
 | New tab | `⌘T` | `Ctrl+Shift+T` |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Tab 1 to 8, last tab | `⌘1`..`⌘8`, `⌘9` | `Ctrl+Shift+1`..`8`, `Ctrl+Shift+9` |
 | Split right | `⌘D` | `Ctrl+Shift+D` |
 | Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
 | Agent View | `⌘⇧V` | `Ctrl+Alt+Shift+V` |

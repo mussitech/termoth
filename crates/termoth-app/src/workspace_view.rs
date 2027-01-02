@@ -9,6 +9,7 @@ mod mthop_notice;
 mod new_terminals;
 mod quota;
 mod resume;
+mod tab_keys;
 mod terminal_font;
 mod update_flow;
 mod workspace_close;
@@ -6678,6 +6679,12 @@ impl WorkspaceView {
             return;
         }
 
+        if self.handle_tab_step_key(mods, key, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if is_chrome_focus_modifier(mods) {
             let dir = match key {
                 "left" => Some(SplitDirection::Left),
@@ -6777,7 +6784,7 @@ impl WorkspaceView {
 
         if is_chrome_primary_modifier(mods) {
             if let Some(tab_index) = parse_tab_shortcut_index(key) {
-                self.action_select_tab_index(tab_index, window, cx);
+                self.action_tab_number(tab_index, window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
