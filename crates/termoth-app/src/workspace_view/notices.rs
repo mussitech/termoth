@@ -31,6 +31,8 @@ pub(super) struct FooterNotices {
     pub(super) offline: bool,
     /// What happened to the clipboard.
     pub(super) clipboard: Option<(NoticeKind, String)>,
+    /// The notice the keys are on in the open panel; one that has changed since matches none.
+    pub(super) focused: Option<Notice>,
 }
 
 impl FooterNotices {
@@ -68,21 +70,21 @@ impl FooterNotices {
         list
     }
 
-    /// The `×`, for the notices that were on screen. One that has changed since stays.
-    pub(super) fn dismiss(&mut self, shown: &[Notice]) {
-        let said = self.list();
-        for notice in shown.iter().filter(|notice| said.contains(notice)) {
-            match notice.slot {
-                NoticeSlot::Resume => self.resume = None,
-                NoticeSlot::Update => self.update = None,
-                NoticeSlot::Restart => self.restart = None,
-                NoticeSlot::Daemon => self.daemon = None,
-                NoticeSlot::Offline => self.offline = false,
-                NoticeSlot::Layout => self.layout_closed = self.layout.take(),
-                NoticeSlot::ResumeSlow => self.resume_slow = false,
-                NoticeSlot::Kept => self.kept = None,
-                NoticeSlot::Clipboard => self.clipboard = None,
-            }
+    /// The `×`, for the notice that was on screen. One that has changed since stays.
+    pub(super) fn dismiss(&mut self, shown: &Notice) {
+        if !self.list().contains(shown) {
+            return;
+        }
+        match shown.slot {
+            NoticeSlot::Resume => self.resume = None,
+            NoticeSlot::Update => self.update = None,
+            NoticeSlot::Restart => self.restart = None,
+            NoticeSlot::Daemon => self.daemon = None,
+            NoticeSlot::Offline => self.offline = false,
+            NoticeSlot::Layout => self.layout_closed = self.layout.take(),
+            NoticeSlot::ResumeSlow => self.resume_slow = false,
+            NoticeSlot::Kept => self.kept = None,
+            NoticeSlot::Clipboard => self.clipboard = None,
         }
     }
 
@@ -139,12 +141,12 @@ mod tests {
         let drawn = notices.list();
         // A later error takes the daemon's slot, and the `×` of the earlier one leaves it.
         notices.daemon_failed(failed("split failed"));
-        notices.dismiss(&drawn[1..2]);
+        notices.dismiss(&drawn[1]);
         let mut left = vec!["refused", "split failed", "not saved", "kept"];
         while !left.is_empty() {
             assert_eq!(said(&notices), left);
             let first = notices.list();
-            notices.dismiss(&first[..1]);
+            notices.dismiss(&first[0]);
             left.remove(0);
         }
         // Closed, the layout's reason is not said again while it lasts.

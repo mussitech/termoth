@@ -117,7 +117,7 @@ impl WorkspaceView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.notices.clipboard = truncated.then(|| {
                     let said = format!(
-                        "Copied the newest {}. Older lines were left out.",
+                        "Copied the newest {}. Older lines left out.",
                         size_text(MAX_PANE_TEXT_BYTES)
                     );
                     (NoticeKind::Error, said)

@@ -12,6 +12,7 @@ mod held_keys;
 mod local_files;
 mod mthop_notice;
 mod new_terminals;
+mod notice_panel;
 mod notices;
 mod paste;
 mod path_drop;
@@ -1621,6 +1622,7 @@ impl WorkspaceView {
                 ContextMenuKind::Workspace { project_id, .. } => {
                     self.workspace.projects().iter().any(|p| p.id == project_id)
                 }
+                ContextMenuKind::Notices => true,
                 ContextMenuKind::Tab {
                     project_id, tab_id, ..
                 } => self
@@ -6005,6 +6007,7 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::ShowNotices => self.open_notices(window, cx),
             PaletteCommand::RefreshControlPlane => {
                 self.daemon
                     .refresh_control_plane(self.control_plane.timeline_filter_pane);
@@ -6222,6 +6225,12 @@ impl WorkspaceView {
                     return;
                 }
             }
+        }
+
+        if self.handle_notice_key(key, mods.shift, event.is_held, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
         // 2. Floating context menu captures Escape and blocks stray typing into terminal.
@@ -7655,7 +7664,8 @@ impl WorkspaceView {
                 || self.peer_forget.dialog.is_some()
                 || self.update.dialog_open()
                 || self.workspace_close.is_some()
-                || self.quota.sheet_open(),
+                || self.quota.sheet_open()
+                || self.notices_open(),
             notices: self.notices.list(),
         }
     }
@@ -8984,6 +8994,8 @@ impl Render for WorkspaceView {
             .take_if(|pane| on_screen == Some(*pane) || !workspace.contains_pane(*pane));
 
         // Footer wiring.
+        // Focus moves only once the frame is done.
+        cx.defer_in(window, Self::close_empty_notices);
         let footer_model = self.build_footer_model(cx);
         let footer_state = FooterState {
             is_fullscreen,
@@ -9015,9 +9027,16 @@ impl Render for WorkspaceView {
             },
             on_dismiss_error: {
                 let view = view.clone();
-                Rc::new(move |shown, _, cx| {
+                Rc::new(move |shown, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.dismiss_notice(shown, window, cx));
+                })
+            },
+            on_open_notices: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.notices.dismiss(shown);
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        this.open_notices(window, cx);
                         cx.notify();
                     });
                 })
@@ -9980,7 +9999,10 @@ impl Render for WorkspaceView {
         }
 
         // Opaque floating context menu popover for workspaces, tabs, and panes (zero blur).
-        if let Some(menu_state) = self.context_menu.as_ref() {
+        root = root.children(self.render_notices(&theme, viewport_size, view.clone()));
+        if let Some(menu_state) = self.context_menu.as_ref()
+            && menu_state.kind != ContextMenuKind::Notices
+        {
             let menu_actions = self.build_context_menu_actions(view);
             let offer = match menu_state.kind {
                 ContextMenuKind::Pane { pane_id, .. } => {
@@ -10001,8 +10023,8 @@ impl Render for WorkspaceView {
     }
 }
 
-const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect, then try again.";
-const STILL_RESUMING: &str = "Still resuming: the tab appears when the daemon answers";
+const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect first.";
+const STILL_RESUMING: &str = "Still resuming: the tab appears when ready";
 
 /// What becomes of the composer draft's terminal after the terminals or the selection changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

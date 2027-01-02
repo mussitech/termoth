@@ -59,7 +59,7 @@ impl WorkspaceView {
             || self.inline_rename.is_some()
             || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
         {
-            "Not pasted: close what is over the terminal first."
+            "Not pasted: close what covers the terminal."
         } else {
             return true;
         };

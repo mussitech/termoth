@@ -9,6 +9,7 @@ use termoth_protocol::PaneStatus;
 use termoth_redact::Redactor;
 use termoth_ui::TermothTheme;
 
+use crate::chrome::notice_panel::{dismiss_button, notice_color};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, chrome_hairline, footer_font,
     format_display_path, format_pane_status_label, is_compact_chrome, mono_metric_font,
@@ -16,9 +17,6 @@ use crate::chrome::{
     text_tooltip, text_tooltip_above,
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
-
-/// Between two notices that a wide window shows together.
-const NOTICE_SEPARATOR: &str = " \u{b7} ";
 
 /// Errors sort first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,8 +48,8 @@ pub struct Notice {
     pub text: SharedString,
 }
 
-/// Dismisses the notices that were on screen.
-pub type DismissAction = Rc<dyn Fn(&[Notice], &mut Window, &mut App)>;
+/// Dismisses the one notice that was on screen.
+pub type DismissAction = Rc<dyn Fn(&Notice, &mut Window, &mut App)>;
 
 /// Daemon link state rendered on the left side of the status footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +106,8 @@ pub struct FooterActions {
     pub on_toggle_monitor: UiAction,
     pub on_restart_daemon: UiAction,
     pub on_dismiss_error: DismissAction,
+    /// Opens the panel with the whole text of every notice.
+    pub on_open_notices: UiAction,
     pub on_go_to_resumed: UiAction,
 }
 
@@ -272,20 +272,28 @@ pub fn render_footer(
     }
 
     if let Some(first) = model.notices.first() {
-        // A narrow window shows one whole notice and counts the rest, so that the `\u{d7}` never
-        // clears what was not shown. The tooltip holds them all.
-        let on_screen = if compact_chrome {
-            1
-        } else {
-            model.notices.len()
-        };
-        let (shown, waiting) = model.notices.split_at(on_screen);
-        let said: Vec<&str> = shown.iter().map(|notice| notice.text.as_ref()).collect();
-        let said = SharedString::from(said.join(NOTICE_SEPARATOR));
-        let shown = shown.to_vec();
-        let on_dismiss = Rc::clone(&actions.on_dismiss_error);
-        let hover_fg = theme.colors.papel;
-        let mut segment = div()
+        // One notice and the count of the others, so that the `\u{d7}` clears only what is read.
+        let waiting = model.notices.len() - 1;
+        let on_open = Rc::clone(&actions.on_open_notices);
+        let mut said = div()
+            .id("footer-daemon-error-text")
+            .min_w(px(0.0))
+            .truncate()
+            .cursor_pointer()
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                // The second click of a double click on the `\u{d7}` can land here.
+                if event.click_count() < 2 {
+                    on_open(window, cx);
+                }
+            })
+            .child(first.text.clone());
+        if !model.dialog_open {
+            let height = theme.geometry.footer_height;
+            let all = model.notices.iter().map(|notice| notice.text.clone());
+            said = said.tooltip(text_tooltip_above(theme, all.collect(), height));
+        }
+        let segment = div()
             .id("footer-daemon-error")
             // Room for the dismiss control and some text at the narrowest window.
             .min_w(px(96.0))
@@ -293,35 +301,19 @@ pub fn render_footer(
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .text_color(match first.kind {
-                NoticeKind::Error => theme.colors.erro,
-                NoticeKind::Information => theme.colors.papel,
-            })
-            .child(div().min_w(px(0.0)).truncate().child(said))
-            .children((!waiting.is_empty()).then(|| {
+            .text_color(notice_color(theme, first.kind))
+            .child(said)
+            .children((waiting > 0).then(|| {
                 div()
                     .flex_shrink_0()
-                    .child(SharedString::from(format!("+{}", waiting.len())))
+                    .child(SharedString::from(format!("+{waiting}")))
             }))
-            .child(
-                // Only this dismisses: a click on a cut error must not lose it.
-                div()
-                    .id("footer-daemon-error-dismiss")
-                    .flex_shrink_0()
-                    .px(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.text_color(hover_fg))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_dismiss(&shown, window, cx);
-                    })
-                    .child("×"),
-            );
-        if !model.dialog_open {
-            let height = theme.geometry.footer_height;
-            let all = model.notices.iter().map(|notice| notice.text.clone());
-            segment = segment.tooltip(text_tooltip_above(theme, all.collect(), height));
-        }
+            .child(dismiss_button(
+                theme,
+                "footer-notice-dismiss",
+                first,
+                &actions.on_dismiss_error,
+            ));
         left = left.child(sep()).child(segment);
     } else if !compact_chrome && !model.cwd_display.is_empty() {
         left = left.child(sep()).child(
