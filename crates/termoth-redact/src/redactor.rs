@@ -1771,11 +1771,20 @@ enum Collapse {
     ContinuedLines,
 }
 
+/// Whether the `\` at `at` continues its line: it ends an odd run of them, right before `\n`.
+fn continues_line(pre: &str, at: usize) -> bool {
+    let bytes = pre.as_bytes();
+    bytes.get(at + 1) == Some(&b'\n')
+        && bytes
+            .get(..=at)
+            .is_some_and(|head| head.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1)
+}
+
 /// The characters of `pre` that `collapse` keeps, each with its byte offset.
 fn collapsed_chars(pre: &str, collapse: Collapse) -> impl Iterator<Item = (usize, char)> {
     pre.char_indices().filter(move |&(at, ch)| match ch {
         '\n' if collapse == Collapse::ControlsButLineFeed => true,
-        '\\' if collapse == Collapse::ContinuedLines => pre.as_bytes().get(at + 1) != Some(&b'\n'),
+        '\\' if collapse == Collapse::ContinuedLines => !continues_line(pre, at),
         _ => !is_unsafe_invisible_or_control(ch),
     })
 }
