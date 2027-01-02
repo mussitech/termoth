@@ -1098,6 +1098,8 @@ impl WorkspaceView {
         self.win.pastes.dialog = None;
         self.win.monitor_modal_open = false;
         self.win.inline_rename = None;
+        // A list of Settings floats above everything else.
+        self.show_list(None, cx);
         self.blur_agent_composer();
         if self.win.find_bar.open {
             self.end_find(cx);
@@ -8273,7 +8275,7 @@ impl Render for WorkspaceView {
             } else {
                 0.0
             };
-            self.settings_element(&theme, (window_width - sidebar).max(0.0), cx)
+            self.settings_element(&theme, (window_width - sidebar).max(0.0), window, cx)
         } else if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.win.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)

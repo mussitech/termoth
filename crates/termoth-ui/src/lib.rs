@@ -29,6 +29,7 @@ pub mod canvas;
 mod cells;
 pub mod fonts;
 mod held_selection;
+mod icons;
 pub mod layout;
 pub mod links;
 pub mod scroll;
@@ -43,7 +44,7 @@ pub use badges::{
 pub use canvas::{
     CANVAS_PADDING_X, CANVAS_PADDING_Y, DEFAULT_TERMINAL_FONT_SIZE, MAX_IME_MARKED_BYTES,
     TerminalCanvas, TerminalCanvasEvent, TerminalGridElement, TerminalGridPrepaintState,
-    pointer_tracker,
+    pointer_tracker, terminal_line_height,
 };
 pub use fonts::{
     BUNDLED_FONT_FACES, FontLoadError, MAX_SHAPED_RUN_BYTES, MONO_FONT_FAMILY,
@@ -51,6 +52,7 @@ pub use fonts::{
     load_bundled_fonts, mono_font, mono_font_fallbacks, shape_mono_run, tabular_nums_features,
     terminal_font, ui_font,
 };
+pub use icons::{icon, icon_svg};
 pub use layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutError, LayoutRect, MAX_SPLIT_DEPTH,
     MAX_SPLIT_RATIO, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, PaneRect, ProjectId, ProjectState,
@@ -81,11 +83,11 @@ pub use viewport::{
 /// Creates a desktop GPUI [`gpui::Application`] wired to the active OS platform backend.
 #[must_use]
 pub fn create_application() -> gpui::Application {
-    gpui_platform::application()
+    gpui_platform::application().with_assets(icons::Icons)
 }
 
 /// Creates a headless GPUI [`gpui::Application`] backed by the active OS platform.
 #[must_use]
 pub fn create_headless_application() -> gpui::Application {
-    gpui_platform::headless()
+    gpui_platform::headless().with_assets(icons::Icons)
 }

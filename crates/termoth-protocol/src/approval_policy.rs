@@ -33,10 +33,10 @@ impl ApprovalLevel {
         match self {
             Self::AskMe => "Every request waits for you, in the app.",
             Self::RiskyOnly => {
-                "Reading goes through, another agent may approve other normal requests, and anything risky or unclear waits for you."
+                "Reads run. Another agent may approve normal requests. Risky or unclear ones wait for you."
             }
             Self::Full => {
-                "Every request is approved at once, except a question an agent asks you and a request that does not say which tool it is for."
+                "Everything is approved at once, except a question to you and a request that names no tool."
             }
         }
     }
@@ -45,7 +45,7 @@ impl ApprovalLevel {
     pub fn label(self) -> &'static str {
         match self {
             Self::AskMe => "Ask me",
-            Self::RiskyOnly => "Ask me only when risky",
+            Self::RiskyOnly => "Only when risky",
             Self::Full => "Full automation",
         }
     }

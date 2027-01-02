@@ -1,4 +1,4 @@
-//! The page: the sections beside (or above) the chosen one, and the search.
+//! The page: the menu beside a centred column with the chosen section, or what the search found.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,18 +10,18 @@ use gpui::{
 };
 use termoth_ui::TermothTheme;
 
-use super::registry::{SettingId, SettingsSection};
-use super::row::{caption, card, setting_row, settings_row};
+use super::levels::levels;
+use super::nav::{nav, search_field};
+use super::preview::preview;
+use super::registry::{Card, SettingId, SettingKind, SettingsSection};
+use super::row::{card, card_part, card_title, setting_row, settings_row};
 use super::{SettingsActions, SettingsScreenModel, about, agents, keyboard};
-use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade, scroll_fade_x};
-use crate::chrome::tab_row::tab_close_button;
-use crate::chrome::{
-    chrome_hairline, format_primary_shortcut, keycap_badge, ui_body_font, ui_label_font,
-    ui_semibold_font,
-};
+use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
+use crate::chrome::{keycap_badge, ui_body_font, ui_semibold_font};
 
-const NAV_WIDTH: f32 = 196.0;
 const PAGE_MAX_WIDTH: f32 = 720.0;
+const CARD_GAP: f32 = 16.0;
+const PAGE_RISE: f32 = 6.0;
 
 /// One thing the search found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,208 +33,44 @@ pub struct SettingsHit {
     pub shortcut: Option<SharedString>,
 }
 
-fn search_field(
+fn header(
     theme: &TermothTheme,
     model: &SettingsScreenModel,
     actions: &SettingsActions,
-) -> Stateful<Div> {
-    let (body_font, body_size, body_lh) = ui_body_font(theme);
-    let on_search = Rc::clone(&actions.on_search);
-    let empty = model.query.is_empty();
-    // The caret shows where typing goes: to the search, unless a row holds the keys.
-    let caret = model.focus.is_none().then(|| {
-        div()
-            .w(px(1.0))
-            .h(px(14.0))
-            .flex_shrink_0()
-            .bg(theme.colors.asa)
-    });
-    let text = div()
-        .min_w(px(0.0))
-        .truncate()
-        .text_color(if empty {
-            theme.colors.apagado
-        } else {
-            theme.colors.papel
-        })
-        .child(if empty {
-            SharedString::from("Search settings")
-        } else {
-            model.query.clone()
-        });
-    let field = div()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(1.0));
-    let field = if empty {
-        field.children(caret).child(text)
-    } else {
-        field.child(text).children(caret)
-    };
-    div()
-        .id("settings-search")
-        .w_full()
-        .h(px(28.0))
-        .flex_shrink_0()
-        .px(px(8.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .rounded(px(6.0))
-        .bg(theme.colors.noite)
-        .border_1()
-        .border_color(chrome_hairline(theme))
-        .font(body_font)
-        .text_size(body_size)
-        .line_height(body_lh)
-        .cursor_text()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_search(window, cx);
-        })
-        .child(field)
-        .child(keycap_badge(theme, format_primary_shortcut("F")))
-}
-
-fn section_button(
-    theme: &TermothTheme,
-    section: SettingsSection,
-    chosen: bool,
-    actions: &SettingsActions,
-) -> Stateful<Div> {
-    let (label_font, _, _) = ui_label_font(theme);
-    let on_select = Rc::clone(&actions.on_select_section);
-    let hover_bg = theme.colors.papel.alpha(0.06);
-    let button = div()
-        .id(section.title())
-        .h(px(28.0))
-        .flex_shrink_0()
-        .px(px(10.0))
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .font(label_font)
-        .text_size(px(12.5))
-        .line_height(px(16.0))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_select(section, window, cx);
-        })
-        .child(section.title());
-    if chosen {
-        button
-            .bg(theme.colors.dobra.alpha(0.55))
-            .text_color(theme.colors.papel)
-    } else {
-        button
-            .text_color(theme.colors.texto)
-            .hover(move |s| s.bg(hover_bg))
-    }
-}
-
-/// The title, the search and the sections: a column beside the page, or two lines above it where
-/// the window is narrow.
-fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActions) -> Div {
+    title: impl Into<SharedString>,
+    sentence: impl Into<SharedString>,
+) -> Div {
     let (title_font, _, _) = ui_semibold_font(theme);
-    let chosen = model.query.is_empty().then_some(model.section);
-    let compact = model.compact;
-    let last = SettingsSection::listed().count().saturating_sub(1);
-    let sections = SettingsSection::listed()
-        .enumerate()
-        .map(|(index, section)| {
-            let button = section_button(theme, section, chosen == Some(section), actions);
-            // In a row, the chosen one is brought into view clear of the fades.
-            if compact && chosen == Some(section) {
-                let mut room = div().flex_shrink_0();
-                // Only towards a neighbour: past an end it would be blank space to scroll into.
-                if index > 0 {
-                    room = room.pl(px(FADE_DEPTH_PX)).ml(px(-FADE_DEPTH_PX));
-                }
-                if index < last {
-                    room = room.pr(px(FADE_DEPTH_PX)).mr(px(-FADE_DEPTH_PX));
-                }
-                room.child(button).into_any_element()
-            } else {
-                button.into_any_element()
-            }
-        });
-    let on_close = Rc::clone(&actions.on_close);
-    // Reachable with the sidebar hidden, where the tab is not on screen.
-    let close = tab_close_button(theme, "settings-close")
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_close(window, cx);
-        });
-    let title = div()
-        .flex_shrink_0()
-        .px(px(2.0))
-        .font(title_font)
-        .text_size(px(15.0))
-        .line_height(px(20.0))
-        .text_color(theme.colors.papel)
-        .child("Settings");
-    let search = search_field(theme, model, actions);
-    let nav = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(theme.geometry.spacing_sm)
-        .bg(theme.colors.carvao)
-        .border_color(chrome_hairline(theme));
+    let (body_font, _, _) = ui_body_font(theme);
+    let mut header = div().w_full().flex().flex_col().gap(px(CARD_GAP));
+    // The narrow menu has no room for the search.
     if model.compact {
-        nav.w_full()
-            .border_b_1()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(theme.geometry.spacing_sm)
-                    .child(title)
-                    .child(div().flex_1().min_w(px(0.0)).child(search))
-                    .child(close),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .child(
-                        div()
-                            .id("settings-sections")
-                            .track_scroll(&model.sections_scroll)
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(px(2.0))
-                            .overflow_x_scroll()
-                            .children(sections),
-                    )
-                    .child(scroll_fade_x(&model.sections_scroll, theme.colors.carvao)),
-            )
-    } else {
-        nav.w(px(NAV_WIDTH))
-            .h_full()
-            .border_r_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(title)
-                    .child(close),
-            )
-            .child(search)
-            .child(div().flex().flex_col().gap(px(2.0)).children(sections))
+        header = header.child(search_field(theme, model, actions));
     }
+    header.child(
+        div()
+            .w_full()
+            .pb(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .font(title_font)
+                    .text_size(px(26.0))
+                    .line_height(px(32.0))
+                    .text_color(theme.colors.papel)
+                    .child(title.into()),
+            )
+            .child(
+                div()
+                    .font(body_font)
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .text_color(theme.colors.apagado)
+                    .child(sentence.into()),
+            ),
+    )
 }
 
 fn hit_row(
@@ -246,7 +82,7 @@ fn hit_row(
 ) -> Stateful<Div> {
     let on_jump = Rc::clone(&actions.on_jump);
     let target = hit.clone();
-    let hover_bg = theme.colors.papel.alpha(0.06);
+    let hover_bg = theme.colors.grafite;
     let mut row = settings_row(
         theme,
         hit.title.clone(),
@@ -255,7 +91,7 @@ fn hit_row(
     if let Some(shortcut) = hit.shortcut.clone() {
         row = row.child(keycap_badge(theme, shortcut));
     }
-    let card = card(theme).child(row);
+    let card = card(theme).overflow_hidden().child(row);
     let card = if chosen {
         card.border_color(theme.colors.asa)
     } else {
@@ -270,44 +106,110 @@ fn hit_row(
         })
 }
 
-/// What is on the right, one direct child per row so that a row can be brought into view: the
-/// title first, then the rows in order.
+/// The column, one direct child per row so that a row can be brought into view: the header first,
+/// then the rows in order. Each comes with the room above it.
 fn page(
     theme: &TermothTheme,
     model: &SettingsScreenModel,
     actions: &SettingsActions,
-) -> Vec<AnyElement> {
+) -> Vec<(f32, AnyElement)> {
     if !model.query.is_empty() {
         let found = match model.hits.len() {
-            0 => "Nothing found".into(),
-            1 => "1 RESULT".into(),
-            count => SharedString::from(format!("{count} RESULTS")),
+            0 => "Nothing found".to_owned(),
+            1 => "1 result".to_owned(),
+            count => format!("{count} results"),
         };
-        let mut children = vec![caption(theme, found).into_any_element()];
+        let sentence = format!("{found} for \u{201c}{}\u{201d}.", model.query);
+        let mut children = vec![(
+            0.0,
+            header(theme, model, actions, "Search", sentence).into_any_element(),
+        )];
         children.extend(model.hits.iter().enumerate().map(|(index, hit)| {
-            hit_row(theme, index, hit, index == model.cursor, actions).into_any_element()
+            let row = hit_row(theme, index, hit, index == model.cursor, actions);
+            (CARD_GAP, row.into_any_element())
         }));
         return children;
     }
-    let mut children =
-        vec![caption(theme, model.section.title().to_uppercase()).into_any_element()];
-    children.extend(model.rows.iter().map(|(setting, state)| {
-        setting_row(
+    let mut head = header(
+        theme,
+        model,
+        actions,
+        model.section.title(),
+        model.section.sentence(),
+    );
+    // Part of the header's child, so that the rows keep their places for `scroll_to_item`.
+    if model.section == SettingsSection::Appearance {
+        head = head.child(preview(theme, &model.preview));
+    }
+    let mut children = vec![(0.0, head.into_any_element())];
+    let starts = |at: usize| {
+        at == 0
+            || model
+                .rows
+                .get(at)
+                .is_none_or(|(setting, _)| setting.card != Card::Joined)
+    };
+    children.extend(model.rows.iter().enumerate().map(|(at, (setting, state))| {
+        if setting.kind == SettingKind::Choices {
+            let cards = levels(
+                theme,
+                setting,
+                state,
+                model.focus == Some(setting.id),
+                model.stack_levels,
+                actions,
+            );
+            return (CARD_GAP, cards.into_any_element());
+        }
+        let (first, last) = (starts(at), starts(at + 1));
+        let row = setting_row(
             theme,
             setting,
             state,
             model.focus == Some(setting.id),
-            &actions.on_command,
+            model.wrap_segments,
+            actions,
+        );
+        let mut part = div().w_full().flex().flex_col().gap(px(10.0));
+        if let Card::Titled(title) = setting.card {
+            part = part.pt(px(8.0)).child(card_title(theme, title));
+        }
+        let gap = if first { CARD_GAP } else { 0.0 };
+        (
+            gap,
+            part.child(card_part(theme, row, first, last))
+                .into_any_element(),
+        )
+    }));
+    let blocks = match model.section {
+        SettingsSection::Keyboard => keyboard::blocks(theme),
+        SettingsSection::Agents => agents::blocks(theme, model, actions),
+        SettingsSection::About => about::blocks(theme, &model.about, actions),
+        _ => Vec::new(),
+    };
+    children.extend(blocks.into_iter().map(|block| (CARD_GAP, block)));
+    children
+}
+
+/// A section just chosen rises into place as it fades in; the highlight in the menu slides along.
+fn arriving(theme: &TermothTheme, model: &SettingsScreenModel, page: Stateful<Div>) -> AnyElement {
+    let Some(from) = model.slid_from.filter(|_| !theme.source.reduced_motion) else {
+        return page.into_any_element();
+    };
+    page.relative()
+        .with_animation(
+            SharedString::from(format!(
+                "settings-page-{}-{}",
+                from.title(),
+                model.section.title()
+            )),
+            Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+            |page, t| {
+                page.opacity(t.clamp(0.0, 1.0))
+                    .top(px(PAGE_RISE * (1.0 - t)))
+            },
         )
         .into_any_element()
-    }));
-    match model.section {
-        SettingsSection::Keyboard => children.extend(keyboard::blocks(theme)),
-        SettingsSection::Agents => children.extend(agents::blocks(theme, model, actions)),
-        SettingsSection::About => children.extend(about::blocks(theme, &model.about, actions)),
-        _ => {}
-    }
-    children
 }
 
 /// Fills the content area. Terminals keep running behind it.
@@ -317,7 +219,7 @@ pub fn render_settings_screen(
     model: &SettingsScreenModel,
     actions: &SettingsActions,
 ) -> AnyElement {
-    // The child the keyboard brings into view; the page starts with its title.
+    // The child the keyboard brings into view; the page starts with its header.
     let target = if model.query.is_empty() {
         model
             .focus
@@ -326,51 +228,51 @@ pub fn render_settings_screen(
         Some(model.cursor)
     }
     .map(|at| at + 1);
-    let children = page(theme, model, actions)
-        .into_iter()
-        .enumerate()
-        .map(|(index, child)| {
-            let item = div()
-                .w_full()
-                .max_w(px(PAGE_MAX_WIDTH))
-                .flex_shrink_0()
-                .child(child);
-            if Some(index) == target {
-                // Scrolled into view with room to spare, so that neither fade covers it.
-                item.py(px(FADE_DEPTH_PX)).my(px(-FADE_DEPTH_PX))
-            } else {
-                item
-            }
-        });
+    let children =
+        page(theme, model, actions)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (gap, child))| {
+                let item = div().w_full().max_w(px(PAGE_MAX_WIDTH)).flex_shrink_0();
+                let child = div().w_full().pt(px(gap)).child(child);
+                if Some(index) == target {
+                    // Scrolled into view with room to spare, so that neither fade covers it.
+                    item.py(px(FADE_DEPTH_PX))
+                        .my(px(-FADE_DEPTH_PX))
+                        .child(child)
+                } else {
+                    item.child(child)
+                }
+            });
+    let pad = px(if model.compact { 20.0 } else { 32.0 });
     let body = div()
         .id("settings-page")
         .track_scroll(&model.scroll)
         .size_full()
         .overflow_y_scroll()
-        .p(theme.geometry.spacing_md)
+        .px(pad)
+        .pt(px(40.0))
+        .pb(px(80.0))
         .flex()
         .flex_col()
-        .gap(theme.geometry.spacing_sm)
+        .items_center()
         .children(children);
     let main = div()
         .relative()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .child(body)
+        .child(arriving(theme, model, body))
         .child(scroll_fade(&model.scroll, theme.colors.noite, px(0.0)));
 
     let screen = div()
         .id("settings-screen")
         .size_full()
         .flex()
-        .bg(theme.colors.noite);
-    let screen = if model.compact {
-        screen.flex_col()
-    } else {
-        screen.flex_row()
-    };
-    let screen = screen.child(nav(theme, model, actions)).child(main);
+        .flex_row()
+        .bg(theme.colors.noite)
+        .child(nav(theme, model, actions))
+        .child(main);
 
     if theme.source.reduced_motion || !model.animate_enter {
         screen.into_any_element()

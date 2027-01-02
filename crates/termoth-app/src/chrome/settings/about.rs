@@ -12,7 +12,7 @@ use termoth_ui::TermothTheme;
 use super::row::{row_button, settings_row, settings_section, settings_value};
 use super::{AboutModel, SettingsActions};
 use crate::chrome::footer::DaemonConnectionState;
-use crate::chrome::{caption_font, copy_button, ui_body_font, ui_semibold_font};
+use crate::chrome::{copy_button, ui_body_font, ui_semibold_font};
 use crate::runtime::{DAEMON_VERSION_UNKNOWN, DaemonBuild};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -230,33 +230,19 @@ pub(super) fn blocks(
     } else {
         theme.colors.apagado
     };
-    let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let on_check = Rc::clone(&actions.on_check_updates);
-    let link_hover = theme.colors.luz;
-    let mut check_now = div()
-        .id("settings-about-check-updates")
-        .font(cap_font)
-        .text_size(cap_size)
-        .line_height(cap_lh)
-        .child("Check now");
+    let mut check_now = copy_button(theme, "settings-about-check-updates", false, "Check now");
     check_now = if model.update_checking {
-        check_now.text_color(theme.colors.apagado)
+        check_now.opacity(0.5).cursor_default()
     } else {
-        check_now
-            .text_color(theme.colors.asa)
-            .cursor_pointer()
-            .hover(move |s| s.text_color(link_hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                on_check(window, cx);
-            })
+        check_now.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_check(window, cx);
+        })
     };
     let build = settings_section(
         theme,
-        "THIS BUILD",
+        "This build",
         vec![
             settings_row(
                 theme,
@@ -267,9 +253,9 @@ pub(super) fn blocks(
                 div()
                     .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
                     .child(settings_value(theme, None, build_label().into()))
                     .child(check_now),
             ),
@@ -315,7 +301,7 @@ pub(super) fn blocks(
             let on_open = Rc::clone(&actions.on_open_link);
             let shown = url.trim_start_matches("https://");
             settings_row(theme, title, Some((shown.into(), theme.colors.apagado))).child(
-                row_button(theme, id, "Open", false)
+                row_button(theme, id, "Open")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -330,8 +316,8 @@ pub(super) fn blocks(
     vec![
         identity.into_any_element(),
         build.into_any_element(),
-        settings_section(theme, "CREDITS", credits).into_any_element(),
-        settings_section(theme, "LINKS", links).into_any_element(),
+        settings_section(theme, "Credits", credits).into_any_element(),
+        settings_section(theme, "Links", links).into_any_element(),
     ]
 }
 
