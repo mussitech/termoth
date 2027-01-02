@@ -16,6 +16,7 @@ use super::preview::preview;
 use super::registry::{Card, SettingId, SettingKind, SettingsSection};
 use super::row::{card, card_part, card_title, setting_row, settings_row};
 use super::{SettingsActions, SettingsScreenModel, about, agents, keyboard};
+use crate::chrome::panel_resize::PanelBorder;
 use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
 use crate::chrome::{keycap_badge, ui_body_font, ui_semibold_font};
 
@@ -218,6 +219,7 @@ pub fn render_settings_screen(
     theme: &TermothTheme,
     model: &SettingsScreenModel,
     actions: &SettingsActions,
+    nav_border: &PanelBorder,
 ) -> AnyElement {
     // The child the keyboard brings into view; the page starts with its header.
     let target = if model.query.is_empty() {
@@ -265,14 +267,20 @@ pub fn render_settings_screen(
         .child(arriving(theme, model, body))
         .child(scroll_fade(&model.scroll, theme.colors.noite, px(0.0)));
 
-    let screen = div()
+    let mut screen = div()
         .id("settings-screen")
+        .relative()
         .size_full()
         .flex()
         .flex_row()
         .bg(theme.colors.noite)
-        .child(nav(theme, model, actions))
+        .child(nav(theme, model, actions, nav_border.width))
         .child(main);
+    // The icon menu has one width, so its border does not drag.
+    if !model.compact {
+        screen = screen.child(nav_border.handle(theme));
+    }
+    let screen = nav_border.track(screen);
 
     if theme.source.reduced_motion || !model.animate_enter {
         screen.into_any_element()
