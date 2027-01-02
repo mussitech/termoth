@@ -3,6 +3,7 @@ mod deny_field;
 mod dismiss;
 mod held_keys;
 mod local_files;
+mod mthop_notice;
 mod new_terminals;
 mod quota;
 mod resume;
@@ -50,6 +51,7 @@ use termoth_ui::{
 
 use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
+use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
@@ -182,6 +184,7 @@ const PEER_FORGOTTEN_HELD_RECHECK: Duration = Duration::from_millis(500);
 
 /// What a tooltip says about one question between agents, redacted.
 struct QuestionText {
+    asker: SharedString,
     asked: SharedString,
     first_line: SharedString,
 }
@@ -546,6 +549,7 @@ pub struct WorkspaceView {
     truncated_ask_ids: HashSet<String>,
     /// By ask id, made once per refresh: redacting on every draw is too slow.
     question_texts: HashMap<String, QuestionText>,
+    mthop_notice: MthopNotice,
     agent_roster_scroll_handle: ScrollHandle,
     agent_stream_scroll_handle: ScrollHandle,
     agent_view_expanded_ask_id: Option<String>,
@@ -730,6 +734,7 @@ impl WorkspaceView {
             } else {
                 this.end_panel_drag(window, cx);
             }
+            this.unsee_mthop_notice(window);
             cx.notify();
         });
 
@@ -918,6 +923,7 @@ impl WorkspaceView {
             asks_hub_action_guard_until: None,
             truncated_ask_ids: HashSet::new(),
             question_texts: HashMap::new(),
+            mthop_notice: MthopNotice::default(),
             agent_roster_scroll_handle: ScrollHandle::default(),
             agent_stream_scroll_handle: ScrollHandle::default(),
             agent_view_expanded_ask_id: None,
@@ -4081,6 +4087,7 @@ impl WorkspaceView {
                 self.agent_view_expanded_ask_id = None;
                 self.expanded_timeline_events.clear();
                 self.control_plane.on_connected(connection_generation);
+                self.mthop_notice.questions.reconnected();
                 // A wait that went on while disconnected has no known start.
                 self.waiting_seen_ms.clear();
                 self.agent_bar.panes.forget_reports();
@@ -4629,6 +4636,7 @@ impl WorkspaceView {
                     let _ = self.sync_asks_hub_deny_reason_editing();
                     self.sync_all_pane_attention(cx);
                     self.refresh_question_texts();
+                    self.observe_mthop_questions(window, cx);
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
@@ -4637,6 +4645,7 @@ impl WorkspaceView {
                 accounts,
                 can_forget,
                 bus,
+                read_ms,
                 connection_generation,
             } => {
                 if !self.control_plane.accepts_generation(connection_generation) {
@@ -4655,8 +4664,11 @@ impl WorkspaceView {
                 // The peers settle who a question's title names.
                 self.refresh_question_texts();
                 self.control_plane.mthop_places = places;
+                self.mthop_notice.questions.peers_read(read_ms);
                 self.control_plane.mthop_accounts = accounts;
                 self.control_plane.mthop_can_forget = can_forget;
+                // The card follows the sessions as soon as they are known.
+                self.observe_mthop_questions(window, cx);
                 self.expire_peer_notice(cx);
                 self.observe_sessions();
                 cx.notify();
@@ -7176,7 +7188,7 @@ impl WorkspaceView {
             .pending_asks
             .iter()
             .filter_map(|ask| {
-                let (_, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
+                let (asker, asked) = agent_question_parties(ask, &self.control_plane.mthop_peers)?;
                 let line = ask.detail.lines().find(|line| !line.trim().is_empty());
                 // Redacted whole, then cut: a cut could split a secret past recognising.
                 let line = self.sanitize(line.unwrap_or_default().trim());
@@ -7187,6 +7199,7 @@ impl WorkspaceView {
                     line
                 };
                 let text = QuestionText {
+                    asker: SharedString::from(self.sanitize(asker)),
                     asked: SharedString::from(self.sanitize(asked)),
                     first_line: SharedString::from(first_line),
                 };
@@ -9783,6 +9796,12 @@ impl Render for WorkspaceView {
             .child(middle_row)
             .child(footer);
 
+        // An overlay opening or closing draws again, which stops or starts the card's time.
+        // A card whose time is up leaves in this frame.
+        self.place_mthop_notice(&theme, window, cx);
+        // Before the overlays, so that each of them covers it.
+        root = root.children(self.render_mthop_notice(&theme, window, view.clone()));
+
         // Opaque floating System & Termoth Monitor modal (zero backdrop blur).
         if self.monitor_modal_open {
             let modal_model = self.build_monitor_modal_model();
@@ -9971,7 +9990,9 @@ impl Render for WorkspaceView {
                 &self.asks_hub_scroll_handle,
                 &asks_actions,
             ));
+            self.see_mthop_rows(window);
         }
+        self.wake_for_mthop_notice(cx);
 
         // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
         if self.control_plane.settings_open {
