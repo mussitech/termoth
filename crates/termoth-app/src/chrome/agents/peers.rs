@@ -79,17 +79,35 @@ fn empty(theme: &TermothTheme, model: &AgentViewModel, actions: &AgentViewAction
                 ))
                 .child(
                     div()
-                        .font(mono_metric_font(theme).0)
-                        .text_size(px(12.0))
-                        .text_color(theme.colors.texto)
-                        .child(MTHOP_INSTALL_COMMAND),
-                )
-                .child(
-                    copy_command_button(theme, "agent-view-copy-mthop-cmd", model.mthop_cmd_copied)
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_copy(window, cx);
-                        }),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(chrome_hairline(theme))
+                                .bg(theme.colors.noite)
+                                .font(mono_metric_font(theme).0)
+                                .text_size(px(12.0))
+                                .text_color(theme.colors.texto)
+                                .child(MTHOP_INSTALL_COMMAND),
+                        )
+                        .child(
+                            copy_command_button(
+                                theme,
+                                "agent-view-copy-mthop-cmd",
+                                model.mthop_cmd_copied,
+                            )
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_copy(window, cx);
+                            }),
+                        ),
                 )
         }
         Some(MthopBusState::UnsupportedVersion { found, expected }) => {

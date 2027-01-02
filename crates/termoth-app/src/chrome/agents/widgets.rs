@@ -102,9 +102,8 @@ pub(super) fn note(theme: &TermothTheme, title: impl Into<SharedString>) -> Div 
     crate::chrome::settings::row::card(theme)
         .px(px(18.0))
         .py(px(22.0))
-        .items_center()
-        .gap(px(6.0))
-        .text_center()
+        .items_start()
+        .gap(px(10.0))
         .child(
             div()
                 .font(ui_font(FontWeight::SEMIBOLD, false))

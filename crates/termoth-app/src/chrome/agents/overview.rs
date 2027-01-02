@@ -110,7 +110,7 @@ fn hub_card(
 fn terminal_row(
     theme: &TermothTheme,
     session: &AgentSessionItem,
-    first: bool,
+    (first, last): (bool, bool),
     tiny: bool,
     actions: &AgentViewActions,
 ) -> Stateful<Div> {
@@ -217,6 +217,10 @@ fn terminal_row(
     } else {
         row = row.rounded_t(px(13.0));
     }
+    if last {
+        // The card does not clip to its corners.
+        row = row.rounded_b(px(13.0));
+    }
     if !session.is_timeline_filtered {
         row = row.hover(move |s| s.bg(hover_bg));
     }
@@ -301,13 +305,10 @@ pub(super) fn overview(
                 .child("No active terminal sessions"),
         );
     }
-    terminals = terminals.children(
-        model
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| terminal_row(theme, session, index == 0, tiny, actions)),
-    );
+    terminals = terminals.children(model.sessions.iter().enumerate().map(|(index, session)| {
+        let ends = (index == 0, index + 1 == model.sessions.len());
+        terminal_row(theme, session, ends, tiny, actions)
+    }));
     parts.push(terminals.into_any_element());
 
     let between = model.agent_questions_count;

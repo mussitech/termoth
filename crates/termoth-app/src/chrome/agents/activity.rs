@@ -404,10 +404,24 @@ pub(super) fn activity(
             .flex_shrink_0()
             .flex()
             .flex_row()
-            .child(div().w(px(2.0)).flex_shrink_0().bg(rail_color))
+            .child(
+                div()
+                    .w(px(2.0))
+                    .my(px(7.0))
+                    .ml(px(3.0))
+                    .flex_shrink_0()
+                    .rounded(theme.geometry.radius_pill)
+                    .bg(rail_color),
+            )
             .child(row_body);
         if idx > 0 {
             row = row.border_t_1().border_color(chrome_hairline(theme));
+        } else {
+            row = row.rounded_t(px(13.0));
+        }
+        // The card does not clip to its corners.
+        if idx + 1 == model.timeline.len() {
+            row = row.rounded_b(px(13.0));
         }
 
         if expandable {
