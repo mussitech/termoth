@@ -582,19 +582,68 @@ pub(crate) async fn connect_stream(
         let handle = match &stream {
             LocalSocketStream::NamedPipe(pipe) => pipe.as_handle(),
         };
-        crate::sys::win::verify_pipe_owner_and_dacl(handle).map_err(|err| {
-            if err.kind() == io::ErrorKind::PermissionDenied {
-                DaemonError::InvalidEndpoint {
-                    endpoint: endpoint.to_string(),
-                    reason: "named pipe server failed owner/DACL security verification",
-                }
-            } else {
-                DaemonError::Io(err)
-            }
-        })?;
+        verify_pipe_server(endpoint, handle)?;
     }
 
     Ok(stream)
+}
+
+#[cfg(windows)]
+fn verify_pipe_server(
+    endpoint: &IpcEndpoint,
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+) -> Result<(), DaemonError> {
+    crate::sys::win::verify_pipe_owner_and_dacl(handle).map_err(|err| {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            DaemonError::InvalidEndpoint {
+                endpoint: endpoint.to_string(),
+                reason: "named pipe server failed owner/DACL security verification",
+            }
+        } else {
+            DaemonError::Io(err)
+        }
+    })
+}
+
+/// [`connect_endpoint`], but a Windows pipe with no free instance is an error at once.
+/// `connect_endpoint` waits for one without limit, on a thread that a timeout does not stop.
+pub async fn connect_endpoint_without_waiting(
+    endpoint: &IpcEndpoint,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>, DaemonError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+
+        validate_windows_pipe_name(&endpoint.pipe_name)?;
+        // Opens with `SECURITY_IDENTIFICATION`, so the server cannot impersonate this process.
+        let stream =
+            tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint.to_string())?;
+        verify_pipe_server(endpoint, stream.as_handle())?;
+        Ok(stream)
+    }
+
+    #[cfg(not(windows))]
+    {
+        connect_endpoint(endpoint).await
+    }
+}
+
+/// Whether the [`IpcListener`] at `endpoint` is one of this user's, learned without connecting to
+/// it. A Windows pipe shows its owner only to a client that got an instance, so the listener also
+/// holds a named mutex, whose owner and DACL are checked here. `true` elsewhere: the socket sits
+/// in an owner-only folder.
+#[must_use]
+pub fn endpoint_holder_is_ours(endpoint: &IpcEndpoint) -> bool {
+    #[cfg(windows)]
+    {
+        crate::sys::win::owner_marker_is_ours(&endpoint.pipe_name)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = endpoint;
+        true
+    }
 }
 
 /// Owner-verified local IPC stream connected to `termothd` over a Unix domain socket or Windows
@@ -638,23 +687,39 @@ impl AsyncWrite for IpcStream {
 /// Owner-only local IPC listener enforcing `0o600` in `0o700` on Unix and a protected
 /// current-user-SID DACL on Windows, verifying peer identity on every accepted stream.
 #[derive(Debug)]
-pub struct IpcListener(BoundListener);
+pub struct IpcListener {
+    inner: BoundListener,
+    /// What [`endpoint_holder_is_ours`] looks for, held as long as the listener.
+    #[cfg(windows)]
+    _marker: Option<std::os::windows::io::OwnedHandle>,
+}
 
 impl IpcListener {
     /// Binds an owner-only local IPC listener at `endpoint`.
     pub async fn bind(endpoint: IpcEndpoint) -> Result<Self, DaemonError> {
-        BoundListener::bind(endpoint).await.map(Self)
+        let inner = BoundListener::bind(endpoint).await?;
+        #[cfg(windows)]
+        let _marker = crate::sys::win::create_owner_marker(&inner.endpoint.pipe_name)
+            .inspect_err(|err| {
+                tracing::warn!(kind = %err.kind(), "cannot mark the pipe as this user's");
+            })
+            .ok();
+        Ok(Self {
+            inner,
+            #[cfg(windows)]
+            _marker,
+        })
     }
 
     /// Returns the bound local IPC endpoint.
     #[must_use]
     pub fn endpoint(&self) -> &IpcEndpoint {
-        self.0.endpoint()
+        self.inner.endpoint()
     }
 
     /// Accepts the next owner-verified client connection.
     pub async fn accept(&self) -> io::Result<IpcStream> {
-        self.0.accept().await.map(IpcStream)
+        self.inner.accept().await.map(IpcStream)
     }
 }
 

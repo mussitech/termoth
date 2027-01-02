@@ -1,4 +1,5 @@
 mod agent_bar;
+mod app_activate;
 mod app_link;
 mod app_quit;
 mod close_stake;
@@ -167,6 +168,7 @@ use crate::state_persist::{
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
+pub use app_activate::{activate_when_asked, workspace_window};
 pub use app_quit::request_quit;
 use held_keys::{ArrowDown, EnterRepeatGuard};
 pub use paste::PASTE_WARNING_DEFAULT;
