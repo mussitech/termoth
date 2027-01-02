@@ -468,6 +468,48 @@ fn pty_unix_grandchild_holding_slave_does_not_hang_close() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// `npm run dev &`: a job behind the prompt has its own process group, and closing ends it too,
+/// also one that ignores the polite signals.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn pty_unix_close_ends_a_background_job() -> Result<(), Box<dyn Error>> {
+    let pid_file = std::env::temp_dir().join(format!("tm-job-{}", std::process::id()));
+    let cfg = PtyConfig {
+        program: Some("/bin/bash".to_owned()),
+        args: vec![
+            "-c".to_owned(),
+            r#"set -m; sh -c 'trap "" HUP TERM; exec sleep 60' & echo $! > "$0"; wait"#.to_owned(),
+            pid_file.display().to_string(),
+        ],
+        grace_period_ms: 300,
+        ..PtyConfig::default()
+    };
+    let session = PtySession::spawn(cfg)?;
+    let shell = session.pid().ok_or("no shell pid")?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let job = loop {
+        let written = fs::read_to_string(&pid_file).unwrap_or_default();
+        // By its name, so that it already ignores the signals.
+        if termoth_pty::background_job(shell).as_deref() == Some("sleep")
+            && let Ok(job) = written.trim().parse::<u32>()
+        {
+            break job;
+        }
+        assert!(Instant::now() < deadline, "the job did not start");
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    session.close()?;
+
+    while termoth_pty::process_exists(job) {
+        assert!(Instant::now() < deadline, "the job outlived the close");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_file(&pid_file)?;
+    Ok(())
+}
+
 /// Linux does not end a blocked PTY write when the child dies, so the close has to.
 #[cfg(target_os = "linux")]
 #[test]

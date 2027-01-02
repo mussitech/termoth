@@ -496,6 +496,120 @@ pub(crate) fn verify_owner_only_dir(
     Ok(())
 }
 
+/// The live processes of the session `leader` leads, each as its id and process group.
+#[cfg(target_os = "macos")]
+fn session_members(leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+    process_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let pid = libc::pid_t::try_from(id).ok().filter(|pid| *pid > 0)?;
+            // SAFETY: `getsid` takes a plain id and fails for one that names no process.
+            if unsafe { libc::getsid(pid) } != leader {
+                return None;
+            }
+            let group = libc::pid_t::try_from(bsd_info(id)?.pbi_pgid).ok()?;
+            Some((pid, group))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn session_members(leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let pid: libc::pid_t = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            // Fields 3 (state), 5 (group) and 6 (session) of proc(5), after the name.
+            let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
+            let state = fields.next()?;
+            let group = fields.nth(1)?.parse().ok()?;
+            let session: libc::pid_t = fields.next()?.parse().ok()?;
+            (session == leader && !matches!(state, "Z" | "X")).then_some((pid, group))
+        })
+        .collect()
+}
+
+/// No way to list a session here.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn session_members(_leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+    Vec::new()
+}
+
+/// The name of a job of the shell `shell_pid`: a process of its session outside the shell's own
+/// process group, as job control puts each command line. `None` when there is none, and where the
+/// OS has no sessions. Never reads arguments or environment.
+#[must_use]
+pub fn background_job(shell_pid: u32) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let leader = libc::pid_t::try_from(shell_pid)
+            .ok()
+            .filter(|pid| *pid > 1)?;
+        let (pid, _) = session_members(leader)
+            .into_iter()
+            .find(|&(_, group)| group != leader)?;
+        #[cfg(target_os = "macos")]
+        let name = process_kernel_name(u32::try_from(pid).ok()?);
+        #[cfg(target_os = "linux")]
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|name| name.trim_end().to_owned());
+        name.filter(|name| !name.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = shell_pid;
+        None
+    }
+}
+
+/// The process groups of the session the child `leader` leads. A process that left the session
+/// (`setsid`, a `tmux` server) is not in it.
+///
+/// A session keeps its id from being reused only while it has members. So once the leader is
+/// reaped, a process with that id is a later one, and nothing of its session is ours.
+#[cfg(unix)]
+pub(crate) fn session_groups(leader: u32, leader_reaped: bool) -> Vec<libc::pid_t> {
+    let Some(leader) = libc::pid_t::try_from(leader).ok().filter(|pid| *pid > 1) else {
+        return Vec::new();
+    };
+    // SAFETY: `getsid(0)` asks about the caller and has no preconditions.
+    if leader == unsafe { libc::getsid(0) } {
+        return Vec::new();
+    }
+    let members = session_members(leader);
+    if leader_reaped && members.iter().any(|&(pid, _)| pid == leader) {
+        return Vec::new();
+    }
+    let mut groups: Vec<libc::pid_t> = members.into_iter().map(|(_, group)| group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+/// Sends `signal` to each process group, never to the caller's. A stopped one is woken to take a
+/// polite signal.
+#[cfg(unix)]
+pub(crate) fn signal_groups(groups: &[libc::pid_t], signal: libc::c_int) {
+    // SAFETY: `getpgrp` takes no arguments, has no pointer preconditions, and is always safe to call.
+    let caller_pgrp = unsafe { libc::getpgrp() };
+    for &pgid in groups {
+        if pgid > 1 && pgid != caller_pgrp {
+            // SAFETY: `pgid > 1` guarantees `-pgid` is strictly negative and never `-1` (all
+            // processes) or `0` (caller's process group); `libc::kill` accepts plain integer IDs.
+            let _ = unsafe { libc::kill(-pgid, signal) };
+            if signal == libc::SIGTERM {
+                // SAFETY: as above.
+                let _ = unsafe { libc::kill(-pgid, libc::SIGCONT) };
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn send_sigterm(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>) {
     send_unix_signal(fg_pgid, child_pid, libc::SIGTERM);
@@ -506,32 +620,23 @@ pub(crate) fn send_sigkill(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>)
     send_unix_signal(fg_pgid, child_pid, libc::SIGKILL);
 }
 
+/// Signals every group of the unreaped child's session, its foreground group and the child.
 #[cfg(unix)]
 fn send_unix_signal(fg_pgid: Option<libc::pid_t>, child_pid: Option<u32>, signal: libc::c_int) {
     // SAFETY: `getpgrp` takes no arguments, has no pointer preconditions, and is always safe to call.
     let caller_pgrp = unsafe { libc::getpgrp() };
+    let child = child_pid
+        .and_then(|p| libc::pid_t::try_from(p).ok())
+        .filter(|&pid| pid > 1 && pid != caller_pgrp);
 
-    let mut signaled_group: Option<libc::pid_t> = None;
+    let mut groups = child_pid.map_or_else(Vec::new, |pid| session_groups(pid, false));
+    // The child was spawned with `setsid()`, so its id is also its group's.
+    groups.extend(fg_pgid.into_iter().chain(child));
+    groups.sort_unstable();
+    groups.dedup();
+    signal_groups(&groups, signal);
 
-    if let Some(pgid) = fg_pgid
-        && pgid > 1
-        && pgid != caller_pgrp
-    {
-        // SAFETY: `pgid > 1` guarantees `-pgid` is strictly negative and never `-1` (all
-        // processes) or `0` (caller's process group); `libc::kill` accepts plain integer IDs.
-        let _ = unsafe { libc::kill(-pgid, signal) };
-        signaled_group = Some(pgid);
-    }
-
-    if let Some(pid) = child_pid.and_then(|p| libc::pid_t::try_from(p).ok())
-        && pid > 1
-        && pid != caller_pgrp
-    {
-        if signaled_group != Some(pid) {
-            // SAFETY: Child was spawned with `setsid()`, making `pid` its own process-group
-            // leader; `pid > 1 && pid != caller_pgrp` guarantees `-pid` targets only that group.
-            let _ = unsafe { libc::kill(-pid, signal) };
-        }
+    if let Some(pid) = child {
         // SAFETY: `pid > 1` is a positive process identifier; `libc::kill` takes plain integers.
         let _ = unsafe { libc::kill(pid, signal) };
     }

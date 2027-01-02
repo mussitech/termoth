@@ -38,7 +38,9 @@ pub use shell_integration::{
 };
 #[cfg(target_os = "linux")]
 pub use sys::process_start_ticks;
-pub use sys::{ProcessLineage, process_cwd, process_exists, process_lineage_reader};
+pub use sys::{
+    ProcessLineage, background_job, process_cwd, process_exists, process_lineage_reader,
+};
 #[cfg(target_os = "macos")]
 pub use sys::{ProcessUsage, process_ids, process_kernel_name, process_path, process_usage};
 pub use types::{
