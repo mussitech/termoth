@@ -131,6 +131,8 @@ pub(super) struct WindowState {
     /// Whether sidebar rows were sliding at the latest press on the sidebar.
     pub(super) pressed_while_moving: bool,
     pub(super) section_motion: HashMap<ProjectId, SectionMotion>,
+    /// The Settings row, which moves rows as a section does.
+    pub(super) settings_motion: SectionMotion,
     pub(super) terminal_font: TerminalFont,
     pub(super) new_terminals: NewTerminals,
     pub(super) pastes: Pastes,

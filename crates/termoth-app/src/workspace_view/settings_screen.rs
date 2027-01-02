@@ -3,17 +3,14 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{
-    AnyElement, App, Context, Div, IntoElement, ParentElement, ScrollHandle, SharedString, Styled,
-    WeakEntity, Window, div, px,
-};
+use gpui::{AnyElement, App, Context, ScrollHandle, SharedString, WeakEntity, Window};
 use termoth_protocol::HookDetailKind;
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
 use crate::chrome::is_disallowed_ui_char;
 use crate::chrome::palette::PaletteCommand;
-use crate::chrome::settings::entry::{SettingsEntry, SettingsEntryActions, render_settings_entry};
+use crate::chrome::settings::entry::SettingsTab;
 use crate::chrome::settings::keyboard::shortcut_groups;
 use crate::chrome::settings::registry::{SETTINGS, Setting, matches_query};
 use crate::chrome::settings::{
@@ -44,6 +41,8 @@ pub(super) struct SettingsScreen {
     sections_shown: Cell<Option<(SettingsSection, u32)>>,
     generation: u64,
     pub(super) animate: bool,
+    /// The sidebar has yet to bring its Settings row into view.
+    row_reveal: Rc<Cell<bool>>,
 }
 
 impl SettingsScreen {
@@ -126,6 +125,8 @@ impl WorkspaceView {
         if !self.win.control_plane.settings_shown {
             self.win.settings.reveal(fresh, animate);
         }
+        // A hidden sidebar would keep it armed and jump when shown.
+        self.win.settings.row_reveal.set(self.win.sidebar_open);
         let active_before = self.win.control_plane.is_control_plane_active();
         self.win
             .control_plane
@@ -448,15 +449,14 @@ impl WorkspaceView {
         }
     }
 
-    /// The app's sidebar with Settings at its foot.
-    pub(super) fn with_settings_entry(
-        &self,
-        theme: &TermothTheme,
-        sidebar: impl IntoElement,
-        cx: &Context<Self>,
-    ) -> Div {
+    /// The Settings row of the sidebar.
+    pub(super) fn settings_tab(&self, cx: &Context<Self>) -> SettingsTab {
         let view = cx.weak_entity();
-        let actions = SettingsEntryActions {
+        SettingsTab {
+            open: self.win.control_plane.settings_open,
+            shown: self.win.control_plane.settings_shown,
+            section: self.win.control_plane.settings_section,
+            reveal: Rc::clone(&self.win.settings.row_reveal),
             on_show: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
@@ -472,22 +472,7 @@ impl WorkspaceView {
                     cx.notify();
                 });
             }),
-        };
-        let entry = render_settings_entry(
-            theme,
-            SettingsEntry {
-                open: self.win.control_plane.settings_open,
-                shown: self.win.control_plane.settings_shown,
-                section: self.win.control_plane.settings_section,
-            },
-            &actions,
-        );
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(div().flex_1().min_h(px(0.0)).child(sidebar))
-            .child(entry)
+        }
     }
 
     pub(super) fn settings_element(
