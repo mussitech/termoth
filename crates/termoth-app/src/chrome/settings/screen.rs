@@ -14,6 +14,7 @@ use super::registry::{SettingId, SettingsSection};
 use super::row::{caption, card, setting_row, settings_row};
 use super::{SettingsActions, SettingsScreenModel, about, agents, keyboard};
 use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
+use crate::chrome::tab_row::tab_close_button;
 use crate::chrome::{
     chrome_hairline, format_primary_shortcut, keycap_badge, ui_body_font, ui_label_font,
     ui_semibold_font,
@@ -144,6 +145,14 @@ fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActi
     let chosen = model.query.is_empty().then_some(model.section);
     let sections = SettingsSection::listed()
         .map(|section| section_button(theme, section, chosen == Some(section), actions));
+    let on_close = Rc::clone(&actions.on_close);
+    // Reachable with the sidebar hidden, where the tab is not on screen.
+    let close = tab_close_button(theme, "settings-close")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_close(window, cx);
+        });
     let title = div()
         .flex_shrink_0()
         .px(px(2.0))
@@ -172,7 +181,8 @@ fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActi
                     .items_center()
                     .gap(theme.geometry.spacing_sm)
                     .child(title)
-                    .child(div().flex_1().min_w(px(0.0)).child(search)),
+                    .child(div().flex_1().min_w(px(0.0)).child(search))
+                    .child(close),
             )
             .child(
                 div()
@@ -189,7 +199,14 @@ fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActi
         nav.w(px(NAV_WIDTH))
             .h_full()
             .border_r_1()
-            .child(title)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(title)
+                    .child(close),
+            )
             .child(search)
             .child(div().flex().flex_col().gap(px(2.0)).children(sections))
     }

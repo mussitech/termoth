@@ -25,7 +25,7 @@ fn next_option(key: &str, at: Option<usize>, count: usize) -> usize {
 }
 
 impl WorkspaceView {
-    /// A key while Settings is open. `false` leaves it to the window's shortcuts.
+    /// A key while Settings is on screen. `false` leaves it to the window's shortcuts.
     pub(super) fn handle_settings_key(
         &mut self,
         keystroke: &Keystroke,
@@ -36,8 +36,12 @@ impl WorkspaceView {
         let mods = keystroke.modifiers;
         let primary = is_chrome_primary_modifier(&mods);
 
-        if primary && (is_settings_shortcut_key(key) || key.eq_ignore_ascii_case("w")) {
+        if primary && is_settings_shortcut_key(key) {
             self.leave_settings(window, cx);
+            return true;
+        }
+        if primary && key.eq_ignore_ascii_case("w") {
+            self.close_settings_tab(window, cx);
             return true;
         }
         if key == "escape" {

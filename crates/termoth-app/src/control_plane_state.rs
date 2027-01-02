@@ -312,7 +312,10 @@ pub struct PeerPlace {
 pub struct ControlPlaneState {
     pub surface_mode: SurfaceMode,
     pub asks_hub: PendingAsksHubState,
+    /// Settings has a tab.
     pub settings_open: bool,
+    /// The Settings screen is what is on screen; never true while it has no tab.
+    pub settings_shown: bool,
     pub settings_section: SettingsSection,
     pub inspector_open: bool,
     pub timeline_filter_pane: Option<PaneId>,
@@ -361,6 +364,7 @@ impl fmt::Debug for ControlPlaneState {
             .field("surface_mode", &self.surface_mode)
             .field("asks_hub", &self.asks_hub)
             .field("settings_open", &self.settings_open)
+            .field("settings_shown", &self.settings_shown)
             .field("inspector_open", &self.inspector_open)
             .field("settings_section", &self.settings_section)
             .field("timeline_filter_pane", &self.timeline_filter_pane)
@@ -1208,20 +1212,22 @@ impl ControlPlaneState {
         self.surface_mode = mode;
     }
 
-    /// Toggles the Settings screen open or closed.
-    pub fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
-    }
-
-    /// Opens the Settings screen directly on `section`.
+    /// Opens the Settings tab if needed and shows it on `section`.
     pub fn open_settings(&mut self, section: SettingsSection) {
         self.settings_open = true;
+        self.settings_shown = true;
         self.settings_section = section;
     }
 
-    /// Closes the Settings screen.
+    /// Goes back to what is under Settings, keeping its tab.
+    pub fn hide_settings(&mut self) {
+        self.settings_shown = false;
+    }
+
+    /// Closes the Settings tab.
     pub fn close_settings(&mut self) {
         self.settings_open = false;
+        self.settings_shown = false;
     }
 
     /// Returns `true` when any control-plane surface that benefits from the faster 5s background
@@ -1231,7 +1237,7 @@ impl ControlPlaneState {
         matches!(self.surface_mode, SurfaceMode::AgentView)
             || self.asks_hub.open
             || self.inspector_open
-            || (self.settings_open && matches!(self.settings_section, SettingsSection::Agents))
+            || (self.settings_shown && matches!(self.settings_section, SettingsSection::Agents))
     }
 
     /// Returns `true` if a CAS resolution RPC is currently in flight for `approval_id`.
@@ -2586,5 +2592,21 @@ mod tests {
         assert_eq!(state.asks_hub.selected_ask_id, None);
 
         Ok(())
+    }
+
+    #[test]
+    fn hiding_settings_keeps_its_tab_and_closing_it_leaves_the_surface_underneath() {
+        let mut state = ControlPlaneState::default();
+        state.set_surface_mode(SurfaceMode::AgentView);
+        state.open_settings(SettingsSection::Keyboard);
+
+        state.hide_settings();
+        assert!(state.settings_open && !state.settings_shown);
+        assert_eq!(state.settings_section, SettingsSection::Keyboard);
+
+        state.open_settings(state.settings_section);
+        state.close_settings();
+        assert!(!state.settings_open && !state.settings_shown);
+        assert_eq!(state.surface_mode, SurfaceMode::AgentView);
     }
 }

@@ -25,6 +25,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod split_view;
 pub mod steady_press;
+pub(crate) mod tab_row;
 pub mod titlebar;
 pub mod update_pill;
 
@@ -1369,22 +1370,14 @@ fn session_badge(
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
-        .child(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme.geometry.radius_pill)
-                .bg(fill)
-                .border_1()
-                .border_color(border)
-                .font(mono_font(FontWeight::SEMIBOLD))
-                .text_size(px(glyph_size))
-                .line_height(px(glyph_size + 1.0))
-                .text_color(fg)
-                .child(kind.glyph()),
-        )
+        .child(badge_disc(
+            theme,
+            kind.glyph(),
+            glyph_size,
+            fill,
+            border,
+            fg,
+        ))
         .child(
             div()
                 .absolute()
@@ -1405,6 +1398,54 @@ fn session_badge(
                         .bg(dot),
                 ),
         )
+}
+
+/// The round ground of a badge with its glyph.
+fn badge_disc(
+    theme: &TermothTheme,
+    glyph: &'static str,
+    glyph_size: f32,
+    fill: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme.geometry.radius_pill)
+        .bg(fill)
+        .border_1()
+        .border_color(border)
+        .font(mono_font(FontWeight::SEMIBOLD))
+        .text_size(px(glyph_size))
+        .line_height(px(glyph_size + 1.0))
+        .text_color(fg)
+        .child(glyph)
+}
+
+/// The quiet disc of a row that is not a session: a glyph and no status dot.
+pub(crate) fn quiet_glyph_badge(
+    theme: &TermothTheme,
+    glyph: &'static str,
+    ring_bg: Hsla,
+    size_px: f32,
+    fg: Hsla,
+) -> Div {
+    let fill = blend_hsla(ring_bg, theme.colors.papel, BADGE_DISC_LIFT);
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .child(badge_disc(
+            theme,
+            glyph,
+            size_px * 0.52,
+            fill,
+            gpui::transparent_black(),
+            fg,
+        ))
 }
 
 /// Formats a compact 1..=9 tab shortcut hint (`⌘1`..`⌘9` on macOS, `Ctrl+1`..`Ctrl+9` elsewhere).

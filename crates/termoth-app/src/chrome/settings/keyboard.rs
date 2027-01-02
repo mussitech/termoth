@@ -65,7 +65,8 @@ pub fn shortcut_groups() -> [(&'static str, Vec<Shortcut>); 4] {
         ("Search settings", format_primary_shortcut("F")),
         ("Move between settings", "Tab  ⇧Tab".into()),
         ("Reset the chosen setting", "⌫".into()),
-        ("Leave Settings", "Esc".into()),
+        ("Back to the terminal", "Esc".into()),
+        ("Close Settings", format_primary_shortcut("W")),
     ];
     [
         ("WORKSPACE", workspace),

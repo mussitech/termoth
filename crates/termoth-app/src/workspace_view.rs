@@ -116,7 +116,6 @@ use crate::chrome::peer_actions::{
 };
 use crate::chrome::resume_header::ResumeActions;
 use crate::chrome::scroll_hint::scroll_by_key;
-use crate::chrome::settings::SettingsSection;
 use crate::chrome::sidebar::{
     SIDEBAR_HAIRLINE_WIDTH, SidebarActions, SidebarPaneItem, SidebarProjectItem,
     SidebarTabDragMove, SidebarTabItem, SidebarWorkspaceDragMove, render_sidebar,
@@ -1325,7 +1324,7 @@ impl WorkspaceView {
             self.palette.open,
             self.monitor_modal_open,
             self.control_plane.asks_hub.open,
-            self.control_plane.settings_open,
+            self.control_plane.settings_shown,
             self.control_plane.inspector_open,
             self.daemon_restart_dialog.is_some(),
             self.peer_forget.dialog.is_some(),
@@ -2305,9 +2304,20 @@ impl WorkspaceView {
         else {
             return;
         };
-        // With no tab row to click, the header is also how an empty workspace gets selected.
-        if empty {
+        // With no tab row to click, the header is also how an empty workspace gets selected; and
+        // from Settings it shows the workspace's terminal.
+        let from_settings = self.control_plane.settings_shown;
+        if empty || from_settings {
             self.switch_workspace(project_id, window, cx);
+        }
+        let open_already = self
+            .workspace
+            .projects()
+            .iter()
+            .any(|p| p.id == project_id && !p.collapsed);
+        if from_settings && open_already {
+            cx.notify();
+            return;
         }
         self.toggle_collapse_workspace(project_id, window, cx);
         self.sidebar_clicks
@@ -3949,7 +3959,7 @@ impl WorkspaceView {
                 if self.palette.open
                     || self.monitor_modal_open
                     || self.control_plane.asks_hub.open
-                    || self.control_plane.settings_open
+                    || self.control_plane.settings_shown
                     || self.control_plane.inspector_open
                     || self.context_menu.is_some()
                     || self.daemon_restart_dialog.is_some()
@@ -5599,6 +5609,11 @@ impl WorkspaceView {
     }
 
     fn action_close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // On screen, Settings is the active tab: closing closes it, not a terminal under it.
+        if self.control_plane.settings_shown {
+            self.close_settings_tab(window, cx);
+            return;
+        }
         // Protect single-pane pinned tabs from accidental close until unpinned.
         if let Some(tab) = self.workspace.active_tab()
             && tab.pinned
@@ -6090,7 +6105,7 @@ impl WorkspaceView {
                 return;
             }
             PaletteCommand::SettingsAndTools => {
-                self.open_settings(self.control_plane.settings_section, window, cx);
+                self.open_settings(window, cx);
                 cx.notify();
                 return;
             }
@@ -6106,7 +6121,7 @@ impl WorkspaceView {
                 }
             }
             PaletteCommand::About => {
-                self.open_settings(SettingsSection::About, window, cx);
+                self.show_about(window, cx);
             }
             PaletteCommand::RestartDaemon => {
                 self.open_daemon_restart(window, cx);
@@ -6588,7 +6603,7 @@ impl WorkspaceView {
         }
 
         // 5. Settings takes the keys, and gives back the shortcuts that lead elsewhere.
-        if self.control_plane.settings_open
+        if self.control_plane.settings_shown
             && !self.monitor_modal_open
             && self.handle_settings_key(ks, window, cx)
         {
@@ -7216,6 +7231,12 @@ impl WorkspaceView {
             }
             None => (None, None),
         };
+        // The breadcrumb names what is on screen.
+        let (active_workspace, active_tab) = if self.control_plane.settings_shown {
+            (None, Some(SharedString::from("Settings")))
+        } else {
+            (active_workspace, active_tab)
+        };
         TitlebarState {
             sidebar_open: self.sidebar_open,
             waiting: self.any_pane_waiting(),
@@ -7227,7 +7248,7 @@ impl WorkspaceView {
             pending_asks_count: self.control_plane.actionable_ask_count(),
             highest_ask_priority: self.control_plane.highest_priority(),
             asks_hub_open: self.control_plane.asks_hub.open,
-            settings_open: self.control_plane.settings_open,
+            settings_shown: self.control_plane.settings_shown,
             update: self.update.updates.notice(),
         }
     }
@@ -7565,8 +7586,8 @@ impl WorkspaceView {
 
     fn build_sidebar_items(&self) -> Vec<SidebarProjectItem> {
         let now = Instant::now();
-        // Settings is the selected entry while open.
-        let shows_terminals = !self.control_plane.settings_open;
+        // Settings is the selected entry while on screen.
+        let shows_terminals = !self.control_plane.settings_shown;
         let active_project_id = self
             .workspace
             .active_project_id()
@@ -7604,11 +7625,13 @@ impl WorkspaceView {
                         let badge = self.tab_badge(tab);
                         let (subline_branch, subline_detail) =
                             self.build_tab_subline(tab, project, &title, badge);
-                        let shortcut_hint = if is_active_project {
-                            tab_shortcut_hint(tab_idx.saturating_add(1))
-                        } else {
-                            None
-                        };
+                        // The numbers work from Settings too.
+                        let shortcut_hint =
+                            if self.workspace.active_project_id() == Some(project.id) {
+                                tab_shortcut_hint(tab_idx.saturating_add(1))
+                            } else {
+                                None
+                            };
 
                         SidebarTabItem {
                             id: tab.id,
@@ -7679,16 +7702,26 @@ impl WorkspaceView {
             termoth_rss_bytes: snap.total_termoth_rss_bytes(),
         });
 
+        // Settings says nothing about a terminal it covers.
+        let on_screen = !self.control_plane.settings_shown;
+        let cwd_display = if on_screen {
+            cwd_display
+        } else {
+            SharedString::default()
+        };
+        let git = git.filter(|_| on_screen);
+        let pane_status = pane_status.filter(|_| on_screen);
+
         FooterModel {
             daemon_state: self.daemon_state.clone(),
             cwd_display,
             git,
-            cols,
-            rows,
+            size: on_screen.then_some((cols, rows)),
             pane_status,
             waiting_label: self
                 .workspace
                 .active_pane()
+                .filter(|_| on_screen)
                 .and_then(|pane_id| self.pane_waiting(pane_id))
                 .map(crate::attention::Waiting::label),
             telemetry,
@@ -8541,7 +8574,9 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        if !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
+                        if !this.control_plane.settings_shown
+                            && !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView)
+                        {
                             this.action_split(SplitAxis::Horizontal, window, cx);
                         }
                         this.sync_focus(window, cx);
@@ -8555,7 +8590,9 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        if !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
+                        if !this.control_plane.settings_shown
+                            && !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView)
+                        {
                             this.action_split(SplitAxis::Vertical, window, cx);
                         }
                         this.sync_focus(window, cx);
@@ -8603,7 +8640,7 @@ impl Render for WorkspaceView {
         let sidebar_element = {
             // Settings leaves the sidebar uncovered; anything else open does not.
             let open = self.overlays().into_iter().filter(|&open| open).count();
-            if open > usize::from(self.control_plane.settings_open) {
+            if open > usize::from(self.control_plane.settings_shown) {
                 self.forget_sidebar_clicks();
             }
             // Drags snap the accordions so drop-target geometry never moves under the pointer.
@@ -9027,7 +9064,7 @@ impl Render for WorkspaceView {
 
         // Gone, or on screen: nothing left to point at.
         let on_screen = (matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
-            && !self.control_plane.settings_open)
+            && !self.control_plane.settings_shown)
             .then(|| self.workspace.active_pane())
             .flatten();
         let workspace = &self.workspace;
@@ -9101,7 +9138,7 @@ impl Render for WorkspaceView {
         let find_actions = find::find_bar_actions(&view);
 
         // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
-        let canvas_element = if self.control_plane.settings_open {
+        let canvas_element = if self.control_plane.settings_shown {
             let sidebar = if self.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
             } else {

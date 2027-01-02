@@ -137,6 +137,8 @@ pub struct SettingsScreenModel {
 
 /// Callbacks from the screen into the view.
 pub struct SettingsActions {
+    /// Closes the Settings tab.
+    pub on_close: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
     pub on_jump: UiCallback<SettingsHit>,
     pub on_command: UiCallback<SettingsCommand>,

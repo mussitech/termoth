@@ -11,8 +11,9 @@ use termoth_protocol::HookDetailKind;
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
+use crate::chrome::is_disallowed_ui_char;
 use crate::chrome::palette::PaletteCommand;
-use crate::chrome::settings::entry::render_settings_entry;
+use crate::chrome::settings::entry::{SettingsEntry, SettingsEntryActions, render_settings_entry};
 use crate::chrome::settings::keyboard::shortcut_groups;
 use crate::chrome::settings::registry::{SETTINGS, Setting, matches_query};
 use crate::chrome::settings::{
@@ -20,14 +21,13 @@ use crate::chrome::settings::{
     SettingsHit, SettingsHookEventItem, SettingsScreenModel, SettingsSection,
     TERMOTH_HOOK_SETUP_COMMAND, about, render_settings_screen,
 };
-use crate::chrome::{UiAction, is_disallowed_ui_char};
 use crate::control_plane_state::DEFAULT_HOOK_EVENTS_LIMIT;
 
 const MAX_QUERY_CHARS: usize = 60;
 /// Under this width the sections go above the page instead of beside it.
 const COMPACT_BELOW: f32 = 600.0;
 
-/// What the screen holds while open; the section is kept in the control plane.
+/// What the screen holds while its tab is open; the section is kept in the control plane.
 #[derive(Default)]
 pub(super) struct SettingsScreen {
     /// The row the keyboard is on; `None` while it is on the sections and the search.
@@ -45,6 +45,18 @@ pub(super) struct SettingsScreen {
 }
 
 impl SettingsScreen {
+    /// Readies the screen to be shown: a new tab starts clean, an open one is as it was left.
+    fn reveal(&mut self, fresh: bool, animate: bool) {
+        if fresh {
+            *self = Self {
+                generation: self.generation,
+                ..Self::default()
+            };
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.animate = animate;
+    }
+
     pub(super) fn clear_search(&mut self) {
         self.query.clear();
         self.cursor = 0;
@@ -102,41 +114,50 @@ pub(super) fn search(query: &str) -> Vec<SettingsHit> {
 }
 
 impl WorkspaceView {
-    pub(super) fn open_settings(
-        &mut self,
-        section: SettingsSection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shows Settings as its tab was left, opening the tab if there is none.
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_inline_rename_if_active(window, cx);
         self.close_transient_overlays(cx);
-        let generation = self.settings.generation.wrapping_add(1);
-        self.settings = SettingsScreen {
-            generation,
-            animate: !cx.global::<TermothTheme>().source.reduced_motion,
-            ..SettingsScreen::default()
-        };
+        let animate = !cx.global::<TermothTheme>().source.reduced_motion;
+        if !self.control_plane.settings_shown {
+            self.settings
+                .reveal(!self.control_plane.settings_open, animate);
+        }
         let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane.open_settings(section);
+        self.control_plane
+            .open_settings(self.control_plane.settings_section);
         self.enter_settings_section(active_before, cx);
         self.sync_focus(window, cx);
     }
 
     /// Opens Settings on About, for the application menu.
     pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings closes what is open: a rename is committed, the asks list closes.
-        self.dismiss_inline_rename_if_active(window, cx);
-        self.open_settings(SettingsSection::About, window, cx);
+        self.open_settings(window, cx);
+        self.select_settings_section(SettingsSection::About, cx);
         cx.notify();
     }
 
-    /// The one way out of Settings, if open: closes it and gives the keyboard to what is shown.
-    /// Only what the person does calls it, never a background event; what opens over Settings
-    /// leaves it open.
+    /// Goes back from Settings to what is under it and gives that the keyboard; the tab stays
+    /// open. Only what the person does calls it, never a background event; what opens over
+    /// Settings leaves it on screen.
     pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.control_plane.settings_shown {
+            return;
+        }
+        self.control_plane.hide_settings();
+        self.after_settings_left(window, cx);
+    }
+
+    /// Closes the Settings tab. Nothing runs in it, so nothing is asked.
+    pub(super) fn close_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.control_plane.settings_open {
             return;
         }
         self.control_plane.close_settings();
+        self.after_settings_left(window, cx);
+    }
+
+    fn after_settings_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.animate = false;
         self.copied_command = None;
         self._copy_reset_task = None;
@@ -154,7 +175,6 @@ impl WorkspaceView {
         if matches!(
             command,
             PaletteCommand::TogglePaneZoom
-                | PaletteCommand::ClosePane
                 | PaletteCommand::FocusLeft
                 | PaletteCommand::FocusRight
                 | PaletteCommand::FocusUp
@@ -168,11 +188,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.control_plane.settings_open {
+        if self.control_plane.settings_shown {
             self.leave_settings(window, cx);
         } else {
-            self.dismiss_inline_rename_if_active(window, cx);
-            self.open_settings(self.control_plane.settings_section, window, cx);
+            self.open_settings(window, cx);
         }
     }
 
@@ -362,7 +381,7 @@ impl WorkspaceView {
         }
     }
 
-    /// The app's sidebar with the `Settings` entry at its foot.
+    /// The app's sidebar with Settings at its foot.
     pub(super) fn with_settings_entry(
         &self,
         theme: &TermothTheme,
@@ -370,15 +389,31 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> Div {
         let view = cx.weak_entity();
-        let entry = render_settings_entry(
-            theme,
-            self.control_plane.settings_open,
-            &(Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
+        let actions = SettingsEntryActions {
+            on_show: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_settings(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_close: Rc::new(move |window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.toggle_settings(window, cx);
+                    this.close_settings_tab(window, cx);
                     cx.notify();
                 });
-            }) as UiAction),
+            }),
+        };
+        let entry = render_settings_entry(
+            theme,
+            SettingsEntry {
+                open: self.control_plane.settings_open,
+                shown: self.control_plane.settings_shown,
+                section: self.control_plane.settings_section,
+            },
+            &actions,
         );
         div()
             .size_full()
@@ -396,6 +431,15 @@ impl WorkspaceView {
     ) -> AnyElement {
         let view: WeakEntity<Self> = cx.weak_entity();
         let actions = SettingsActions {
+            on_close: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.close_settings_tab(window, cx);
+                        cx.notify();
+                    });
+                })
+            },
             on_select_section: {
                 let view = view.clone();
                 Rc::new(move |section, _, cx| {
@@ -498,5 +542,22 @@ impl WorkspaceView {
         {
             self.settings.sections.scroll_to_item(at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsScreen;
+
+    #[test]
+    fn an_open_tab_comes_back_as_left_and_a_new_one_starts_clean() {
+        let mut screen = SettingsScreen::default();
+        screen.type_text("font");
+
+        screen.reveal(false, false);
+        assert_eq!(screen.query, "font");
+
+        screen.reveal(true, false);
+        assert!(screen.query.is_empty());
     }
 }

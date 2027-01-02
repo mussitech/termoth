@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, BoxShadow, ClickEvent,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent,
     DispatchPhase, Div, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
     MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PathBuilder, PathStyle, Pixels,
     Point, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StrokeOptions, Styled,
@@ -20,15 +20,18 @@ use crate::chrome::drag_preview::{
     DragPreviewView, DraggedTab, DraggedWorkspace, DraggedWorkspaceTabPreview,
     MAX_WORKSPACE_DRAG_PREVIEW_TABS, is_in_center_drop_band,
 };
+use crate::chrome::tab_row::{
+    TAB_ROW_HEIGHT, tab_action_button, tab_action_pill, tab_close_button, tab_detail,
+    tab_right_slot_width, tab_row_frame, tab_row_surface, tab_title,
+};
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
     UiCallback2, UiCallback3, aggregate_cursor_state, blend_hsla, caption_font, chrome_hairline,
-    format_secondary_shift_shortcut, idle_mark, mono_metric_font, overlay_hairline,
-    quiet_session_badge_with_status, render_inline_rename_input, session_glyph_with_status,
-    text_tooltip, ui_body_font, ui_label_font, ui_semibold_font, workspace_accent,
-    workspace_active_muted, workspace_active_surface, workspace_branch_ink, workspace_error_ink,
-    workspace_glyph_ink, workspace_hover_surface, workspace_muted, workspace_rail,
-    workspace_section_surface,
+    format_secondary_shift_shortcut, idle_mark, mono_metric_font, quiet_session_badge_with_status,
+    render_inline_rename_input, session_glyph_with_status, text_tooltip, ui_body_font,
+    ui_label_font, ui_semibold_font, workspace_accent, workspace_active_muted,
+    workspace_active_surface, workspace_branch_ink, workspace_error_ink, workspace_glyph_ink,
+    workspace_hover_surface, workspace_muted, workspace_rail, workspace_section_surface,
 };
 
 /// Live vertical drag-move geometry when a dragged workspace hovers over another section.
@@ -278,7 +281,6 @@ fn render_header_glyph(glyph: HeaderGlyph) -> impl IntoElement {
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
 const BODY_TOP_PADDING: f32 = 2.0;
 const SUBLINE_HEIGHT: f32 = 18.0;
-const TAB_ROW_HEIGHT: f32 = 46.0;
 const PANE_ROW_HEIGHT: f32 = 26.0;
 const EMPTY_ROW_HEIGHT: f32 = 36.0;
 const ROW_GAP: f32 = 3.0;
@@ -659,11 +661,7 @@ pub fn render_sidebar(
     let workspace_preview_width = sidebar_section_width(theme);
     let tab_preview_width = sidebar_tab_row_width(theme);
 
-    let right_slot_width = if cfg!(target_os = "macos") {
-        px(52.0)
-    } else {
-        px(64.0)
-    };
+    let right_slot_width = tab_right_slot_width();
 
     let waiting_spans: Vec<(PaneId, RowSpan)> = tab_spans(theme, projects)
         .into_iter()
@@ -1484,35 +1482,22 @@ pub fn render_sidebar(
             let on_toggle_pin = Rc::clone(&actions.on_toggle_pin_tab);
             let on_hover_tab = Rc::clone(&actions.on_hover_tab);
 
-            let mut tab_row = div()
-                .id(SharedString::from(format!("sidebar-tab-row-{}", tab_id.0)))
-                .w_full()
-                .h(px(TAB_ROW_HEIGHT))
-                .flex_shrink_0()
-                .pl(px(TAB_ROW_PAD_LEFT))
-                .pr(px(TAB_ROW_PAD_RIGHT))
-                .flex()
-                .flex_row()
-                .items_center()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(if is_dragged_ghost {
-                    theme.colors.luz.alpha(0.55)
-                } else {
-                    gpui::transparent_black()
-                })
-                .cursor_pointer()
-                .on_hover(move |&is_hovered, window, cx| {
-                    on_hover_tab(tab_id, is_hovered, window, cx);
-                })
-                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-                    cx.stop_propagation();
-                    on_open_tab_menu_ctx(project_id, tab_id, ev.position, window, cx);
-                })
-                .on_drag(tab_drag, move |drag, _, window, cx| {
-                    on_start_drag_tab(tab_id, window, cx);
-                    cx.new(|_| DragPreviewView::tab(drag, tab_preview_width))
-                });
+            let mut tab_row = tab_row_frame(
+                format!("sidebar-tab-row-{}", tab_id.0),
+                TAB_ROW_PAD_LEFT,
+                TAB_ROW_PAD_RIGHT,
+            )
+            .on_hover(move |&is_hovered, window, cx| {
+                on_hover_tab(tab_id, is_hovered, window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_open_tab_menu_ctx(project_id, tab_id, ev.position, window, cx);
+            })
+            .on_drag(tab_drag, move |drag, _, window, cx| {
+                on_start_drag_tab(tab_id, window, cx);
+                cx.new(|_| DragPreviewView::tab(drag, tab_preview_width))
+            });
             tab_row = sequenced_click(
                 tab_row,
                 actions,
@@ -1527,13 +1512,17 @@ pub fn render_sidebar(
             );
 
             if is_dragged_ghost {
-                tab_row = tab_row.bg(theme.colors.noite.alpha(0.45));
-            } else if is_tab_active {
-                tab_row = tab_row.bg(active_tab_surface).shadow(vec![
-                    BoxShadow::new(px(0.0), px(1.0), theme.colors.papel.alpha(0.07)).inset(),
-                ]);
+                tab_row = tab_row
+                    .border_color(theme.colors.luz.alpha(0.55))
+                    .bg(theme.colors.noite.alpha(0.45));
             } else {
-                tab_row = tab_row.hover(move |s| s.bg(hover_surface));
+                tab_row = tab_row_surface(
+                    theme,
+                    tab_row,
+                    is_tab_active,
+                    active_tab_surface,
+                    hover_surface,
+                );
             }
 
             // Left: 22px quiet tool/agent badge with crisp 2px cutout ring matching the row surface.
@@ -1553,31 +1542,7 @@ pub fn render_sidebar(
                 render_inline_rename_input(theme, rename, label_font.clone(), px(12.5), px(16.0))
                     .into_any_element()
             } else {
-                div()
-                    .w_full()
-                    .h(px(20.0))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font(if is_tab_active {
-                                label_font.clone()
-                            } else {
-                                body_font.clone()
-                            })
-                            .text_size(px(12.5))
-                            .line_height(px(16.0))
-                            .text_color(if is_tab_active {
-                                theme.colors.papel
-                            } else {
-                                theme.colors.texto
-                            })
-                            .child(tab.title.clone()),
-                    )
-                    .into_any_element()
+                tab_title(theme, tab.title.clone(), is_tab_active).into_any_element()
             };
 
             let subline_el = if let Some(waiting) = tab.waiting.as_ref() {
@@ -1638,22 +1603,7 @@ pub fn render_sidebar(
                             .child(branch.clone()),
                     )
             } else {
-                div()
-                    .w_full()
-                    .h(px(14.0))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font(cap_font.clone())
-                            .text_size(px(10.5))
-                            .line_height(px(13.0))
-                            .text_color(row_muted)
-                            .child(tab.subline_detail.clone()),
-                    )
+                tab_detail(theme, tab.subline_detail.clone(), row_muted)
             };
 
             // On a waiting row the slot sits on the title line, so the state under it has the whole
@@ -1665,27 +1615,14 @@ pub fn render_sidebar(
             let right_slot = if tab.hovered && !is_dragged_ghost && !is_dragged_ws {
                 let action_hover_bg = theme.colors.papel.alpha(0.10);
                 let action_hover_fg = theme.colors.papel;
-                let tab_close_hover_bg = theme.colors.erro.alpha(0.22);
-                let tab_close_hover_fg = theme.colors.erro;
                 let second_btn = if tab.pinned {
-                    let unpin_btn = div()
-                        .id(SharedString::from(format!(
-                            "sidebar-tab-unpin-{}",
-                            tab_id.0
-                        )))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.geometry.radius_compact)
-                        .font(mono_font(FontWeight::MEDIUM))
-                        .text_size(px(10.0))
-                        .text_color(theme.colors.cursor)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(action_hover_bg).text_color(action_hover_fg))
-                        .child("\u{f435}");
+                    let unpin_btn =
+                        tab_action_button(theme, format!("sidebar-tab-unpin-{}", tab_id.0))
+                            .font(mono_font(FontWeight::MEDIUM))
+                            .text_size(px(10.0))
+                            .text_color(theme.colors.cursor)
+                            .hover(move |s| s.bg(action_hover_bg).text_color(action_hover_fg))
+                            .child("\u{f435}");
                     sequenced_click(
                         unpin_btn,
                         actions,
@@ -1693,23 +1630,8 @@ pub fn render_sidebar(
                         move |_, _, window, cx| on_toggle_pin(tab_id, window, cx),
                     )
                 } else {
-                    let close_btn = div()
-                        .id(SharedString::from(format!(
-                            "sidebar-tab-close-{}",
-                            tab_id.0
-                        )))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.geometry.radius_compact)
-                        .text_size(px(12.0))
-                        .text_color(theme.colors.apagado)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(tab_close_hover_bg).text_color(tab_close_hover_fg))
-                        .child("×");
+                    let close_btn =
+                        tab_close_button(theme, format!("sidebar-tab-close-{}", tab_id.0));
                     sequenced_click(
                         close_btn,
                         actions,
@@ -1717,18 +1639,9 @@ pub fn render_sidebar(
                         move |_, _, window, cx| on_close_tab(tab_id, window, cx),
                     )
                 };
-                let menu_btn = div()
-                    .id(SharedString::from(format!("sidebar-tab-menu-{}", tab_id.0)))
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.geometry.radius_compact)
+                let menu_btn = tab_action_button(theme, format!("sidebar-tab-menu-{}", tab_id.0))
                     .text_size(px(12.0))
                     .text_color(theme.colors.apagado)
-                    .cursor_pointer()
                     .hover(move |s| s.bg(action_hover_bg).text_color(action_hover_fg))
                     .child("⋮");
                 let menu_btn = sequenced_click(
@@ -1747,21 +1660,7 @@ pub fn render_sidebar(
                     .flex()
                     .items_center()
                     .justify_end()
-                    .child(
-                        div()
-                            .h(px(22.0))
-                            .px(px(2.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(theme.colors.grafite)
-                            .border_1()
-                            .border_color(overlay_hairline(theme))
-                            .child(menu_btn)
-                            .child(second_btn),
-                    )
+                    .child(tab_action_pill(theme).child(menu_btn).child(second_btn))
             } else {
                 let mut default_meta = div()
                     .w(right_slot_width)
