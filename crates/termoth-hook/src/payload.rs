@@ -1077,9 +1077,11 @@ fn shown_url(redactor: &Redactor, url: &str) -> String {
         .to_owned()
 }
 
-/// Whether [`shown_url`] removes a line break or tab from within `url`.
+/// Whether `url` holds a blank within it, or at an end one that a shell does not read as blank: the
+/// address shown, on one line and trimmed, is then not the one that was sent.
 fn breaks_url(url: &str) -> bool {
-    url.trim().contains(['\n', '\t'])
+    url.trim_matches([' ', '\t', '\n'])
+        .contains(char::is_whitespace)
 }
 
 // The daemon redacts each approval text whole, so a "secret" opened in one part could close in a

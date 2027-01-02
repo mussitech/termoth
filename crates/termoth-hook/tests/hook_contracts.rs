@@ -2233,6 +2233,23 @@ bash_command: d"#,
             "[not shown: hidden characters]\necho ab",
             Elevated,
         ),
+        // An address with a blank within, or an unusual one at an end, is not the one shown.
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            r#"{"url":"https://h/a b"}"#,
+            "[not shown: hidden characters] WebFetch https://h/a b",
+            "[not shown: hidden characters]\nhttps://h/a b",
+            Elevated,
+        ),
+        (
+            HookAgent::Claude,
+            "WebFetch",
+            r#"{"url":"https://h/x\u00a0"}"#,
+            "[not shown: hidden characters] WebFetch https://h/x",
+            "[not shown: hidden characters]\nhttps://h/x",
+            Elevated,
+        ),
         // A space that trimming drops is part of what the shell runs.
         (
             HookAgent::Claude,
