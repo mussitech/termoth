@@ -72,6 +72,17 @@ fn path_text(value: &Value) -> Option<String> {
     (!text.is_empty() && text.len() <= MAX_PATH_BYTES).then(|| text.to_owned())
 }
 
+/// The field in which a file tool names the file it writes.
+pub(crate) fn file_path_key(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "Write" | "Edit" | "MultiEdit" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        "write_file" | "edit_file" => "Path",
+        "write_to_file" | "replace_file_content" | "multi_replace_file_content" => "TargetFile",
+        _ => return None,
+    })
+}
+
 /// The one file a call of a file tool writes. `None` for another tool, or a field not known to
 /// only shape that write.
 fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
@@ -88,27 +99,18 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
         "toolAction",
         "toolSummary",
     ];
-    let (path, written, also): (&str, &[&str], &[&str]) = match tool {
-        "Write" => ("file_path", &["content"], &[]),
-        "Edit" => ("file_path", &["new_string", "old_string"], &["replace_all"]),
-        "MultiEdit" => ("file_path", &["edits"], &[]),
-        "NotebookEdit" => (
-            "notebook_path",
-            &["new_source"],
-            &["cell_id", "cell_type", "edit_mode"],
-        ),
+    let path = file_path_key(tool)?;
+    let (written, also): (&[&str], &[&str]) = match tool {
+        "Write" => (&["content"], &[]),
+        "Edit" => (&["new_string", "old_string"], &["replace_all"]),
+        "MultiEdit" => (&["edits"], &[]),
+        "NotebookEdit" => (&["new_source"], &["cell_id", "cell_type", "edit_mode"]),
         "write_file" => (
-            "Path",
             &["Content"],
             &["Overwrite", "Append", "toolAction", "toolSummary"],
         ),
-        "edit_file" => (
-            "Path",
-            &["Replacement", "Target"],
-            &["toolAction", "toolSummary"],
-        ),
+        "edit_file" => (&["Replacement", "Target"], &["toolAction", "toolSummary"]),
         "write_to_file" => (
-            "TargetFile",
             &["CodeContent"],
             &[
                 "Overwrite",
@@ -121,12 +123,8 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
                 "toolSummary",
             ],
         ),
-        "replace_file_content" => (
-            "TargetFile",
-            &["ReplacementContent", "TargetContent"],
-            REPLACE,
-        ),
-        "multi_replace_file_content" => ("TargetFile", &["ReplacementChunks"], REPLACE),
+        "replace_file_content" => (&["ReplacementContent", "TargetContent"], REPLACE),
+        "multi_replace_file_content" => (&["ReplacementChunks"], REPLACE),
         _ => return None,
     };
     let known = |key: &str| key == path || written.contains(&key) || also.contains(&key);
@@ -155,8 +153,12 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
         )?,
         _ => size(new)?,
     };
+    // A path that the card would show as another one names no file.
+    let path = path_text(input.get(path)?).filter(|path| {
+        path.trim() == path && !path.contains("  ") && !path.contains(char::is_control)
+    })?;
     Some(FileEdit {
-        path: path_text(input.get(path)?)?,
+        path,
         bytes: u64::try_from(bytes).ok()?,
     })
 }

@@ -1307,6 +1307,12 @@ fn approval_text_announces_what_it_does_not_show() -> Result<(), Box<dyn Error>>
 
     let long_command_line = serde_json::json!({ "CommandLine": long_command }).to_string();
 
+    let long_task = serde_json::json!({ "prompt": long_command }).to_string();
+    let task_kept = long_task
+        .get(..MAX_PROTOCOL_TEXT_BYTES - header.len() - 1)
+        .ok_or("short prompt")?;
+    let long_task_body = format!("{header}\n{task_kept}");
+
     let token = format!(
         "TOKEN=[REDACTED:env_secret:{}]",
         sha256_prefix4(b"abcd1234")
@@ -1513,9 +1519,36 @@ Edit src/a.rs"#,
             HookAgent::Claude,
             "NotebookEdit",
             r#"{"new_source":"1","notebook_path":"a.ipynb"}"#,
-            r#"PermissionRequest NotebookEdit"#,
-            r#"{"new_source":"1","notebook_path":"a.ipynb"}"#,
+            r#"[not shown: new_source] NotebookEdit a.ipynb"#,
+            r#"[not shown: new_source]
+NotebookEdit a.ipynb"#,
             Normal,
+        ),
+        // A file tool is titled by its file, and what it writes is no command.
+        (
+            HookAgent::Agy,
+            "write_to_file",
+            r#"{"CodeContent":"rm -rf /","Description":"Tidy","TargetFile":"/repo/a.sh"}"#,
+            "[not shown: CodeContent, Description] write_to_file /repo/a.sh",
+            "[not shown: CodeContent, Description]\nwrite_to_file /repo/a.sh",
+            Normal,
+        ),
+        (
+            HookAgent::Claude,
+            "Edit",
+            r#"{"description":"Tidy","file_path":"src/a.rs","new_string":"b","old_string":"a"}"#,
+            "[not shown: description, new_string, old_string] Edit src/a.rs",
+            "[not shown: description, new_string, old_string]\nEdit src/a.rs",
+            Normal,
+        ),
+        // A cut prompt is the person's alone.
+        (
+            HookAgent::Claude,
+            "Task",
+            long_task.as_str(),
+            "PermissionRequest Task",
+            long_task_body.as_str(),
+            Elevated,
         ),
         (
             HookAgent::Claude,

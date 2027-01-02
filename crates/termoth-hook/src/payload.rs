@@ -18,6 +18,7 @@ use termoth_redact::{
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
 
+use crate::context::file_path_key;
 use crate::exact::EVENT_KEYS;
 
 /// Hard upper bound on hook payload bytes read from stdin (1 MiB) to prevent OOM DoS.
@@ -112,14 +113,24 @@ const KNOWN_TOOLS: [KnownTool; 5] = [
         read_only: true,
     },
     KnownTool {
-        names: &["Write", "Edit", "MultiEdit", "write_file", "edit_file"],
-        options: &[],
+        names: &[
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "write_file",
+            "edit_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+        ],
+        options: &["CodeMarkupLanguage", "TargetLintErrorIds"],
         switches: &[],
         read_only: false,
     },
 ];
 /// What a file tool writes: announced, without raising risk if there is a path and no command.
-const BULK_KEYS: [&str; 11] = [
+const BULK_KEYS: [&str; 16] = [
     "content",
     "contents",
     "old_string",
@@ -132,6 +143,11 @@ const BULK_KEYS: [&str; 11] = [
     "Content",
     "Target",
     "Replacement",
+    "new_source",
+    "CodeContent",
+    "ReplacementContent",
+    "TargetContent",
+    "ReplacementChunks",
 ];
 /// Parts of a key, folded, whose value is never shown as an option.
 const SECRET_KEY_PARTS: [&str; 17] = [
@@ -1517,8 +1533,14 @@ fn prepare_reading(
     }
     // A cut patch, file or whole input is only announced. A cut command, option or `CommandLine` is
     // also raised.
+    // A prompt or address that is cut cannot be read whole by another agent.
+    let reaching = matches!(
+        extracted.tool_name.as_deref(),
+        Some("Task" | "Agent" | "WebFetch" | "WebSearch")
+    );
     let command_cut = texts.command_cut
-        && (!omissions.shown.is_empty()
+        && (reaching
+            || !omissions.shown.is_empty()
             || extracted.command.is_some()
                 && (extracted.command_line_promoted
                     || extracted.tool_name.as_deref() != Some("apply_patch")));
@@ -1571,6 +1593,8 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
     let input_key = INPUT_KEYS.into_iter().find(|key| root.contains_key(*key));
     let tool_input_val = input_key.and_then(|key| root.get(key));
 
+    // A file tool is titled by its file, whatever else the call says or in which order.
+    let path_key = tool_name.as_deref().and_then(file_path_key);
     let mut command = None;
     let mut target_path = None;
     let mut explicit_summary = None;
@@ -1580,7 +1604,9 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         match input_val {
             Value::Object(input_map) => {
                 command = first_command_value(input_map, &COMMAND_KEYS);
-                target_path = first_non_empty_str(input_map, &PATH_KEYS);
+                target_path = path_key
+                    .and_then(|key| first_non_empty_str(input_map, &[key]))
+                    .or_else(|| first_non_empty_str(input_map, &PATH_KEYS));
                 explicit_summary =
                     first_non_empty_str(input_map, &["description", "summary", "title", "message"]);
                 if command.is_none() && target_path.is_none() && !input_map.is_empty() {
@@ -1619,6 +1645,10 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
         );
     }
 
+    if path_key.is_some() && target_path.is_some() {
+        explicit_summary = None;
+    }
+
     let command_unconfirmed = !command_from_root
         && matches!(tool_input_val, Some(Value::String(_) | Value::Array(_)))
         && !tool_name.as_deref().is_some_and(is_shell_tool);
@@ -1648,6 +1678,7 @@ fn extract_fields(original: &Map<String, Value>, read_command_line: bool) -> Ext
                 .as_deref()
                 .and_then(|name| KNOWN_TOOLS.iter().find(|tool| tool.names.contains(&name))),
             target_path: target_path.as_deref(),
+            path_key,
             summary: explicit_summary.as_deref(),
             read_command_line,
             // Without a tool or a path, the root is an event such as a notification, not a call.
@@ -2047,6 +2078,8 @@ fn note_other_inputs(
 struct Call<'a> {
     tool: Option<&'static KnownTool>,
     target_path: Option<&'a str>,
+    /// The field a file tool names its file in.
+    path_key: Option<&'static str>,
     summary: Option<&'a str>,
     /// [`CommandLines`] reads the `CommandLine` fields.
     read_command_line: bool,
@@ -2360,7 +2393,7 @@ fn note_omissions(
         let displayed =
             (has_command && COMMAND_KEYS.contains(&key) && command_value(value).is_some())
                 || (has_command && ARG_KEYS.contains(&key) && !value.is_object())
-                || (PATH_KEYS.contains(&key)
+                || ((PATH_KEYS.contains(&key) || call.path_key == Some(key))
                     && value
                         .as_str()
                         .is_some_and(|p| Some(p.trim()) == call.target_path));
