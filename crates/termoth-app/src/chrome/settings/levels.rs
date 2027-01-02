@@ -51,7 +51,12 @@ fn level_card(
             .justify_between()
             .gap(px(8.0))
             .text_color(theme.colors.texto)
-            .child(SharedString::from(*request))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(SharedString::from(*request)),
+            )
             .child(
                 div()
                     .flex_shrink_0()
@@ -63,17 +68,19 @@ fn level_card(
                     .child(SharedString::from(outcome)),
             )
     });
+    // The chosen card's thicker border takes its half pixel from the padding.
+    let inset = if chosen { 0.5 } else { 0.0 };
     let card = card
         .w_full()
         .h_full()
-        .px(px(16.0))
-        .pt(px(16.0))
-        .pb(px(14.0))
+        .min_w(px(0.0))
+        .px(px(16.0 - inset))
+        .pt(px(16.0 - inset))
+        .pb(px(14.0 - inset))
         .flex()
         .flex_col()
         .gap(px(14.0))
         .rounded(px(14.0))
-        .border_1()
         .font(body_font)
         .text_size(px(12.0))
         .line_height(px(17.0))
@@ -87,6 +94,8 @@ fn level_card(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .font(ui_font(FontWeight::SEMIBOLD, false))
                         .text_size(px(14.0))
                         .line_height(px(18.0))
@@ -101,19 +110,17 @@ fn level_card(
                 .pt(px(12.0))
                 .border_t_1()
                 .border_color(chrome_hairline(theme))
-                .text_color(if chosen {
-                    theme.colors.texto
-                } else {
-                    theme.colors.apagado
-                })
+                .text_color(theme.colors.apagado)
                 .child(level.summary()),
         );
     if chosen {
         card.bg(theme.colors.carvao.blend(theme.colors.asa.alpha(0.08)))
+            .border(px(1.5))
             .border_color(theme.colors.asa)
     } else {
         let hover_bg = theme.colors.carvao.blend(theme.colors.papel.alpha(0.02));
         card.bg(theme.colors.carvao)
+            .border_1()
             .border_color(chrome_hairline(theme))
             .hover(move |s| s.bg(hover_bg))
     }

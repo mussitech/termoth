@@ -549,6 +549,7 @@ impl WorkspaceView {
         &self,
         theme: &TermothTheme,
         content_width: f32,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let view: WeakEntity<Self> = cx.weak_entity();
@@ -655,22 +656,23 @@ impl WorkspaceView {
                 })
             },
         };
-        self.show_chosen_section(content_width);
+        self.show_chosen_section(content_width, window);
         render_settings_screen(theme, &self.settings_model(content_width, cx), &actions)
     }
 
     /// Keeps the chosen section in view in a menu too short for all of them.
-    fn show_chosen_section(&self, content_width: f32) {
+    fn show_chosen_section(&self, content_width: f32, window: &Window) {
         let section = self.win.control_plane.settings_section;
         let compact = content_width < COMPACT_BELOW;
-        if self
-            .win
-            .settings
-            .sections_shown
-            .replace(Some((section, compact)))
-            != Some((section, compact))
-        {
-            nav::bring_into_view(&self.win.settings.nav_scroll, section, compact);
+        let shown = &self.win.settings.sections_shown;
+        if shown.get() == Some((section, compact)) {
+            return;
+        }
+        if nav::bring_into_view(&self.win.settings.nav_scroll, section, compact) {
+            shown.set(Some((section, compact)));
+        } else {
+            // The menu is measured by this frame; the next one can scroll it.
+            window.request_animation_frame();
         }
     }
 }

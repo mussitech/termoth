@@ -17,7 +17,9 @@ use crate::chrome::settings::registry::Setting;
 use crate::chrome::settings::{
     AttentionCommand, RowState, SettingId, SettingOption, SettingsCommand,
 };
-use crate::chrome::{collapse_home_prefix, current_home_dir, is_disallowed_ui_char};
+use crate::chrome::{
+    collapse_home_prefix, current_home_dir, format_text_size_shortcut, is_disallowed_ui_char,
+};
 use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
 use crate::new_terminals::{NewTerminalCommand, ShellChoice, StartFolder};
 use crate::reduced_motion::MotionChoice;
@@ -310,7 +312,6 @@ impl WorkspaceView {
                 .map(|at| at + 1),
         };
         RowState {
-            highlighted: self.win.settings.option_cursor,
             list_scroll: Some(rows.scroll.clone()),
             warning: missing.map(|path| {
                 format!(
@@ -369,6 +370,14 @@ impl WorkspaceView {
             ..SettingOption::shown(label)
         };
         RowState {
+            note: Some(
+                format!(
+                    "In pixels. {} and {} change it anywhere.",
+                    format_text_size_shortcut("+"),
+                    format_text_size_shortcut("−")
+                )
+                .into(),
+            ),
             options: vec![
                 step("−", FontCommand::Smaller, size > MIN_TERMINAL_TEXT_SIZE),
                 SettingOption::shown(format!("{size}px")),
@@ -384,8 +393,10 @@ impl WorkspaceView {
         let system = self.win.reduced_motion.system;
         let shown = MotionChoice::shown(self.win.reduced_motion.saved.choice, system);
         let note = match (shown, system) {
-            (MotionChoice::System, Some(true)) => Some("Turns off animations. The system: on."),
-            (MotionChoice::System, _) => Some("Turns off animations. The system: off."),
+            (MotionChoice::System, Some(true)) => {
+                Some("Turns off animations. The system setting is on.")
+            }
+            (MotionChoice::System, _) => Some("Turns off animations. The system setting is off."),
             _ => None,
         };
         RowState {
@@ -396,7 +407,7 @@ impl WorkspaceView {
                 shown,
                 |choice| {
                     match choice {
-                        MotionChoice::System => "System",
+                        MotionChoice::System => "Follow the system",
                         MotionChoice::On => "On",
                         MotionChoice::Off => "Off",
                     }

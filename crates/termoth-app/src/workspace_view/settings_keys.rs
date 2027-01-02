@@ -83,6 +83,7 @@ impl WorkspaceView {
             return false;
         }
         if primary && key.eq_ignore_ascii_case("f") {
+            self.show_list(None, cx);
             self.win.settings.focus = None;
             return true;
         }
@@ -249,21 +250,22 @@ impl WorkspaceView {
             (SettingKind::Stepper, "left" | "down" | "-") => self.run_optional(step(0), cx),
             (SettingKind::Stepper, "right" | "up" | "+" | "=") => self.run_optional(step(2), cx),
             (SettingKind::Stepper, "0") => self.run_optional(state.reset.clone(), cx),
-            (SettingKind::Select, "up" | "down" | "home" | "end" | "enter" | "space")
-                if self.win.settings.open_list != Some(id) =>
-            {
-                self.show_list(Some(id), cx);
-            }
+            // An arrow chooses at once, and opens the list to show where it is.
             (SettingKind::Select, "up" | "down" | "home" | "end") => {
-                self.step_list(id, &state, key, cx);
+                if self.win.settings.open_list != Some(id) {
+                    self.show_list(Some(id), cx);
+                }
+                self.step_list(&state, key, cx);
             }
             (SettingKind::Select, "enter" | "space") => {
-                if id == SettingId::Font {
-                    self.apply_highlighted_font(cx);
-                } else if let Some(at) = self.win.settings.option_cursor {
-                    self.run_optional(step(at), cx);
+                if self.win.settings.open_list != Some(id) {
+                    self.show_list(Some(id), cx);
+                } else {
+                    if id == SettingId::Font {
+                        self.apply_highlighted_font(cx);
+                    }
+                    self.show_list(None, cx);
                 }
-                self.show_list(None, cx);
             }
             _ => return false,
         }
@@ -276,28 +278,24 @@ impl WorkspaceView {
         }
     }
 
-    /// Moves in an open list. A font is tried on the way; anything else waits for `Enter`.
-    fn step_list(&mut self, id: SettingId, state: &RowState, key: &str, cx: &mut Context<Self>) {
+    /// Moves in a list and chooses. A font is loaded and saved once the keys rest.
+    fn step_list(&mut self, state: &RowState, key: &str, cx: &mut Context<Self>) {
         // Without the list an arrow would only drop the saved choice.
         if state.loading.is_some() || state.options.len() < 2 {
             return;
         }
-        let at = match id {
-            SettingId::Font => state.selected,
-            _ => self.win.settings.option_cursor.or(state.selected),
-        };
-        let next = next_option(key, at, state.options.len());
+        let next = next_option(key, state.selected, state.options.len());
+        if state.selected == Some(next) {
+            return;
+        }
         if let Some(list) = &state.list_scroll {
             list.scroll_to_item(next);
         }
         match state.options.get(next).and_then(|o| o.command.clone()) {
-            // A font is loaded and saved once the keys rest.
             Some(SettingsCommand::Font(FontCommand::Pick(family))) => {
-                if state.selected != Some(next) {
-                    self.highlight_font(family, cx);
-                }
+                self.highlight_font(family, cx);
             }
-            _ => self.win.settings.option_cursor = Some(next),
+            command => self.run_optional(command, cx),
         }
     }
 }

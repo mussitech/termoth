@@ -156,7 +156,8 @@ pub(super) fn segmented(
             .id((setting.key, index))
             .flex_auto()
             .h(px(30.0))
-            .px(px(13.0))
+            // A track that may wrap is a narrow one: the labels sit closer to stay on a line.
+            .px(px(if wrap { 7.0 } else { 13.0 }))
             .flex()
             .items_center()
             .justify_center()

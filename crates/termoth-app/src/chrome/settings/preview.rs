@@ -2,7 +2,7 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{Div, FontWeight, Hsla, ParentElement, SharedString, Styled, div, px};
-use termoth_ui::{TermothTheme, terminal_font, terminal_line_height, ui_font};
+use termoth_ui::{TermothTheme, icon, icon_svg, terminal_font, terminal_line_height, ui_font};
 
 use crate::chrome::chrome_hairline;
 
@@ -89,12 +89,14 @@ pub(super) fn preview(theme: &TermothTheme, sample: &TerminalSample) -> Div {
                 .px(px(14.0))
                 .flex()
                 .items_center()
+                .gap(px(8.0))
                 .bg(colors.carvao)
                 .border_b_1()
                 .border_color(chrome_hairline(theme))
                 .font(ui_font(FontWeight::NORMAL, false))
                 .text_size(px(12.0))
                 .text_color(colors.apagado)
+                .child(icon_svg(icon::TERMINAL, 13.0, colors.apagado))
                 .child("Preview"),
         )
         .child(body)

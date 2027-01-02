@@ -14,6 +14,7 @@ use termoth_ui::{TermothTheme, icon, icon_svg, mono_font, ui_font};
 
 use super::registry::SettingsSection;
 use super::{SettingsActions, SettingsScreenModel};
+use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
 use crate::chrome::{chrome_hairline, format_primary_shortcut, text_tooltip};
 
 const WIDTH: f32 = 236.0;
@@ -54,11 +55,13 @@ fn item_top(section: SettingsSection, compact: bool) -> f32 {
     top
 }
 
-/// Scrolls the menu just enough to show the line of `section`.
-pub fn bring_into_view(scroll: &ScrollHandle, section: SettingsSection, compact: bool) {
+/// Scrolls the menu just enough to show the line of `section` clear of the fades. `false` while
+/// the menu has not been measured.
+#[must_use]
+pub fn bring_into_view(scroll: &ScrollHandle, section: SettingsSection, compact: bool) -> bool {
     let height = scroll.bounds().size.height;
     if height <= px(0.0) {
-        return;
+        return false;
     }
     let above = if compact {
         PAD_TOP
@@ -67,15 +70,17 @@ pub fn bring_into_view(scroll: &ScrollHandle, section: SettingsSection, compact:
     };
     let top = px(above + item_top(section, compact));
     let bottom = top + px(ITEM_HEIGHT);
+    let room = px(FADE_DEPTH_PX);
     let mut offset = scroll.offset();
-    if top + offset.y < px(0.0) {
-        offset.y = -top;
-    } else if bottom + offset.y > height {
-        offset.y = height - bottom;
+    if top + offset.y < room {
+        offset.y = (room - top).min(px(0.0));
+    } else if bottom + offset.y > height - room {
+        offset.y = height - room - bottom;
     } else {
-        return;
+        return true;
     }
     scroll.set_offset(point(offset.x, offset.y));
+    true
 }
 
 /// The search box; typing anywhere on the screen goes to it unless a row holds the keys.
@@ -351,10 +356,12 @@ pub(super) fn nav(
         menu = menu.child(search_field(theme, model, actions));
     }
     div()
+        .relative()
         .w(px(if compact { COMPACT_WIDTH } else { WIDTH }))
         .h_full()
         .flex_shrink_0()
         .border_r_1()
         .border_color(chrome_hairline(theme))
         .child(menu.child(list))
+        .child(scroll_fade(&model.nav_scroll, theme.colors.noite, px(0.0)))
 }
