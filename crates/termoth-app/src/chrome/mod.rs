@@ -5,6 +5,7 @@ pub mod agent_view;
 pub mod ask_decision;
 pub mod ask_dismiss;
 pub mod asks_hub;
+pub mod attention_rows;
 pub mod click_sequence;
 pub mod context_menu;
 pub mod daemon_restart;

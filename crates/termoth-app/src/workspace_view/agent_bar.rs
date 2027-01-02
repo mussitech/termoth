@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Window};
-use termoth_protocol::{AgentReport, MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus};
+use termoth_protocol::{
+    AgentReport, MthopPeerLocation, MthopPeerStatus, PaneId, PaneStatus, PaneWait,
+};
 use termoth_ui::layout::{ProjectState, TabState};
 use termoth_ui::{SessionBadgeKind, smart_session_title};
 
@@ -46,8 +48,14 @@ impl WorkspaceView {
     }
 
     /// Takes what the daemon says the agents are doing.
-    pub(super) fn apply_agent_reports(&mut self, reports: &[AgentReport], cx: &mut Context<Self>) {
+    pub(super) fn apply_agent_reports(
+        &mut self,
+        reports: &[AgentReport],
+        waits: &[PaneWait],
+        cx: &mut Context<Self>,
+    ) {
         self.agent_bar.panes.set_reports(reports);
+        self.agent_bar.panes.set_waits(waits);
         self.sync_agent_clocks(cx);
     }
 

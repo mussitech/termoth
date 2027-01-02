@@ -68,6 +68,15 @@ impl EnterRepeatGuard {
         }
     }
 
+    /// For what the system opened, by a key it does not tell: `Enter` or `Space`.
+    pub(super) fn arm_opening(&mut self, now: Instant) {
+        self.arm_key(now, "open", false);
+    }
+
+    fn counts(&self, key: &str) -> bool {
+        key == self.key || (self.key == "open" && matches!(key, "enter" | "space"))
+    }
+
     fn arm_key(&mut self, now: Instant, key: &'static str, until_release: bool) {
         self.last_press = Some(now);
         self.key = key;
@@ -76,7 +85,7 @@ impl EnterRepeatGuard {
     }
 
     pub(super) fn released(&mut self, key: &str) {
-        if key != self.key {
+        if !self.counts(key) {
             return;
         }
         if self.until_release {
@@ -147,7 +156,7 @@ impl EnterRepeatGuard {
         let soon = within_quiet_gap(last, now);
         // shortcut: on X11 a key whose first repeat comes after the gap gets through; ask the
         // X server for its repeat state if someone meets that.
-        let repeat = key == self.key && (is_held || self.until_release || soon);
+        let repeat = self.counts(key) && (is_held || self.until_release || soon);
         self.last_press = repeat.then_some(now);
         if repeat {
             self.let_go = false;

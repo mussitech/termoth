@@ -12,7 +12,7 @@ use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
     AgentReport, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail, KeyEvent,
     MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, SpawnPaneRequest,
+    PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -290,16 +290,15 @@ impl DaemonState {
     }
 
     /// Asks no pane actor, so that a closing one holds up nothing.
-    fn agent_reports(&self) -> Vec<AgentReport> {
-        self.lock_panes()
-            .live
-            .iter()
-            .filter_map(|(&pane_id, handle)| {
-                handle
-                    .activity()
-                    .map(|activity| AgentReport { pane_id, activity })
-            })
-            .collect()
+    fn agent_states(&self) -> (Vec<AgentReport>, Vec<PaneWait>) {
+        let mut reports = Vec::new();
+        let mut waits = Vec::new();
+        for (&pane_id, handle) in &self.lock_panes().live {
+            let (activity, since_ms) = handle.turn_state();
+            reports.extend(activity.map(|activity| AgentReport { pane_id, activity }));
+            waits.extend(since_ms.map(|since_ms| PaneWait { pane_id, since_ms }));
+        }
+        (reports, waits)
     }
 
     fn list_pane_pids(&self) -> Vec<PanePidInfo> {
@@ -1057,8 +1056,12 @@ async fn dispatch_client_message(
             DispatchOutcome::Reply(DaemonMessage::PaneList { panes })
         }
         ClientMessage::ReadAgentReports => {
-            let reports = state.agent_reports();
+            let (reports, _) = state.agent_states();
             DispatchOutcome::Reply(DaemonMessage::AgentReports { reports })
+        }
+        ClientMessage::ReadAgentStates => {
+            let (reports, waits) = state.agent_states();
+            DispatchOutcome::Reply(DaemonMessage::AgentStates { reports, waits })
         }
         ClientMessage::ListPanePids => {
             let panes = state.list_pane_pids();

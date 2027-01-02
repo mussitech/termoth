@@ -10,6 +10,7 @@ use gpui::{
 use termoth_ui::{TermothTheme, mono_font, ui_font};
 
 use crate::chrome::about::render_about_tab;
+use crate::chrome::attention_rows::{AttentionCommand, AttentionModel, motion_row, notify_row};
 use crate::chrome::daemon_rows::{DaemonRowsModel, daemon_rows};
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
@@ -76,8 +77,8 @@ pub struct SettingsSheetModel {
     pub details_copied: bool,
     pub terminal_font: TerminalFontModel,
     pub new_terminals: NewTerminalsModel,
+    pub attention: AttentionModel,
     pub daemon_rows: DaemonRowsModel,
-    pub reduced_motion: bool,
     pub surface_mode: SurfaceMode,
     pub pending_asks_count: usize,
     pub hook_cmd_copied: bool,
@@ -101,7 +102,7 @@ pub struct SettingsSheetModel {
 pub struct SettingsSheetActions {
     pub on_dismiss: UiAction,
     pub on_select_section: UiCallback<SettingsSection>,
-    pub on_toggle_reduced_motion: UiAction,
+    pub on_attention: UiCallback<AttentionCommand>,
     pub on_font_command: UiCallback<FontCommand>,
     pub on_new_terminal_command: UiCallback<NewTerminalCommand>,
     pub on_daemon_settings_command: UiCallback<DaemonSettingsCommand>,
@@ -457,7 +458,8 @@ pub(crate) fn settings_row(
     settings_row_with_problem(theme, title, note, None)
 }
 
-/// A `problem` is drawn over the note, which keeps its room so that nothing below moves.
+/// A `problem` is drawn over the note, which keeps its room so that nothing below moves. It gets no
+/// room of its own, so its text must take no more lines than the note.
 pub(crate) fn settings_row_with_problem(
     theme: &TermothTheme,
     title: impl Into<SharedString>,
@@ -643,21 +645,6 @@ fn render_general_tab(
         ],
     );
 
-    let on_toggle_motion = Rc::clone(&actions.on_toggle_reduced_motion);
-    let motion_toggle = row_button(
-        theme,
-        "settings-toggle-reduced-motion",
-        if model.reduced_motion { "On" } else { "Off" },
-        model.reduced_motion,
-    )
-    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-        cx.stop_propagation();
-    })
-    .on_click(move |_, window, cx| {
-        cx.stop_propagation();
-        on_toggle_motion(window, cx);
-    });
-
     let on_toggle_updates = Rc::clone(&actions.on_toggle_update_checks);
     let updates_toggle = row_button(
         theme,
@@ -684,15 +671,8 @@ fn render_general_tab(
         theme,
         "SETTINGS",
         vec![
-            settings_row(
-                theme,
-                "Reduced Motion",
-                Some((
-                    "Disables smooth transitions and spring drawer motion".into(),
-                    theme.colors.apagado,
-                )),
-            )
-            .child(motion_toggle),
+            notify_row(theme, &model.attention, &actions.on_attention),
+            motion_row(theme, &model.attention, &actions.on_attention),
             settings_row_with_problem(
                 theme,
                 "Check for updates",
