@@ -2547,11 +2547,8 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
 #[tokio::test(flavor = "current_thread")]
 async fn a_broken_character_is_shown_as_altered_and_the_time_counts_from_the_start()
 -> Result<(), Box<dyn Error>> {
-    // With ten seconds gone a person had time to answer; with all but one, nobody did.
-    for (gone, cause) in [(10, Cause::Unanswered), (24, Cause::Failed)] {
-        broken_character_sent_after(Duration::from_secs(gone), cause).await?;
-    }
-    Ok(())
+    // With ten seconds gone a person still had time to answer.
+    broken_character_sent_after(Duration::from_secs(10), Cause::Unanswered).await
 }
 
 async fn broken_character_sent_after(

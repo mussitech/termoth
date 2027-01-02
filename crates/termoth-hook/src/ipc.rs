@@ -340,3 +340,61 @@ pub async fn emit_hook_event(
         };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use termoth_daemon::IpcListener;
+    use termoth_protocol::ApprovalRiskLevel;
+
+    use super::*;
+
+    /// A long wait with less than `MIN_ANSWER_TIME` left was never a person's to answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_wait_sent_with_its_time_used_up_is_not_unanswered() -> Result<(), Box<dyn Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("tmh-used-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let endpoint = IpcEndpoint::from_path(dir.join("s").join("h.sock"));
+        let listener = IpcListener::bind(endpoint.clone()).await?;
+        let daemon = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+                return Err("expected SubmitApproval frame".into());
+            };
+            let reply = DaemonMessage::ApprovalSubmissionOutcome {
+                approval_id: ApprovalId(1),
+                outcome: ApprovalOutcome::TimedOut,
+                reason: None,
+            };
+            write_framed(
+                &mut stream,
+                reply.default_lane(),
+                &Envelope::new(env.req_id, reply),
+            )
+            .await?;
+            let _ = read_framed::<_, ClientRequest>(&mut stream).await;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+        let request = SubmitApprovalRequest {
+            pane_id: None,
+            agent_kind: "agy".to_owned(),
+            hook_event: "PreToolUse".to_owned(),
+            summary: "Bash".to_owned(),
+            redacted_command: "true".to_owned(),
+            payload_sha256: [0; 32],
+            risk_level: ApprovalRiskLevel::Normal,
+            reason: String::new(),
+            timeout_ms: 25_000,
+        };
+        let deadline = Instant::now() + Duration::from_millis(1_900);
+
+        let result = submit_approval_on(None, &endpoint, request, None, None, deadline).await;
+
+        assert!(matches!(result, Err(HookIpcError::TimedOut)), "{result:?}");
+        daemon.await?.map_err(|err| format!("mock failed: {err}"))?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

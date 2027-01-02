@@ -271,16 +271,17 @@ async fn within<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     let (done, result) = tokio::sync::oneshot::channel();
+    // A main thread's usual size: the default for a spawned one is smaller than the work had there.
     std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             // Nobody waits for a result that comes too late.
             let _ = done.send(work());
         })
         .ok()?;
-    tokio::time::timeout_at(deadline.into(), result)
-        .await
-        .ok()?
-        .ok()
+    // The time left, not the instant: tokio's clock can differ from the one `deadline` was read on.
+    let left = deadline.saturating_duration_since(Instant::now());
+    tokio::time::timeout(left, result).await.ok()?.ok()
 }
 
 /// The answer for a payload that could not be sent to the daemon for `cause`. The event is the
