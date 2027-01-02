@@ -353,6 +353,16 @@ fn security_fail_closed_clipboard_kitty_medium_and_effect_budget_contract()
             if entries.iter().any(|entry| entry.data == b"secret")
     )));
     assert!(writable.feed(b"\x1b]52;c;?\x07")?.effects.is_empty());
+    // OSC 5522 is answered `DENIED`, so its text is not taken either.
+    let kitty_write = writable.feed(
+        b"\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\\x1b]5522;type=wdata\x1b\\",
+    )?;
+    assert!(
+        !kitty_write
+            .effects
+            .iter()
+            .any(|e| matches!(e, VtEffect::ClipboardWrite { .. }))
+    );
 
     // (b) Kitty graphics file medium (`t=f`) must be rejected fail-closed even for
     // an existing, valid 1x1 RGBA host file.
@@ -826,6 +836,37 @@ fn clear_keeps_the_cursor_line_and_leaves_a_full_screen_program_alone() -> Resul
     assert!(
         left.contains("prompt$") && !left.contains("old "),
         "{left:?}"
+    );
+
+    // A marked prompt stays whole, also one of two lines.
+    pane.feed(b"\r\nout\r\n\x1b]133;A\x07top line\r\nprompt2$ ")?;
+    assert!(pane.clear_screen_and_history()?);
+    let left = pane.format(&plain)?;
+    assert!(
+        left.contains("top line\nprompt2$") && !left.contains("out"),
+        "{left:?}"
+    );
+
+    // Under a scroll region only the history goes, and the region stays.
+    let mut pane = GhosttyPane::new(default_grid())?;
+    for line in 0..40 {
+        pane.feed(format!("old {line}\r\n").as_bytes())?;
+    }
+    pane.feed(b"\x1b[2;5r\x1b[3;4H")?;
+    let shown = |pane: &mut GhosttyPane| pane.format(&plain);
+    assert!(pane.clear_screen_and_history()?);
+    let left = shown(&mut pane)?;
+    assert!(
+        !left.contains("old 0") && left.contains("old 39"),
+        "{left:?}"
+    );
+    // The cursor is where it was, and the fifth row is still the region's last.
+    pane.feed(b"X\x1b[5;1H\nY")?;
+    let lines: Vec<String> = shown(&mut pane)?.lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines.get(4).map(|line| line.starts_with('Y')),
+        Some(true),
+        "{lines:?}"
     );
     Ok(())
 }

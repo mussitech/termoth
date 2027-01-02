@@ -31,8 +31,8 @@ use termoth_vt_sys::{
     GHOSTTY_MODE_BACKARROW_KEY_MODE, GHOSTTY_MODE_BRACKETED_PASTE, GHOSTTY_MODE_CURSOR_KEYS,
     GHOSTTY_MODE_FOCUS_EVENT, GHOSTTY_MODE_GRAPHEME_CLUSTER,
     GHOSTTY_MODE_IGNORE_KEYPAD_WITH_NUMLOCK, GHOSTTY_MODE_KEYPAD_KEYS,
-    GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, GHOSTTY_NO_VALUE,
-    GHOSTTY_OUT_OF_SPACE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT,
+    GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, GHOSTTY_MODE_ORIGIN, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
+    GHOSTTY_NO_VALUE, GHOSTTY_OUT_OF_SPACE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT,
     GHOSTTY_RENDER_STATE_DATA_COLORS, GHOSTTY_RENDER_STATE_DATA_COLS,
     GHOSTTY_RENDER_STATE_DATA_CURSOR, GHOSTTY_RENDER_STATE_DATA_DIRTY,
     GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, GHOSTTY_RENDER_STATE_DATA_ROWS,
@@ -57,15 +57,16 @@ use termoth_vt_sys::{
     GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL, GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE,
     GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING, GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED,
     GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
-    GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+    GHOSTTY_TERMINAL_DATA_COLS, GHOSTTY_TERMINAL_DATA_CURSOR_X, GHOSTTY_TERMINAL_DATA_CURSOR_Y,
     GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, GHOSTTY_TERMINAL_DATA_MEMORY_USAGE,
     GHOSTTY_TERMINAL_DATA_MODE, GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2,
-    GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
-    GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, GHOSTTY_TERMINAL_DATA_VT_GROUND,
-    GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
-    GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+    GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, GHOSTTY_TERMINAL_DATA_ROWS,
+    GHOSTTY_TERMINAL_DATA_SCROLLBAR, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,
+    GHOSTTY_TERMINAL_DATA_VT_GROUND, GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR,
+    GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
+    GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+    GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL,
+    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
     GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
@@ -985,31 +986,40 @@ impl GhosttyPane {
         self.effect_sink.allow_clipboard_write();
     }
 
-    /// Forgets the history and the screen above the cursor's line, as `Cmd+K` does in any
-    /// terminal. Nothing is sent to the program. `false`, and nothing changes, on the alternate
-    /// screen, whose program owns what is drawn, and while a sequence is half read.
+    /// Forgets the history and the screen above the cursor's line, or above the prompt that
+    /// waits for a command when the shell marks it, as `Cmd+K` does in any terminal. Under a
+    /// scroll region only the history goes: the program placed what is on screen. Nothing is sent
+    /// to the program. `false`, and nothing changes, on the alternate screen, whose program owns
+    /// what is drawn, and while a sequence is half read.
     ///
-    /// shortcut: of a line wrapped over several rows only the cursor's stays; keep them all if
-    /// that is missed.
+    /// shortcut: without a marked prompt, of a line wrapped over several rows only the cursor's
+    /// stays; keep them all if that is missed.
     pub fn clear_screen_and_history(&mut self) -> Result<bool, VtError> {
         if self.alt_screen_active()?
             || !self.query_bool_data(GHOSTTY_TERMINAL_DATA_VT_GROUND, "terminal_get(VT_GROUND)")?
         {
             return Ok(false);
         }
-        let mut row: u16 = 0;
-        // SAFETY: `row` matches the output type of `GHOSTTY_TERMINAL_DATA_CURSOR_Y`.
-        let res = unsafe {
-            ghostty_terminal_get(
-                self.terminal.0,
-                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
-                (&raw mut row).cast::<c_void>(),
-            )
-        };
-        check_result(res, "terminal_get(CURSOR_Y)")?;
-        if row > 0 {
-            // Scroll up, then follow the line: no saved cursor or mode is touched.
-            self.write(format!("\x1b[{row}S\x1b[{row}A").as_bytes());
+        let rows = self.query_u16_data(GHOSTTY_TERMINAL_DATA_ROWS, "terminal_get(ROWS)")?;
+        if self.scroll_region()? == (0, rows.saturating_sub(1)) {
+            let row =
+                self.query_u16_data(GHOSTTY_TERMINAL_DATA_CURSOR_Y, "terminal_get(CURSOR_Y)")?;
+            let above_screen = self
+                .scroll_position()?
+                .total_rows
+                .saturating_sub(u32::from(rows));
+            // A prompt that began in the history keeps only what is on screen of it.
+            let keep_from = self
+                .effect_sink
+                .prompt_marks()
+                .waiting_prompt_row()
+                .map(|prompt| prompt.saturating_sub(above_screen))
+                .and_then(|prompt| u16::try_from(prompt).ok())
+                .map_or(row, |prompt| prompt.min(row));
+            if keep_from > 0 {
+                // Scroll up, then follow the line: no saved cursor or mode is touched.
+                self.write(format!("\x1b[{keep_from}S\x1b[{keep_from}A").as_bytes());
+            }
         }
         self.write(b"\x1b[3J");
         let _ = self.effect_sink.drain_effects();
@@ -1017,6 +1027,66 @@ impl GhosttyPane {
         self.search = None;
         self.scroll_to_bottom()?;
         Ok(true)
+    }
+
+    /// The first and last screen rows of the scroll region, found by moving the cursor to both
+    /// ends of it and back.
+    fn scroll_region(&mut self) -> Result<(u16, u16), VtError> {
+        const CURSOR_Y: &str = "terminal_get(CURSOR_Y)";
+        let origin = self.query_mode(GHOSTTY_MODE_ORIGIN)?;
+        let col = self.query_u16_data(GHOSTTY_TERMINAL_DATA_CURSOR_X, "terminal_get(CURSOR_X)")?;
+        let row = self.query_u16_data(GHOSTTY_TERMINAL_DATA_CURSOR_Y, CURSOR_Y)?;
+        self.write(b"\x1b[?6h\x1b[H");
+        let top = self.query_u16_data(GHOSTTY_TERMINAL_DATA_CURSOR_Y, CURSOR_Y)?;
+        self.write(b"\x1b[65535B");
+        let bottom = self.query_u16_data(GHOSTTY_TERMINAL_DATA_CURSOR_Y, CURSOR_Y)?;
+        let back_to = if origin {
+            row.saturating_sub(top)
+        } else {
+            self.write(b"\x1b[?6l");
+            row
+        };
+        self.write(format!("\x1b[{};{}H", u32::from(back_to) + 1, u32::from(col) + 1).as_bytes());
+        Ok((top, bottom))
+    }
+
+    /// The history and the screen as text, wrapped lines joined: at most the newest `max_bytes`,
+    /// and whether older text was left out.
+    pub fn all_text(&mut self, max_bytes: usize) -> Result<(String, bool), VtError> {
+        let mut text = self.format(&FormatOpts {
+            unwrap: true,
+            trim: true,
+            ..FormatOpts::default()
+        })?;
+        let Some(excess) = text
+            .len()
+            .checked_sub(max_bytes)
+            .filter(|excess| *excess > 0)
+        else {
+            return Ok((text, false));
+        };
+        let mut from = (excess..text.len())
+            .find(|at| text.is_char_boundary(*at))
+            .unwrap_or(text.len());
+        // From a whole line, when one starts within what stays.
+        if let Some(line) = text.get(from..).and_then(|rest| rest.find('\n')) {
+            from += line + 1;
+        }
+        Ok((text.split_off(from), true))
+    }
+
+    fn query_u16_data(
+        &self,
+        key: termoth_vt_sys::GhosttyTerminalData,
+        context: &'static str,
+    ) -> Result<u16, VtError> {
+        let mut value: u16 = 0;
+        // SAFETY: Caller supplies a `u16` `GhosttyTerminalData` key.
+        let res = unsafe {
+            ghostty_terminal_get(self.terminal.0, key, (&raw mut value).cast::<c_void>())
+        };
+        check_result(res, context)?;
+        Ok(value)
     }
 
     /// Writes `bytes`, and turns mouse tracking off where the shell's prompt returns with it still

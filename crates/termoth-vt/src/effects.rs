@@ -75,6 +75,8 @@ pub(crate) struct EffectSink {
     render_hold: bool,
     kitty_reset_pending: bool,
     allow_clipboard_write: bool,
+    /// Writes to the program queued so far.
+    pty_writes: u64,
 }
 
 impl EffectSink {
@@ -92,10 +94,14 @@ impl EffectSink {
             render_hold: false,
             kitty_reset_pending: false,
             allow_clipboard_write: false,
+            pty_writes: 0,
         }
     }
 
     fn push_effect(&mut self, effect: VtEffect) {
+        if matches!(effect, VtEffect::WritePty(_)) {
+            self.pty_writes = self.pty_writes.wrapping_add(1);
+        }
         let item_bytes = effect_approx_bytes(&effect);
         if item_bytes > MAX_QUEUE_BYTES {
             self.dropped_effects = self.dropped_effects.saturating_add(1);
@@ -981,7 +987,7 @@ unsafe extern "C" fn on_clipboard_write(
             unsafe { (*userdata.cast::<EffectSink>()).allow_clipboard_write }
         };
 
-        if allow_write {
+        let write_effect = if allow_write {
             let location = match req.location {
                 GHOSTTY_CLIPBOARD_LOCATION_STANDARD => ClipboardLocation::Standard,
                 GHOSTTY_CLIPBOARD_LOCATION_SELECTION => ClipboardLocation::Selection,
@@ -1019,21 +1025,23 @@ unsafe extern "C" fn on_clipboard_write(
                 }
             }
 
-            if within_budget {
-                let name = ghostty_string_to_bounded(req.name, MAX_EFFECT_STRING_BYTES);
-                // SAFETY: `userdata` points to `EffectSink`; borrow drops strictly before `reply_fn`.
-                unsafe {
-                    with_sink_mut(userdata, |sink| {
-                        sink.push_effect(VtEffect::ClipboardWrite {
-                            location,
-                            entries,
-                            name,
-                            granted: req.granted,
-                        });
-                    });
-                }
-            }
-        }
+            within_budget.then(|| VtEffect::ClipboardWrite {
+                location,
+                entries,
+                name: ghostty_string_to_bounded(req.name, MAX_EFFECT_STRING_BYTES),
+                granted: req.granted,
+            })
+        } else {
+            None
+        };
+
+        // SAFETY: Short-lived reads of the counter; no borrow outlives them.
+        let pty_writes = || {
+            let mut count = 0;
+            unsafe { with_sink_mut(userdata, |sink| count = sink.pty_writes) };
+            count
+        };
+        let before = pty_writes();
 
         // Reply strictly AFTER any `EffectSink` borrow has ended, because `reply_fn`
         // may synchronously re-enter `on_write_pty` to transmit OSC 5522 status.
@@ -1044,6 +1052,15 @@ unsafe extern "C" fn on_clipboard_write(
             // SAFETY: `write` is valid during this callback, `reply` is properly sized,
             // and no Rust reference to `EffectSink` is active.
             unsafe { reply_fn(write, &raw const reply) };
+        }
+
+        // A protocol that hears the answer (OSC 5522) was just told `DENIED`: its text is not
+        // taken. OSC 52 hears nothing.
+        if let Some(effect) = write_effect
+            && pty_writes() == before
+        {
+            // SAFETY: the reply has returned, so no other reference to the sink exists.
+            unsafe { with_sink_mut(userdata, |sink| sink.push_effect(effect)) };
         }
     });
 }
