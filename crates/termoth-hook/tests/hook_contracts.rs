@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use termoth_daemon::{
@@ -13,10 +14,10 @@ use termoth_daemon::{
     read_framed, write_framed,
 };
 use termoth_hook::{
-    FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookPayloadError,
-    HookRunOptions, MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook,
-    compute_payload_sha256, execute_hook_bytes, hook_answer, prepare_hook_action,
-    read_bounded_stdin,
+    Cause, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookRunOptions,
+    MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, answer_for, compute_payload_sha256,
+    execute_hook_bytes, hook_answer, prepare_hook_action, read_bounded_stdin, run_hook_bytes,
+    run_hook_bytes_from,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, ClientRequest,
@@ -151,6 +152,9 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         "expected --version output to identify termoth-hook"
     );
 
+    // Every failure below is told to Claude as a question, and blocks Codex.
+    let failed = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Termoth failed before this request could be answered there"}}"#;
+
     // 2. A daemon that takes the ask and goes away -> Claude is told to ask the person itself.
     // Unlike the missing daemon above, which decides nothing.
     let held =
@@ -177,14 +181,14 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 5_000,
             endpoint: Some(endpoint),
         };
-        assert_eq!(execute_hook_bytes(held, &opts).await, ask);
+        assert_eq!(execute_hook_bytes(held, &opts).await, failed);
         server_task
             .await
             .map_err(|err| format!("disconnect mock join failed: {err}"))?
             .map_err(|err| format!("disconnect mock failed: {err}"))?;
     }
 
-    // 3. Daemon returns `DaemonMessage::Error { code: "approval_broker_unavailable", .. }` -> `{}`.
+    // 3. Daemon returns `DaemonMessage::Error { code: "approval_broker_unavailable", .. }` -> ask.
     {
         let endpoint = IpcEndpoint::from_path(tmp.path().join("e").join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
@@ -215,17 +219,14 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 5_000,
             endpoint: Some(endpoint),
         };
-        assert_eq!(
-            execute_hook_bytes(payload, &opts).await,
-            FAIL_CLOSED_PASSTHROUGH_JSON
-        );
+        assert_eq!(execute_hook_bytes(held, &opts).await, failed);
         server_task
             .await
             .map_err(|err| format!("error mock join failed: {err}"))?
             .map_err(|err| format!("error mock failed: {err}"))?;
     }
 
-    // 4. Mismatched `req_id` claiming Approved MUST be rejected fail-closed (`{}`).
+    // 4. Mismatched `req_id` claiming Approved MUST be rejected as a failure.
     {
         let endpoint = IpcEndpoint::from_path(tmp.path().join("m").join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
@@ -256,10 +257,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 5_000,
             endpoint: Some(endpoint),
         };
-        assert_eq!(
-            execute_hook_bytes(payload, &opts).await,
-            FAIL_CLOSED_PASSTHROUGH_JSON
-        );
+        assert_eq!(execute_hook_bytes(held, &opts).await, failed);
         server_task
             .await
             .map_err(|err| format!("mismatch mock join failed: {err}"))?
@@ -274,6 +272,10 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
         let server_task = tokio::spawn(async move {
             let mut stream = listener.accept().await?;
             let _ = read_framed::<_, ClientRequest>(&mut stream).await?;
+            // The ask arrived: let the hook's time run out without waiting for it.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(120)).await;
+            tokio::time::resume();
             let _ = release_rx.await;
             drop(stream);
             Ok::<(), Box<dyn Error + Send + Sync>>(())
@@ -283,7 +285,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             agent: HookAgent::Claude,
             event_override: None,
             pane_id: Some(PaneId(5)),
-            timeout_ms: 500,
+            timeout_ms: 60_000,
             endpoint: Some(endpoint),
         };
         assert_eq!(execute_hook_bytes(held, &opts).await, ask);
@@ -294,32 +296,43 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             .map_err(|err| format!("timeout mock failed: {err}"))?;
     }
 
-    // 6. Oversized stdin (> 1 MiB) fails closed without panic or OOM, and malformed JSON -> `{}`.
-    let oversized = vec![b'a'; MAX_HOOK_STDIN_BYTES + 1];
-    assert!(matches!(
-        read_bounded_stdin(oversized.as_slice(), MAX_HOOK_STDIN_BYTES),
-        Err(HookPayloadError::StdinTooLarge {
-            max_bytes: MAX_HOOK_STDIN_BYTES
-        })
-    ));
+    // 6. A payload that cannot be sent: nothing is decided with no daemon, and with one Claude
+    // asks and Codex blocks. An informational event stays `{}`.
+    let oversized = vec![b'a'; MAX_HOOK_STDIN_BYTES + 9];
     assert_eq!(
-        execute_hook_bytes(&oversized, &missing_opts).await,
-        FAIL_CLOSED_PASSTHROUGH_JSON
+        read_bounded_stdin(oversized.as_slice(), MAX_HOOK_STDIN_BYTES)?.len(),
+        MAX_HOOK_STDIN_BYTES + 1
     );
-    assert_eq!(
-        execute_hook_bytes(b"not-valid-json", &missing_opts).await,
-        FAIL_CLOSED_PASSTHROUGH_JSON
+    let deep = format!(
+        r#"{{"hook_event_name":"PreToolUse","tool_input":{}"#,
+        "[".repeat(200)
     );
-    assert_eq!(
-        execute_hook_bytes(b"[1, 2, 3]", &missing_opts).await,
-        FAIL_CLOSED_PASSTHROUGH_JSON
-    );
-    assert_eq!(
-        execute_hook_bytes(&[0xFF, 0xFE, 0x80, 0x81], &missing_opts).await,
-        FAIL_CLOSED_PASSTHROUGH_JSON
-    );
+    let post_tool = br#"{"hook_event_name":"PostToolUse","tool_input":"#;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("o").join("h.sock"));
+    let _listener = IpcListener::bind(endpoint.clone()).await?;
+    for (raw, cause) in [
+        (oversized.as_slice(), Some(Cause::TooLarge)),
+        (deep.as_bytes(), Some(Cause::Unreadable)),
+        (b"not-valid-json".as_slice(), Some(Cause::Unreadable)),
+        (b"[1, 2, 3]".as_slice(), Some(Cause::Unreadable)),
+        (&[0xFF, 0xFE, 0x80, 0x81], Some(Cause::Unreadable)),
+        (post_tool.as_slice(), None),
+    ] {
+        assert_eq!(
+            execute_hook_bytes(raw, &missing_opts).await,
+            FAIL_CLOSED_PASSTHROUGH_JSON
+        );
+        for agent in [HookAgent::Claude, HookAgent::Codex] {
+            let mut opts = HookRunOptions::new(agent);
+            opts.endpoint = Some(endpoint.clone());
+            let expected = cause.map_or_else(HookAnswer::passthrough, |cause| {
+                answer_for(agent, &HookEventKind::PreToolUse, cause)
+            });
+            assert_eq!(run_hook_bytes(raw, &opts).await, expected, "{agent:?}");
+        }
+    }
 
-    // 7. Unsolicited `req_id == 0` broadcast flood past MAX_UNSOLICITED_FRAMES fails closed (`{}`)
+    // 7. Unsolicited `req_id == 0` broadcast flood past MAX_UNSOLICITED_FRAMES is a failure
     // even if an Approved reply is queued afterwards.
     {
         let endpoint = IpcEndpoint::from_path(tmp.path().join("u").join("h.sock"));
@@ -372,10 +385,7 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             timeout_ms: 5_000,
             endpoint: Some(endpoint),
         };
-        assert_eq!(
-            execute_hook_bytes(payload, &opts).await,
-            FAIL_CLOSED_PASSTHROUGH_JSON
-        );
+        assert_eq!(execute_hook_bytes(held, &opts).await, failed);
         server_task
             .await
             .map_err(|err| format!("flood mock join failed: {err}"))?
@@ -2461,59 +2471,140 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_broken_character_is_shown_as_altered_and_the_time_counts_from_the_start()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("lt")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("s").join("h.sock"));
+    let listener = IpcListener::bind(endpoint.clone()).await?;
+    let payload = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo \ud800 \ud83d\ude00 \\ud800"}}"#;
+    let server_task = tokio::spawn(async move {
+        let mut stream = listener.accept().await?;
+        let Some((_lane, env)) = read_framed::<_, ClientRequest>(&mut stream).await? else {
+            return Err("expected SubmitApproval frame".into());
+        };
+        let ClientMessage::SubmitApproval(req) = env.payload.message else {
+            return Err("expected ClientMessage::SubmitApproval".into());
+        };
+        assert_eq!(req.payload_sha256, compute_payload_sha256(payload));
+        assert_eq!(req.risk_level, ApprovalRiskLevel::Elevated);
+        assert_eq!(
+            req.redacted_command,
+            "[not shown: altered text: broken characters replaced]\necho \u{fffd} \u{1f600} \\ud800"
+        );
+        assert!(env.payload.exact.is_none(), "altered text is never exact");
+        assert!(req.timeout_ms <= 15_000, "{}", req.timeout_ms);
+        let reply = DaemonMessage::ApprovalSubmissionOutcome {
+            approval_id: ApprovalId(1),
+            outcome: ApprovalOutcome::TimedOut,
+            reason: None,
+        };
+        write_framed(
+            &mut stream,
+            reply.default_lane(),
+            &Envelope::new(env.req_id, reply),
+        )
+        .await?;
+        let _ = read_framed::<_, ClientRequest>(&mut stream).await;
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+
+    let mut opts = HookRunOptions::new(HookAgent::Agy);
+    opts.endpoint = Some(endpoint);
+    let started = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .ok_or("clock too young")?;
+    assert_eq!(
+        run_hook_bytes_from(payload, &opts, started, Duration::ZERO).await,
+        answer_for(
+            HookAgent::Agy,
+            &HookEventKind::PreToolUse,
+            Cause::Unanswered
+        )
+    );
+    server_task
+        .await
+        .map_err(|err| format!("mock join failed: {err}"))?
+        .map_err(|err| format!("mock failed: {err}"))?;
+    Ok(())
+}
+
 #[test]
 fn every_agent_gets_the_answer_it_reads() -> Result<(), Box<dyn Error>> {
-    use ApprovalOutcome::{Approved, Denied, Superseded, TimedOut};
+    use ApprovalOutcome::{Denied, Superseded};
+    use Cause::{Approved, Failed, TooLarge, Unanswered, Unreadable};
     use HookAgent::{Agy, Claude, Codex, Generic};
     use HookEventKind::{PermissionRequest, PostToolUse, PreToolUse};
 
+    // The stdout of each form, `<why>` standing for the reason.
     const NONE: &str = "{}";
     const PERMISSION_ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
-    const PERMISSION_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no"}}}"#;
+    const PERMISSION_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"<why>"}}}"#;
     const TOOL_ALLOW: &str =
         r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
-    const TOOL_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no"}}"#;
-    const TOOL_ASK: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"No answer in Termoth"}}"#;
+    const TOOL_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<why>"}}"#;
+    const TOOL_ASK: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"<why>"}}"#;
     const ALLOW: &str = r#"{"decision":"allow"}"#;
-    const DENY: &str = r#"{"decision":"deny","reason":"no"}"#;
-    const FORCE_ASK: &str = r#"{"decision":"force_ask","reason":"No answer in Termoth"}"#;
+    const DENY: &str = r#"{"decision":"deny","reason":"<why>"}"#;
+    const FORCE_ASK: &str = r#"{"decision":"force_ask","reason":"<why>"}"#;
 
-    // Agent, event, outcome, stdout, and whether it also exits 2 with the reason on stderr.
+    // Agent, event, and the forms for: approved, denied, unanswered, and an ask that was hidden by
+    // its content or by a failure.
     let table = [
-        (Claude, PermissionRequest, Approved, PERMISSION_ALLOW, false),
-        (Claude, PermissionRequest, Denied, PERMISSION_DENY, false),
-        (Claude, PermissionRequest, TimedOut, NONE, false),
-        (Claude, PreToolUse, Approved, TOOL_ALLOW, false),
-        (Claude, PreToolUse, Denied, TOOL_DENY, true),
-        (Claude, PreToolUse, TimedOut, TOOL_ASK, false),
-        (Codex, PermissionRequest, Approved, PERMISSION_ALLOW, false),
-        (Codex, PermissionRequest, Denied, PERMISSION_DENY, true),
-        (Codex, PermissionRequest, TimedOut, NONE, false),
-        (Codex, PreToolUse, Approved, NONE, false),
-        (Codex, PreToolUse, Denied, TOOL_DENY, true),
-        (Codex, PreToolUse, TimedOut, NONE, false),
-        (Agy, PreToolUse, Approved, ALLOW, false),
-        (Agy, PreToolUse, Denied, DENY, false),
-        (Agy, PreToolUse, TimedOut, FORCE_ASK, false),
-        (Agy, PermissionRequest, Approved, ALLOW, false),
-        (Agy, PermissionRequest, Denied, DENY, false),
-        (Agy, PermissionRequest, TimedOut, FORCE_ASK, false),
-        (Generic, PermissionRequest, Approved, ALLOW, false),
-        (Generic, PermissionRequest, Denied, DENY, true),
-        (Generic, PermissionRequest, TimedOut, NONE, false),
-        (Generic, PreToolUse, Approved, ALLOW, false),
-        (Generic, PreToolUse, Denied, DENY, true),
-        (Generic, PreToolUse, TimedOut, NONE, false),
+        (
+            Claude,
+            PermissionRequest,
+            [PERMISSION_ALLOW, PERMISSION_DENY, NONE, NONE],
+        ),
+        (
+            Claude,
+            PreToolUse,
+            [TOOL_ALLOW, TOOL_DENY, TOOL_ASK, TOOL_ASK],
+        ),
+        (
+            Codex,
+            PermissionRequest,
+            [PERMISSION_ALLOW, PERMISSION_DENY, NONE, PERMISSION_DENY],
+        ),
+        (Codex, PreToolUse, [NONE, TOOL_DENY, NONE, TOOL_DENY]),
+        (Agy, PermissionRequest, [ALLOW, DENY, FORCE_ASK, FORCE_ASK]),
+        (Agy, PreToolUse, [ALLOW, DENY, FORCE_ASK, FORCE_ASK]),
+        (Generic, PermissionRequest, [ALLOW, DENY, NONE, DENY]),
+        (Generic, PreToolUse, [ALLOW, DENY, NONE, DENY]),
     ];
-    for (agent, event, outcome, stdout, blocks) in table {
-        let row = format!("{agent:?} {event:?} {outcome:?}");
-        let answer = hook_answer(agent, &event, outcome, Some("no"));
-        assert_eq!(answer.stdout, stdout, "{row}");
-        assert_eq!(
-            answer.block_reason.as_deref(),
-            blocks.then_some("no"),
-            "{row}"
-        );
+    for (agent, event, [approved, denied, unanswered, hidden]) in table {
+        for (cause, form) in [
+            (Approved, approved),
+            (Cause::Denied("no"), denied),
+            (Unanswered, unanswered),
+            (Unreadable, hidden),
+            (TooLarge, hidden),
+            (Failed, hidden),
+        ] {
+            let row = format!("{agent:?} {event:?} {cause:?}");
+            let answer = answer_for(agent, &event, cause);
+            let value: serde_json::Value = serde_json::from_str(&answer.stdout)?;
+            let reason = [
+                &value["reason"],
+                &value["hookSpecificOutput"]["permissionDecisionReason"],
+                &value["hookSpecificOutput"]["decision"]["message"],
+            ]
+            .into_iter()
+            .find_map(serde_json::Value::as_str);
+            let expected = reason.map_or_else(|| form.to_owned(), |r| form.replace("<why>", r));
+            let expected = serde_json::from_str::<serde_json::Value>(&expected)?;
+            assert_eq!(value, expected, "{row}");
+            // A denial and a block exit 2 where the agent reads that, with the same reason.
+            let exits = matches!((agent, &event), (Claude, PreToolUse) | (Codex | Generic, _))
+                && (form == DENY || form == TOOL_DENY || form == PERMISSION_DENY);
+            assert_eq!(answer.block_reason.is_some(), exits, "{row}");
+            if exits {
+                assert_eq!(answer.block_reason.as_deref(), reason, "{row}");
+            }
+            if form != NONE && cause != Approved {
+                assert!(reason.is_some_and(|r| !r.is_empty()), "{row}");
+            }
+        }
     }
 
     // Without `--timeout-ms` the wait ends before the agent stops the hook.
@@ -2526,7 +2617,7 @@ fn every_agent_gets_the_answer_it_reads() -> Result<(), Box<dyn Error>> {
         for (event, outcome) in [
             (PermissionRequest, Superseded),
             (PreToolUse, Superseded),
-            (PostToolUse, Approved),
+            (PostToolUse, Denied),
         ] {
             let answer = hook_answer(agent, &event, outcome, Some("ignored"));
             assert_eq!(

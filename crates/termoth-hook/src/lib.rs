@@ -5,11 +5,11 @@
 //! Architecture invariants:
 //! - **Zero TCP ports**: Communicates strictly over `termoth-daemon`'s owner-only Unix domain
 //!   socket (`0600` in `0700` dir) or Windows named pipe (protected current-user-SID DACL).
-//! - **Never auto-approve**: Any transport outage, security validation failure,
-//!   oversized/malformed stdin payload, daemon `Error` or `Superseded` returns `{}` so the
-//!   invoking agent CLI applies its own permission rules. An ask Termoth held and nobody answered,
-//!   in time or before the daemon went away, tells the agent to ask the person, where it has such
-//!   an answer.
+//! - **Never auto-approve**: only a person's approval in Termoth is told as one.
+//! - **A held ask does not become "no decision"**: what the content or a failure of Termoth kept
+//!   from the person goes back to them, or is blocked where the agent has no such answer. `{}` is
+//!   for no daemon, events that are not asks, an ask answered in the agent's own question, and a
+//!   wrong command line: see [`answer_for`].
 //! - **A denial denies**: each agent gets the format it reads, see [`decision`].
 //! - **Redaction-first & CAS SHA-256**: Computes `payload_sha256` on the raw stdin bytes BEFORE
 //!   redaction so compare-and-swap binds the exact underlying payload, then redacts all text
@@ -20,15 +20,15 @@ mod exact;
 pub mod ipc;
 pub mod payload;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
-use termoth_protocol::{ApprovalOutcome, MAX_APPROVAL_TIMEOUT_MS, PaneId};
+use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
 pub use decision::{
-    FAIL_CLOSED_PASSTHROUGH_JSON, HookAnswer, MAX_DECISION_REASON_BYTES, hook_answer,
-    hook_answer_with_redactor,
+    Cause, FAIL_CLOSED_PASSTHROUGH_JSON, HookAnswer, MAX_DECISION_REASON_BYTES, answer_for,
+    hook_answer, hook_answer_with_redactor,
 };
 pub use ipc::{
     ApprovalSubmissionResult, HookIpcError, MAX_UNSOLICITED_FRAMES, emit_hook_event,
@@ -90,34 +90,32 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
     run_hook_bytes(raw_stdin, options).await.stdout
 }
 
-/// Runs the full fail-closed hook pipeline on raw stdin bytes and returns the agent's answer.
+/// Runs the full hook pipeline on raw stdin bytes and returns the agent's answer.
 ///
-/// Never panics and never returns an approval decision on error: every failure path resolves to
-/// [`HookAnswer::passthrough`].
+/// Never panics and never approves on an error: see [`answer_for`] for what each failure says.
 pub async fn run_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> HookAnswer {
-    run_hook_bytes_after(raw_stdin, options, Duration::ZERO).await
+    run_hook_bytes_from(raw_stdin, options, Instant::now(), Duration::ZERO).await
 }
 
-/// [`run_hook_bytes`] for a caller that already `spent` time waiting on the daemon, which comes
-/// out of the time an informational event may take.
-pub async fn run_hook_bytes_after(
+/// [`run_hook_bytes`] for a process that `started` earlier. The time to answer an ask counts from
+/// there, as the agent counts it; `pane_check`, the time already spent waiting on the daemon,
+/// comes out of the time an informational event may take.
+pub async fn run_hook_bytes_from(
     raw_stdin: &[u8],
     options: &HookRunOptions,
-    spent: Duration,
+    started: Instant,
+    pane_check: Duration,
 ) -> HookAnswer {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
-        tracing::debug!(
-            max_bytes = MAX_HOOK_STDIN_BYTES,
-            "rejecting oversized hook stdin payload fail-closed"
-        );
-        return HookAnswer::passthrough();
+        tracing::debug!(max_bytes = MAX_HOOK_STDIN_BYTES, "oversized hook payload");
+        return unsent_answer(raw_stdin, options, Cause::TooLarge).await;
     }
 
     let (redactor, classifier) = match (Redactor::new(), RiskClassifier::new()) {
         (Ok(r), Ok(c)) => (r, c),
         _ => {
-            tracing::debug!("failed to initialize redactor/classifier; falling back fail-closed");
-            return HookAnswer::passthrough();
+            tracing::debug!("failed to initialize redactor/classifier");
+            return unsent_answer(raw_stdin, options, Cause::Failed).await;
         }
     };
 
@@ -132,31 +130,24 @@ pub async fn run_hook_bytes_after(
     ) {
         Ok(action) => action,
         Err(err) => {
-            tracing::debug!(error = %err, "hook payload preparation failed; falling back fail-closed");
-            return HookAnswer::passthrough();
+            tracing::debug!(error = %err, "hook payload preparation failed");
+            let cause = match err {
+                HookPayloadError::InvalidJson | HookPayloadError::NotJsonObject => {
+                    Cause::Unreadable
+                }
+                HookPayloadError::StdinTooLarge { .. } => Cause::TooLarge,
+                HookPayloadError::StdinIo(_) | HookPayloadError::Redact(_) => Cause::Failed,
+            };
+            return unsent_answer(raw_stdin, options, cause).await;
         }
-    };
-
-    let endpoint = match &options.endpoint {
-        Some(ep) => ep.clone(),
-        None => match default_ipc_endpoint() {
-            Ok(ep) => ep,
-            Err(err) => {
-                tracing::debug!(
-                    error = %err,
-                    "failed to resolve default IPC endpoint; falling back fail-closed"
-                );
-                return HookAnswer::passthrough();
-            }
-        },
     };
 
     match prepared {
         PreparedHook::Informational { notice, .. } => {
-            if let Some(notice) = notice {
+            if let (Some(notice), Some(endpoint)) = (notice, endpoint_of(options)) {
                 let timeout =
                     Duration::from_millis(options.timeout_ms.clamp(1, MAX_APPROVAL_TIMEOUT_MS))
-                        .min(ipc::MAX_INFO_HOOK_TIMEOUT.saturating_sub(spent));
+                        .min(ipc::MAX_INFO_HOOK_TIMEOUT.saturating_sub(pane_check));
                 if let Err(err) = emit_hook_event(&endpoint, notice, Some(detail), timeout).await {
                     tracing::debug!(
                         error = %err,
@@ -169,33 +160,69 @@ pub async fn run_hook_bytes_after(
         PreparedHook::Approval {
             agent,
             event,
-            request,
-        } => match submit_approval(
-            &endpoint,
-            request,
-            Some(detail),
-            exact::exact_command(raw_stdin),
-        )
-        .await
-        {
-            Ok(result) => hook_answer_with_redactor(
-                agent,
-                &event,
-                result.outcome,
-                result.reason.as_deref(),
-                &redactor,
-            ),
-            Err(HookIpcError::Unanswered) => {
-                tracing::debug!("the held ask got no answer");
-                hook_answer_with_redactor(agent, &event, ApprovalOutcome::TimedOut, None, &redactor)
+            mut request,
+        } => {
+            let left = Duration::from_millis(request.timeout_ms).saturating_sub(started.elapsed());
+            request.timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+            let Some(endpoint) = endpoint_of(options) else {
+                return answer_for(agent, &event, Cause::Failed);
+            };
+            // Nothing left to show it in: the time went before it could be sent.
+            if request.timeout_ms == 0 {
+                return unsent_answer(raw_stdin, options, Cause::Failed).await;
             }
-            Err(err) => {
-                tracing::debug!(
-                    error = %err,
-                    "approval IPC exchange failed; falling back fail-closed"
-                );
-                HookAnswer::passthrough()
+            let exact = exact::exact_command(raw_stdin);
+            match submit_approval(&endpoint, request, Some(detail), exact).await {
+                Ok(result) => hook_answer_with_redactor(
+                    agent,
+                    &event,
+                    result.outcome,
+                    result.reason.as_deref(),
+                    &redactor,
+                ),
+                Err(err) => {
+                    tracing::debug!(error = %err, "approval IPC exchange got no outcome");
+                    let cause = match err {
+                        HookIpcError::NoDaemon => Cause::Nothing,
+                        HookIpcError::Unanswered => Cause::Unanswered,
+                        _ => Cause::Failed,
+                    };
+                    answer_for(agent, &event, cause)
+                }
             }
-        },
+        }
+    }
+}
+
+/// The answer for a payload that could not be sent to the daemon for `cause`. The event is the
+/// override, else the one its bytes name, else taken to be a `PreToolUse`. With no daemon running
+/// there is nothing Termoth holds, so nothing is decided.
+pub async fn unsent_answer(
+    raw_stdin: &[u8],
+    options: &HookRunOptions,
+    cause: Cause<'_>,
+) -> HookAnswer {
+    let event = options
+        .event_override
+        .clone()
+        .or_else(|| payload::sniff_event(raw_stdin))
+        .unwrap_or(HookEventKind::PreToolUse);
+    if !event.requires_approval() {
+        return HookAnswer::passthrough();
+    }
+    if let Some(endpoint) = endpoint_of(options)
+        && ipc::daemon_absent(&endpoint).await
+    {
+        return HookAnswer::passthrough();
+    }
+    answer_for(options.agent, &event, cause)
+}
+
+fn endpoint_of(options: &HookRunOptions) -> Option<IpcEndpoint> {
+    match &options.endpoint {
+        Some(endpoint) => Some(endpoint.clone()),
+        None => default_ipc_endpoint()
+            .map_err(|err| tracing::debug!(error = %err, "no default IPC endpoint"))
+            .ok(),
     }
 }

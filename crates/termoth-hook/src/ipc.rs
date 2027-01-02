@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use termoth_daemon::{DaemonError, IpcEndpoint, connect_endpoint, read_framed, write_framed};
@@ -38,8 +39,9 @@ impl fmt::Debug for ApprovalSubmissionResult {
 
 /// Errors encountered while exchanging framed messages with `termothd` over owner-only local IPC.
 ///
-/// The hook runner converts every variant but [`HookIpcError::Unanswered`] to `{}` (fail-closed
-/// passthrough).
+/// For an ask, [`HookIpcError::NoDaemon`] decides nothing, [`HookIpcError::Unanswered`] is the
+/// ordinary timeout and every other variant is a failure, never answered with `{}` where the agent
+/// can be told otherwise: see [`crate::answer_for`].
 #[derive(Debug, thiserror::Error)]
 pub enum HookIpcError {
     #[error("local IPC transport error: {0}")]
@@ -48,10 +50,12 @@ pub enum HookIpcError {
     Disconnected,
     #[error("approval exchange timed out")]
     TimedOut,
-    /// The ask was sent and nobody can answer it any more: the time ran out, or the daemon went
-    /// away. A daemon that could not be reached is not this.
+    /// The ask was sent and the time to answer it ran out.
     #[error("the submitted approval got no answer")]
     Unanswered,
+    /// Nothing listens at the endpoint: the daemon is not running, or Termoth is not installed.
+    #[error("no daemon is running")]
+    NoDaemon,
     #[error("daemon returned error code `{code}`")]
     Remote { code: String },
     #[error("daemon replied with mismatched request id (expected {expected}, got {actual})")]
@@ -60,6 +64,22 @@ pub enum HookIpcError {
     UnexpectedReply,
     #[error("exceeded unsolicited broadcast frame limit while waiting for approval outcome")]
     TooManyUnsolicitedFrames,
+}
+
+/// Whether a connection failed for want of a daemon, and not for anything wrong with one.
+fn is_no_daemon(err: &DaemonError) -> bool {
+    matches!(err, DaemonError::Io(io) if matches!(
+        io.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    ))
+}
+
+/// Whether nothing listens at `endpoint`. A daemon that is slow or refused for safety is not that.
+pub(crate) async fn daemon_absent(endpoint: &IpcEndpoint) -> bool {
+    matches!(
+        tokio::time::timeout(MAX_INFO_HOOK_TIMEOUT, connect_endpoint(endpoint)).await,
+        Ok(Err(err)) if is_no_daemon(&err)
+    )
 }
 
 /// Submits a redacted [`SubmitApprovalRequest`] to `termothd` over the owner-only local IPC
@@ -76,7 +96,14 @@ pub async fn submit_approval(
 
     let mut stream = tokio::time::timeout_at(deadline, connect_endpoint(endpoint))
         .await
-        .map_err(|_| HookIpcError::TimedOut)??;
+        .map_err(|_| HookIpcError::TimedOut)?
+        .map_err(|err| {
+            if is_no_daemon(&err) {
+                HookIpcError::NoDaemon
+            } else {
+                err.into()
+            }
+        })?;
 
     let request_id: u64 = 1;
     let msg = ClientMessage::SubmitApproval(request);
@@ -96,11 +123,11 @@ pub async fn submit_approval(
 
     let mut unsolicited_seen: usize = 0;
     loop {
-        // The time running out, a closed connection and a reply cut short all leave it unanswered.
-        let Ok(Ok(Some((_lane, env)))) =
-            tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream)).await
-        else {
-            return Err(HookIpcError::Unanswered);
+        let frame = tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream))
+            .await
+            .map_err(|_| HookIpcError::Unanswered)??;
+        let Some((_lane, env)) = frame else {
+            return Err(HookIpcError::Disconnected);
         };
 
         if env.req_id == 0 {
