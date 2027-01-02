@@ -8,9 +8,8 @@ use super::WorkspaceView;
 use super::workspace_close::CloseTarget;
 use crate::ask_before_closing::AskBeforeClosing;
 
-/// Quits for a person: the shortcut, the menu and the close buttons.
-// shortcut: the macOS Dock's Quit and a scripted quit terminate the app without coming here, so
-// they ask nothing and end nothing; take them over once gpui reports `applicationShouldTerminate`.
+/// Quits for a person: the shortcut, the menu, the close buttons and, on macOS, the Dock's Quit
+/// and a scripted quit.
 pub fn request_quit(cx: &mut App) {
     // Deferred: a caller may be inside an update of the window.
     cx.defer(|cx| {

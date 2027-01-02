@@ -38,7 +38,7 @@ cargo deny --locked check
 
 - **No gate weakening:** Do not bypass git hooks (`--no-verify`), add `#[allow(...)]` to silence workspace deny lints in production code, skip tests, or delete essential tests to pass CI.
 - **Zero panics in production code:** `unwrap()`, `expect()`, `dbg!()`, `todo!()`, and `unimplemented!()` are denied workspace-wide via Clippy. Return typed errors instead.
-- **Isolated `unsafe`:** `unsafe` is allowed only in `termoth-vt-sys`, `termoth-vt`, `crates/termoth-pty/src/sys.rs` and `crates/termoth-daemon/src/sys.rs`, with a `// SAFETY:` comment on every block. All other crates must keep `#![forbid(unsafe_code)]`. See [AGENTS.md](./AGENTS.md#3-rust--safety-standards).
+- **Isolated `unsafe`:** `unsafe` is allowed only in `termoth-vt-sys`, `termoth-vt`, `crates/termoth-pty/src/sys.rs`, `crates/termoth-daemon/src/sys.rs` and `crates/termoth-macos/src/sys.rs`, with a `// SAFETY:` comment on every block. All other crates must keep `#![forbid(unsafe_code)]`. See [AGENTS.md](./AGENTS.md#3-rust--safety-standards).
 - **Essential tests only:** Write tests for security boundaries, wire/service contracts, data integrity, core logic, and real bugs. Do not add trivial tests asserting constants or duplicating type-checker guarantees.
 - **Open-source hygiene:** Keep commits, PRs, code, and docs in clear English with zero telemetry, zero credentials, and zero private or personal references.
 

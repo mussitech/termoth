@@ -17,6 +17,7 @@ members = [
     "crates/termoth-hook",
     "crates/termoth-ui",
     "crates/termoth-app",
+    "crates/termoth-macos",
 ]
 resolver = "3"
 
