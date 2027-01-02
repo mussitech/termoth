@@ -2833,7 +2833,7 @@ fn pane_status_to_cursor_state(status: PaneStatus) -> CursorState {
     match status {
         PaneStatus::Working => CursorState::Working,
         PaneStatus::NeedsYou => CursorState::NeedsYou,
-        // -1: ended with no known code, which is no failure.
+        // -1: no exit code, so there is no failure to show.
         PaneStatus::Idle | PaneStatus::Exited { code: 0 | -1 } => CursorState::Idle,
         PaneStatus::Stuck | PaneStatus::Exited { .. } => CursorState::Stuck,
     }

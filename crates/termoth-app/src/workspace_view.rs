@@ -5405,11 +5405,19 @@ impl WorkspaceView {
             .panes
             .get(&pane_id)
             .map_or(PaneStatus::Idle, |entry| entry.status);
+        // Without the daemon a live state is only the last one heard.
+        if !matches!(self.daemon_state, DaemonConnectionState::Connected)
+            && !matches!(base, PaneStatus::Exited { .. })
+        {
+            return PaneStatus::Idle;
+        }
         match self.control_plane.pane_attention_override(pane_id) {
             Some(PaneAttentionState::Stuck) => PaneStatus::Stuck,
             Some(PaneAttentionState::NeedsYou) => match base {
                 PaneStatus::Stuck => PaneStatus::Stuck,
-                PaneStatus::Exited { code } if code != 0 => PaneStatus::Exited { code },
+                PaneStatus::Exited { code } if code != 0 && code != crate::chrome::UNKNOWN_EXIT => {
+                    PaneStatus::Exited { code }
+                }
                 _ => PaneStatus::NeedsYou,
             },
             None => base,
@@ -7763,7 +7771,8 @@ impl WorkspaceView {
                 (
                     viewport.cols(),
                     viewport.rows(),
-                    Some(self.effective_pane_status(pane_id)),
+                    matches!(self.daemon_state, DaemonConnectionState::Connected)
+                        .then(|| self.effective_pane_status(pane_id)),
                 )
             }
             None => (DEFAULT_COLS, DEFAULT_ROWS, None),
@@ -8088,6 +8097,35 @@ impl WorkspaceView {
                         cx.notify();
                     });
                 })
+            },
+            resume: ResumeActions {
+                on_resume: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_context_menu(window, cx);
+                            this.resume_or_go(pane_id, window, cx);
+                        });
+                    })
+                },
+                on_resume_all: {
+                    let view = view.clone();
+                    Rc::new(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_context_menu(window, cx);
+                            this.resume_all(cx);
+                        });
+                    })
+                },
+                on_dismiss: {
+                    let view = view.clone();
+                    Rc::new(move |pane_id, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.dismiss_context_menu(window, cx);
+                            this.dismiss_resume(pane_id, cx);
+                        });
+                    })
+                },
             },
         }
     }
@@ -9417,11 +9455,15 @@ impl Render for WorkspaceView {
                 let (chosen, height) = panes.get(&pane_id).map_or((None, px(0.0)), |entry| {
                     entry.canvas.read(cx).chosen_match_area()
                 });
+                let can_jump = panes
+                    .get(&pane_id)
+                    .is_some_and(|entry| !entry.canvas.read(cx).viewport().alt_screen());
                 let place = FindPlace {
                     left: span.left,
                     width: span.width,
                     height: height.as_f32(),
                     at_bottom: span.at_bottom,
+                    can_jump,
                     chosen,
                     over_neighbours: !self.has_overlay(),
                     hold: self.find_search.awaits_answer(),
@@ -9488,6 +9530,7 @@ impl Render for WorkspaceView {
                 width: (window_width - sidebar).max(0.0),
                 height: 0.0,
                 at_bottom: false,
+                can_jump: false,
                 chosen: None,
                 over_neighbours: false,
                 hold: false,
@@ -10226,10 +10269,17 @@ impl Render for WorkspaceView {
         // Opaque floating context menu popover for workspaces, tabs, and panes (zero blur).
         if let Some(menu_state) = self.context_menu.as_ref() {
             let menu_actions = self.build_context_menu_actions(view);
+            let offer = match menu_state.kind {
+                ContextMenuKind::Pane { pane_id, .. } => {
+                    self.resume_header(pane_id, &self.resumable_panes())
+                }
+                _ => None,
+            };
             root = root.child(render_context_menu(
                 &theme,
                 menu_state,
                 viewport_size,
+                offer.as_ref(),
                 &menu_actions,
             ));
         }

@@ -14,6 +14,7 @@ use super::WorkspaceView;
 use crate::agent_panes::{AgentPanes, AgentState, Reported, agent_state};
 use crate::chrome::agent_header::{AgentHeader, ClockTick, ElapsedClock};
 use crate::control_plane_state::is_ask_resolvable;
+use crate::workspace_view::DaemonConnectionState;
 
 #[derive(Debug, Default)]
 pub(super) struct AgentBar {
@@ -105,7 +106,9 @@ impl WorkspaceView {
         let state = agent_state(
             self.pane_ask_waiting(pane_id),
             self.agent_bar.panes.reported(pane_id),
-        );
+        )
+        // The last state heard says nothing once the daemon is gone.
+        .filter(|_| matches!(self.daemon_state, DaemonConnectionState::Connected));
         // A split pane has a title of its own; a lone one is what its tab names.
         let title = || {
             if tab.pane_count() > 1 || self.workspace.pane_custom_title(pane_id).is_some() {

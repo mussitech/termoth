@@ -475,7 +475,7 @@ pub const fn pane_status_to_cursor_state(status: PaneStatus) -> CursorState {
         PaneStatus::NeedsYou => CursorState::NeedsYou,
         PaneStatus::Idle => CursorState::Idle,
         PaneStatus::Stuck => CursorState::Stuck,
-        // An end nobody saw is no failure.
+        // With no exit code there is no failure to show.
         PaneStatus::Exited {
             code: 0 | UNKNOWN_EXIT,
         } => CursorState::Idle,
@@ -500,7 +500,8 @@ pub fn aggregate_cursor_state(states: impl IntoIterator<Item = CursorState>) -> 
     best
 }
 
-/// Exit code of a terminal that ended without anyone being told how.
+/// Stands for no exit code: the terminal ended without anyone being told how, or a signal
+/// ended its program.
 pub const UNKNOWN_EXIT: i32 = -1;
 
 /// Human-readable attention label rendered in the status footer.

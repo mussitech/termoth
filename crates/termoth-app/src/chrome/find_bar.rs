@@ -29,7 +29,8 @@ const FIELD_HEIGHT: f32 = 26.0;
 /// Gap between the bar and the top or bottom of its pane.
 const EDGE: f32 = 10.0;
 /// The height of the pane's `Jump to bottom`, which sits `EDGE` above the bottom, and a gap. The
-/// bar leaves it free whether or not it shows, so that it does not move when it does.
+/// bar leaves it free in a pane that can show it, scrolled back or not, so that it does not
+/// move when it does.
 const JUMP_ROOM: f32 = 25.0 + GAP;
 /// The least field the long placeholders fit in.
 const LONG_PLACEHOLDER_WIDTH: f32 = 130.0;
@@ -155,7 +156,7 @@ impl FindPosition {
         self.spot.set(spot);
         self.drawn.set(Some(*place));
         let mut at = Fit::new(place);
-        at.y = spot.top(place.height, at.height);
+        at.y = spot.top(place, at.height);
         self.area.set(Some(Bounds::new(
             point(px(at.x), px(at.y)),
             size(px(at.width), px(at.height)),
@@ -175,10 +176,11 @@ enum Spot {
 
 impl Spot {
     /// The bar's top, from the pane's.
-    fn top(self, pane_height: f32, height: f32) -> f32 {
+    fn top(self, place: &FindPlace, height: f32) -> f32 {
+        let jump = if place.can_jump { JUMP_ROOM } else { 0.0 };
         match self {
             Self::Top => EDGE,
-            Self::Bottom => pane_height - EDGE - JUMP_ROOM - height,
+            Self::Bottom => place.height - EDGE - jump - height,
             Self::Outside(y) => y,
         }
     }
@@ -196,8 +198,8 @@ fn next_spot(spot: Spot, hold: bool, place: &FindPlace, at: &Fit) -> Spot {
     let hides = |y: f32| {
         hit_left < at.x + at.width && hit_right > at.x && hit_top < y + at.height && hit_bottom > y
     };
-    let stays = !matches!(spot, Spot::Outside(_)) && !hides(spot.top(place.height, at.height));
-    let low = Spot::Bottom.top(place.height, at.height);
+    let stays = !matches!(spot, Spot::Outside(_)) && !hides(spot.top(place, at.height));
+    let low = Spot::Bottom.top(place, at.height);
     if stays {
         spot
     } else if !hides(EDGE) {
@@ -371,6 +373,8 @@ pub struct FindPlace {
     pub height: f32,
     /// The pane reaches the bottom of the workspace.
     pub at_bottom: bool,
+    /// The pane can show `Jump to bottom`: it has one, not on the alternate screen.
+    pub can_jump: bool,
     /// The selected match, from the pane's corner.
     pub chosen: Option<Bounds<Pixels>>,
     /// Draw over the neighbouring panes; not while a menu or modal is open, which stays on top.

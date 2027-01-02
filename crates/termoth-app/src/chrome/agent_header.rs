@@ -115,7 +115,7 @@ const SMALL_CHAR_WIDTH: f32 = 6.3;
 const CLOCK_WIDTH: f32 = 46.0;
 const GAP: f32 = 6.0;
 /// The start of a name.
-const MIN_NAME_WIDTH: f32 = 24.0;
+pub(crate) const START_OF_NAME_WIDTH: f32 = 24.0;
 /// A longer name is cut before the tool or the time gives way for it.
 const KEPT_NAME_WIDTH: f32 = 96.0;
 /// The widest short state, which the grip and the split controls leave room for whatever the
@@ -129,6 +129,8 @@ pub struct AgentFit {
     tool: bool,
     clock: bool,
     wording: Wording,
+    /// `false` leaves a state that asks for nothing to the icon's dot.
+    state: bool,
 }
 
 impl AgentHeader {
@@ -151,14 +153,14 @@ impl AgentHeader {
         let (controls, taken) = if lone {
             (PaneControls::default(), 0.0)
         } else {
-            let spare = room - MIN_NAME_WIDTH - WIDEST_SHORT_STATE - CLOSE_WIDTH;
+            let spare = room - START_OF_NAME_WIDTH - WIDEST_SHORT_STATE - CLOSE_WIDTH;
             let controls = PaneControls::fit(spare);
             (controls, CLOSE_WIDTH + controls.width())
         };
         let room = room - taken;
         let wording = [Wording::Full, Wording::Short]
             .into_iter()
-            .find(|&wording| room >= MIN_NAME_WIDTH + self.state_width(wording))
+            .find(|&wording| room >= START_OF_NAME_WIDTH + self.state_width(wording))
             .unwrap_or(Wording::Mark);
         let name = (self.name.chars().count() as f32 * NAME_CHAR_WIDTH).min(KEPT_NAME_WIDTH);
         let mut used = name + self.state_width(wording);
@@ -172,6 +174,11 @@ impl AgentHeader {
             tool,
             clock,
             wording,
+            // The focus border takes 2 of the room.
+            state: matches!(
+                self.state,
+                Some(AgentState::NeedsApproval | AgentState::WaitingForYou)
+            ) || room - 2.0 >= self.state_width(wording),
         }
     }
 
@@ -246,7 +253,7 @@ pub fn render_agent_items(
                         .child(tool)
                 })),
         );
-    let Some(state) = header.state else {
+    let Some(state) = header.state.filter(|_| fit.state) else {
         return row.into_any_element();
     };
     let text = label(state, fit.wording);
