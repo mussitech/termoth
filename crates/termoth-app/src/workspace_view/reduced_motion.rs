@@ -25,7 +25,7 @@ impl Motion {
         motion
     }
 
-    fn apply(&self, cx: &mut App) {
+    pub(super) fn apply(&self, cx: &mut App) {
         let reduced = MotionChoice::reduced(self.saved.choice, self.system);
         cx.set_reduce_motion(reduced);
         let theme = cx.global::<TermothTheme>();

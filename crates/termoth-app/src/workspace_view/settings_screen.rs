@@ -321,16 +321,16 @@ impl WorkspaceView {
     pub(super) fn retry_unsaved_settings(&mut self, cx: &mut Context<Self>) {
         let mut changed = self
             .ui_state_saver
-            .as_ref()
+            .as_deref()
             .is_some_and(|saver| saver.retry_choices());
         let held = self
             .ui_state_saver
-            .as_ref()
+            .as_deref()
             .and_then(|saver| saver.hold_notice());
         changed |= self.notices.layout_held(held);
         if let Some(kept) = self
             .ui_state_saver
-            .as_ref()
+            .as_deref()
             .and_then(|saver| saver.take_kept_notice())
         {
             self.notices.kept = Some(kept);

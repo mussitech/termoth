@@ -1,4 +1,5 @@
 mod agent_bar;
+mod app_link;
 mod app_quit;
 mod close_stake;
 mod daemon_settings;
@@ -74,6 +75,7 @@ use self::settings_screen::SettingsScreen;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
 use self::workspace_close::CloseTarget;
+use crate::app_model::{AppLink, AppModel, Ids};
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -160,7 +162,7 @@ use crate::runtime::{
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
-    default_ui_state_path, layout_for_connection,
+    layout_for_connection,
 };
 use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
@@ -665,7 +667,8 @@ pub struct WorkspaceView {
     monitor_state: MonitorState,
     monitor_modal_open: bool,
     monitor_modal_generation: u64,
-    ui_state_saver: Option<UiStateSaver>,
+    app: AppLink,
+    ui_state_saver: Option<Rc<UiStateSaver>>,
     persisted_ui: PersistedUiState,
     persisted_hydrated: bool,
     panels: PanelResize,
@@ -676,9 +679,8 @@ pub struct WorkspaceView {
     leaving: bool,
     notifications: Notifications,
     update: UpdateFlow,
-    redactor: Option<Redactor>,
-    next_project_id: u64,
-    next_tab_id: u64,
+    redactor: Option<Rc<Redactor>>,
+    ids: Rc<Ids>,
     hovered_sidebar_project: Option<ProjectId>,
     hovered_sidebar_tab: Option<TabId>,
     sidebar_open: bool,
@@ -803,7 +805,10 @@ impl WorkspaceView {
         });
 
         // Runs on every change, drawn or not, so the exact command goes as soon as its card does.
-        let exact_view_sub = cx.observe_self(|this, _| this.sync_exact_command());
+        let exact_view_sub = cx.observe_self(|this, cx| {
+            this.sync_exact_command();
+            this.publish_choices(cx);
+        });
 
         // Quitting does not always drop the view, so the saver is finished here too.
         let app_quit_sub = cx.on_app_quit(|this, cx| {
@@ -835,29 +840,19 @@ impl WorkspaceView {
         let home_dir = current_home_dir();
         let process_cwd = std::env::current_dir().ok();
         let default_cwd = resolve_startup_cwd(process_cwd.as_deref(), home_dir.as_deref());
-        let redactor = match Redactor::new() {
-            Ok(redactor) => Some(redactor),
-            Err(err) => {
-                tracing::error!(
-                    error = %err,
-                    "failed to initialize UI secret redactor; chrome display text will fail closed"
-                );
-                None
-            }
+        let model = AppModel::shared(cx);
+        cx.subscribe(&model, Self::on_model_event).detach();
+        let (persisted_ui, ui_state_saver, choices, redactor, ids) = {
+            let app = model.read(cx);
+            (
+                app.opened().clone(),
+                app.saver(),
+                app.choices().clone(),
+                app.redactor(),
+                app.ids(),
+            )
         };
 
-        let (persisted_ui, ui_state_saver) = match default_ui_state_path() {
-            Ok(path) => UiStateSaver::open(path),
-            Err(err) => {
-                tracing::debug!(error = %err, "UI state directory unavailable; running ephemeral");
-                (PersistedUiState::default(), None)
-            }
-        };
-
-        let choices = ui_state_saver.as_ref().map_or_else(
-            || persisted_ui.clone(),
-            |saver| saver.with_choices(&persisted_ui),
-        );
         let reduced_motion = Motion::new(choices.reduced_motion, cx);
 
         let (git, git_pump) = match GitBridge::start() {
@@ -962,7 +957,7 @@ impl WorkspaceView {
                         }
                         let unsaved = view
                             .ui_state_saver
-                            .as_ref()
+                            .as_deref()
                             .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
                         if view.resume.poll_is_due() {
@@ -979,8 +974,9 @@ impl WorkspaceView {
         let daemon_settings = daemon
             .saved_daemon_settings(DaemonSettingsChoice::default())
             .unwrap_or_default();
-        Self {
+        let mut view = Self {
             focus_handle,
+            app: AppLink::new(model, choices.clone()),
             workspace: WorkspaceTree::new(),
             panes: HashMap::new(),
             daemon,
@@ -1069,8 +1065,7 @@ impl WorkspaceView {
             persisted_ui,
             persisted_hydrated: false,
             redactor,
-            next_project_id: 1,
-            next_tab_id: 1,
+            ids,
             hovered_sidebar_project: None,
             hovered_sidebar_tab: None,
             sidebar_open: true,
@@ -1098,23 +1093,13 @@ impl WorkspaceView {
             _monitor_pump: monitor_pump,
             resume: ResumeState::watch(window, cx),
             _pid_poll_task: pid_poll_task,
-        }
-    }
-
-    fn alloc_project_id(&mut self) -> ProjectId {
-        let id = ProjectId(self.next_project_id);
-        self.next_project_id = self.next_project_id.saturating_add(1);
-        id
-    }
-
-    fn alloc_tab_id(&mut self) -> TabId {
-        let id = TabId(self.next_tab_id);
-        self.next_tab_id = self.next_tab_id.saturating_add(1);
-        id
+        };
+        view.app.took(view.shown_choices());
+        view
     }
 
     fn layout_snapshot(&self) -> Option<PersistedUiState> {
-        let redactor = self.redactor.as_ref()?;
+        let redactor = self.redactor.as_deref()?;
         let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
         snapshot.set_daemon_stamp(self.layout_daemon);
         snapshot.keep_choices_of(&self.persisted_ui);
@@ -1137,7 +1122,7 @@ impl WorkspaceView {
     /// Saves a change the person made.
     fn schedule_ui_state_save(&self) {
         self.hold_autosave.set(false);
-        let Some(saver) = self.ui_state_saver.as_ref() else {
+        let Some(saver) = self.ui_state_saver.as_deref() else {
             return;
         };
         if self.layout_pending() || self.resume.hold_save() {
@@ -1151,19 +1136,19 @@ impl WorkspaceView {
     /// Saves one preference. `true` when only this window holds it.
     fn save_choice(&self, choice: Choice, value: &impl serde::Serialize) -> bool {
         self.ui_state_saver
-            .as_ref()
+            .as_deref()
             .is_none_or(|saver| !saver.save_choice(choice, value))
     }
 
     fn sanitize(&self, raw: &str) -> String {
-        sanitize_display_text_opt(self.redactor.as_ref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
+        sanitize_display_text_opt(self.redactor.as_deref(), raw, DEFAULT_MAX_DISPLAY_CHARS)
     }
 
     fn sanitize_control_plane_text(&self, raw: &str, max_bytes: usize) -> String {
         if raw.is_empty() {
             return String::new();
         }
-        match self.redactor.as_ref() {
+        match self.redactor.as_deref() {
             Some(redactor) => redactor.redact_and_sanitize(raw, true, max_bytes),
             None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
         }
@@ -1173,7 +1158,7 @@ impl WorkspaceView {
         if raw.is_empty() {
             return String::new();
         }
-        match self.redactor.as_ref() {
+        match self.redactor.as_deref() {
             Some(redactor) => redactor.redact_and_sanitize(raw, false, MAX_PROTOCOL_TEXT_BYTES),
             None => REDACTOR_UNAVAILABLE_PLACEHOLDER.to_owned(),
         }
@@ -1288,7 +1273,7 @@ impl WorkspaceView {
 
     fn sanitize_path(&self, raw: &str) -> String {
         format_display_path(
-            self.redactor.as_ref(),
+            self.redactor.as_deref(),
             raw,
             self.home_dir.as_deref(),
             DEFAULT_MAX_DISPLAY_CHARS,
@@ -3859,15 +3844,15 @@ impl WorkspaceView {
         } else {
             self.close_transient_overlays(cx);
             self.live_drag = None;
-            let mut mine = PersistedUiState::capture(&self.workspace, self.redactor.as_ref());
+            let mut mine = PersistedUiState::capture(&self.workspace, self.redactor.as_deref());
             mine.set_daemon_stamp(self.layout_daemon);
             self.write_sessions(&mut mine);
             mine
         };
         mine.keep_choices_of(&self.persisted_ui);
         // Before reading, so that no other window goes on from what is read here.
-        let has_turn = self.resume.take_claim(self.ui_state_saver.as_ref());
-        let saved = self.ui_state_saver.as_ref().map_or(
+        let has_turn = self.resume.take_claim(self.ui_state_saver.as_deref());
+        let saved = self.ui_state_saver.as_deref().map_or(
             Ok(LatestLayout {
                 state: None,
                 superseded: false,
@@ -3877,7 +3862,7 @@ impl WorkspaceView {
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
         // Without a file this window's choices are the only ones.
-        if let Some(saver) = self.ui_state_saver.as_ref() {
+        if let Some(saver) = self.ui_state_saver.as_deref() {
             let choices = saver.with_choices(&self.persisted_ui);
             self.panels.load(choices.panels);
             self.forget_age.load(choices.forget_age);
@@ -4243,7 +4228,7 @@ impl WorkspaceView {
                 self.hold_spawn_save = hold_save && auto_spawn;
                 let unsaved = self
                     .ui_state_saver
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(UiStateSaver::has_unsaved);
                 if rebuild
                     && !hold_save
@@ -5020,7 +5005,6 @@ impl WorkspaceView {
                         matched_tabs.push((tab, live_panes));
                     }
                 }
-                let project_id = self.alloc_project_id();
                 let root_path = sanitize_local_cwd(&ws.root_path)
                     .or_else(|| {
                         matched_tabs
@@ -5038,13 +5022,9 @@ impl WorkspaceView {
                     default_workspace_name(&root_path, self.home_dir.as_deref())
                 };
 
-                if self
-                    .workspace
-                    .add_empty_project(project_id, ws_name, root_path.clone())
-                    .is_err()
-                {
+                let Some(project_id) = self.add_empty_workspace(&ws_name, root_path.clone()) else {
                     continue;
-                }
+                };
                 let _ = self.workspace.set_project_color(project_id, ws_color);
                 let _ = self
                     .workspace
@@ -5065,13 +5045,16 @@ impl WorkspaceView {
                         self.initial_title_for_summary(summary_by_id.get(&first_pane), &root_path);
                     let live = live_panes.iter().map(|&pane| (pane.0, pane)).collect();
                     if let Some(root) = split_of(&persisted_tab, &live) {
-                        let _ = add_split_tab(
+                        // Its terminals then get a tab each, below.
+                        if let Err(err) = add_split_tab(
                             &mut self.workspace,
                             project_id,
                             tab_id,
                             initial_title,
                             &root,
-                        );
+                        ) {
+                            tracing::warn!(error = %err, "could not restore a tab");
+                        }
                     }
 
                     if let Some(custom) = persisted_tab.custom_title {
@@ -5135,13 +5118,8 @@ impl WorkspaceView {
             if !self.workspace.contains_pane(pane_id) {
                 let tab_title = self.initial_title_for_summary(Some(summary), &pane_cwd);
                 if let Some(existing_project_id) = self.find_project_by_path(&pane_cwd) {
-                    let tab_id = self.alloc_tab_id();
-                    let _ = self
-                        .workspace
-                        .add_tab(existing_project_id, tab_id, tab_title, pane_id);
+                    self.add_tab_to(existing_project_id, &tab_title, pane_id);
                 } else {
-                    let project_id = self.alloc_project_id();
-                    let tab_id = self.alloc_tab_id();
                     let saved_meta = self.persisted_ui.find_workspace_by_root(&pane_cwd).cloned();
                     let project_name = saved_meta
                         .as_ref()
@@ -5150,15 +5128,8 @@ impl WorkspaceView {
                         .unwrap_or_else(|| {
                             default_workspace_name(&pane_cwd, self.home_dir.as_deref())
                         });
-                    let _ = self.workspace.add_project(
-                        project_id,
-                        project_name,
-                        pane_cwd,
-                        tab_id,
-                        tab_title,
-                        pane_id,
-                    );
-                    if let Some(ws) = saved_meta {
+                    let added = self.add_workspace(&project_name, &pane_cwd, &tab_title, pane_id);
+                    if let Some((project_id, ws)) = added.zip(saved_meta) {
                         let _ = self
                             .workspace
                             .set_project_color(project_id, ws.resolved_color());
@@ -5300,8 +5271,6 @@ impl WorkspaceView {
 
         match purpose {
             SpawnPurpose::Initial => {
-                let project_id = self.alloc_project_id();
-                let tab_id = self.alloc_tab_id();
                 let saved_meta = (!self.persisted_hydrated)
                     .then(|| {
                         self.persisted_ui
@@ -5317,15 +5286,9 @@ impl WorkspaceView {
                     .filter(|ws| !ws.name.trim().is_empty() && ws.name.trim() != "/")
                     .map(|ws| ws.name.clone())
                     .unwrap_or(default_ws_name);
-                let _ = self.workspace.add_project(
-                    project_id,
-                    project_name,
-                    effective_cwd,
-                    tab_id,
-                    default_tab_title,
-                    pane_id,
-                );
-                if let Some(ws) = saved_meta {
+                let added =
+                    self.add_workspace(&project_name, &effective_cwd, &default_tab_title, pane_id);
+                if let Some((project_id, ws)) = added.zip(saved_meta) {
                     let _ = self
                         .workspace
                         .set_project_color(project_id, ws.resolved_color());
@@ -5336,25 +5299,12 @@ impl WorkspaceView {
                 self.persisted_hydrated = true;
             }
             SpawnPurpose::NewTab { project_id } => {
-                let tab_id = self.alloc_tab_id();
                 let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
-                if self
-                    .workspace
-                    .add_tab(project_id, tab_id, tab_title.clone(), pane_id)
-                    .is_err()
-                {
-                    let new_project_id = self.alloc_project_id();
-                    let ws_name = default_workspace_name(&effective_cwd, self.home_dir.as_deref());
-                    let _ = self.workspace.add_project(
-                        new_project_id,
-                        ws_name,
-                        effective_cwd,
-                        tab_id,
-                        tab_title,
-                        pane_id,
-                    );
-                } else {
+                if self.add_tab_to(project_id, &tab_title, pane_id) {
                     let _ = self.workspace.set_project_collapsed(project_id, false);
+                } else {
+                    let ws_name = default_workspace_name(&effective_cwd, self.home_dir.as_deref());
+                    self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id);
                 }
             }
             SpawnPurpose::Split { target_pane, axis } => {
@@ -5363,35 +5313,20 @@ impl WorkspaceView {
                     .split_pane(target_pane, axis, pane_id)
                     .is_err()
                 {
-                    let tab_id = self.alloc_tab_id();
                     let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
                     if let Some(project_id) = self.workspace.active_project_id() {
-                        let _ = self
-                            .workspace
-                            .add_tab(project_id, tab_id, tab_title, pane_id);
+                        self.add_tab_to(project_id, &tab_title, pane_id);
                     } else {
-                        let project_id = self.alloc_project_id();
                         let ws_name =
                             default_workspace_name(&effective_cwd, self.home_dir.as_deref());
-                        let _ = self.workspace.add_project(
-                            project_id,
-                            ws_name,
-                            effective_cwd,
-                            tab_id,
-                            tab_title,
-                            pane_id,
-                        );
+                        self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id);
                     }
                 }
             }
             SpawnPurpose::NewWorkspace { name, root_path } => {
-                let project_id = self.alloc_project_id();
-                let tab_id = self.alloc_tab_id();
                 self.watch_path(&root_path);
                 let tab_title = self.sanitized_tab_fallback_title(&root_path);
-                let _ = self
-                    .workspace
-                    .add_project(project_id, name, root_path, tab_id, tab_title, pane_id);
+                self.add_workspace(&name, &root_path, &tab_title, pane_id);
             }
             SpawnPurpose::Recall { .. } | SpawnPurpose::Reopen { .. } => {}
             SpawnPurpose::Restart { replacing_pane } => {
@@ -5417,24 +5352,13 @@ impl WorkspaceView {
                     self.daemon.close_pane(replacing_pane, false);
                     self.prune_stale_overlays();
                 } else {
-                    let tab_id = self.alloc_tab_id();
                     let tab_title = self.sanitized_tab_fallback_title(&effective_cwd);
                     if let Some(project_id) = self.workspace.active_project_id() {
-                        let _ = self
-                            .workspace
-                            .add_tab(project_id, tab_id, tab_title, pane_id);
+                        self.add_tab_to(project_id, &tab_title, pane_id);
                     } else {
-                        let project_id = self.alloc_project_id();
                         let ws_name =
                             default_workspace_name(&effective_cwd, self.home_dir.as_deref());
-                        let _ = self.workspace.add_project(
-                            project_id,
-                            ws_name,
-                            effective_cwd,
-                            tab_id,
-                            tab_title,
-                            pane_id,
-                        );
+                        self.add_workspace(&ws_name, &effective_cwd, &tab_title, pane_id);
                     }
                 }
             }
@@ -7828,7 +7752,7 @@ impl WorkspaceView {
     fn build_footer_model(&self, cx: &App) -> FooterModel {
         let cwd = self.active_cwd();
         let cwd_display = format_footer_cwd(
-            self.redactor.as_ref(),
+            self.redactor.as_deref(),
             &cwd.to_string_lossy(),
             self.home_dir.as_deref(),
         );
