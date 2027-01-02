@@ -75,7 +75,8 @@ impl EnterRepeatGuard {
     }
 
     /// So that one press decides one ask: `s`, `n`, or `Enter` on a denial's reason. As
-    /// [`Self::arm_pressed`], with a guard of its own since only these decide.
+    /// [`Self::arm_once`], with a guard of its own since only these decide: on X11 a real second
+    /// press acts at once, and only a repeat is dropped and starts the wait again.
     pub(super) fn arm_decision(&mut self, key: &str, now: Instant, compositor: &str) {
         let key = match key {
             "s" => "s",
@@ -84,11 +85,12 @@ impl EnterRepeatGuard {
             _ => return,
         };
         self.arm_key(now, key, compositor != "X11");
+        self.release_counts = compositor == "X11";
     }
 
     /// So that one press of `key` changes one thing on the screen it stays on. As
     /// [`Self::arm_pressed`], but on X11 a release with no press right behind it is a real one,
-    /// so that a new press acts at once. Not for what answers an ask.
+    /// so that a new press acts at once.
     pub(super) fn arm_once(&mut self, key: &str, now: Instant, compositor: &str) {
         self.arm_pressed(key, now, compositor);
         self.release_counts = compositor == "X11";
@@ -100,7 +102,8 @@ impl EnterRepeatGuard {
     }
 
     fn counts(&self, key: &str) -> bool {
-        key == self.key || (self.key == "open" && matches!(key, "enter" | "space"))
+        key.eq_ignore_ascii_case(self.key)
+            || (self.key == "open" && matches!(key, "enter" | "space"))
     }
 
     fn arm_key(&mut self, now: Instant, key: &'static str, until_release: bool) {
@@ -342,6 +345,13 @@ mod tests {
             guard.released(key, at(700_750));
         }
         assert!(!guard.drops("s", false, at(700_751)));
+
+        // On X11 a release right before a press is a repeat; one well before it is a new press.
+        guard.arm_decision("s", at(800_000), "X11");
+        guard.released("s", at(800_660));
+        assert!(guard.drops("S", false, at(800_660)));
+        guard.released("s", at(800_700));
+        assert!(!guard.drops("s", false, at(800_900)));
 
         // After `Cmd` an arrow counts as down until the quiet gap passes without it.
         let mut arrows = ArrowDown::default();

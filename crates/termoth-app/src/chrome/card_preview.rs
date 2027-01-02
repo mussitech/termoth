@@ -69,6 +69,14 @@ pub(crate) fn one_line_of(lines: &ExactLines) -> (String, Vec<(Range<usize>, Spa
         if !text.is_empty() {
             text.push(' ');
         }
+        // An empty argument reads as in the redacted text, not as the card's `(empty)` sign.
+        if word.flatten().is_some()
+            && segment.text == "(empty)"
+            && matches!(segment.spans.as_slice(), [(_, SpanKind::Sign)])
+        {
+            text.push_str("''");
+            continue;
+        }
         let quoted = word.flatten().is_some()
             && (segment.text.is_empty() || !segment.text.bytes().all(is_safe_unquoted));
         if quoted {
