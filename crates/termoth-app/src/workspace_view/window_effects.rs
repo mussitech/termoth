@@ -78,6 +78,9 @@ pub(super) enum WindowEffect {
     PaneAttention(Option<PaneId>),
     SeeQuestions,
     PeersRead,
+    /// The connection the quota sheet was opened on is gone.
+    QuotaReset,
+    QuotaRead,
     ResumeSlow,
     ResumeAnswered(Box<ResumeAnswer>),
     ForgetFinished(Box<MthopForgetReply>),
@@ -198,11 +201,16 @@ impl WorkspaceView {
             WindowEffect::PaneAttention(None) => self.sync_all_pane_attention(cx),
             WindowEffect::SeeQuestions => self.observe_mthop_questions(window, cx),
             WindowEffect::PeersRead => self.expire_peer_notice(cx),
+            WindowEffect::QuotaReset => self.reset_quota_sheet(),
+            WindowEffect::QuotaRead => self.follow_quota(),
             WindowEffect::ResumeSlow => {
-                if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
-                    self.say_about_resume(STILL_RESUMING);
-                } else {
-                    self.win.notices.resume_slow = true;
+                // Said where the account was chosen, with that sheet open.
+                if !self.win.quota.say_slow(STILL_RESUMING) {
+                    if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
+                        self.say_about_resume(STILL_RESUMING);
+                    } else {
+                        self.win.notices.resume_slow = true;
+                    }
                 }
             }
             WindowEffect::ResumeAnswered(answer) => self.show_resume_answer(*answer, window, cx),

@@ -18,7 +18,7 @@ use super::reduced_motion::Motion;
 use super::settings_screen::SettingsScreen;
 use super::terminal_font::TerminalFont;
 use super::update_flow::UpdateFlow;
-use super::{FooterNotices, LiveDragState, PeerNotice, dismiss, find, workspace_close};
+use super::{FooterNotices, LiveDragState, PeerNotice, dismiss, find, quota, workspace_close};
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::InlineRenameState;
 use crate::chrome::accordion::SectionMotion;
@@ -66,6 +66,7 @@ pub(super) struct WindowState {
     pub(super) peer_list_area: PeerListArea,
     /// The text of the open confirmation; new for each one.
     pub(super) confirmation_scroll: ScrollHandle,
+    pub(super) quota: quota::QuotaSheet,
     pub(super) peer_forget: PeerForget,
     pub(super) question_dismiss: dismiss::QuestionDismiss,
     pub(super) workspace_close: Option<workspace_close::CloseDialog>,

@@ -867,6 +867,7 @@ impl WorkspaceView {
                 agent_peer_cursor_view: PeerCursorView::default(),
                 peer_list_area: PeerListArea::default(),
                 confirmation_scroll: ScrollHandle::default(),
+                quota: quota::QuotaSheet::default(),
                 peer_forget: PeerForget::default(),
                 question_dismiss: dismiss::QuestionDismiss::default(),
                 workspace_close: None,
@@ -1068,7 +1069,7 @@ impl WorkspaceView {
     fn leave_agent_view_surface(&mut self) {
         self.clear_agent_composer();
         self.reset_peer_list_state();
-        self.shared.quota.close_sheet();
+        self.win.quota.close_sheet();
         self.win.agent_view_expanded_ask_id = None;
         self.win
             .control_plane
@@ -1181,7 +1182,7 @@ impl WorkspaceView {
             self.win.daemon_restart_dialog.is_some(),
             self.win.peer_forget.dialog.is_some(),
             self.win.update.dialog_open(),
-            self.shared.quota.sheet_open(),
+            self.win.quota.sheet_open(),
             self.win.workspace_close.is_some(),
             self.win.pastes.dialog.is_some(),
         ]
@@ -1207,7 +1208,7 @@ impl WorkspaceView {
     /// can remove it runs inside `watch_awaited_dialog`.
     fn awaits_answer(&self) -> bool {
         (self.win.workspace_close.is_some() && self.win.workspace_close_check.is_some())
-            || self.shared.quota.awaits_answer()
+            || self.win.quota.awaits_answer()
     }
 
     /// Runs `change`, and notes a dialog that awaited an answer and that it removed, as a
@@ -1215,7 +1216,7 @@ impl WorkspaceView {
     fn watch_awaited_dialog(&mut self, change: impl FnOnce(&mut Self)) {
         let awaited = self.awaits_answer();
         change(self);
-        if awaited && self.win.workspace_close.is_none() && !self.shared.quota.sheet_open() {
+        if awaited && self.win.workspace_close.is_none() && !self.win.quota.sheet_open() {
             self.win.enter_repeat_guard.closed_on_answer(Instant::now());
         }
     }
@@ -1244,7 +1245,7 @@ impl WorkspaceView {
 
     fn close_transient_overlays(&mut self, cx: &mut Context<Self>) {
         self.win.context_menu = None;
-        self.shared.quota.close_sheet();
+        self.win.quota.close_sheet();
         self.win.palette.close();
         self.win.daemon_restart_dialog = None;
         self.win.peer_forget.dialog = None;
@@ -2773,7 +2774,7 @@ impl WorkspaceView {
             self.end_find(cx);
         }
         self.win.control_plane.set_surface_mode(mode);
-        self.shared.quota.close_sheet();
+        self.win.quota.close_sheet();
         if matches!(mode, SurfaceMode::AgentView) {
             self.read_quota(false);
         }
@@ -2879,7 +2880,7 @@ impl WorkspaceView {
         self.win.control_plane.close_asks_hub();
         self.clear_agent_composer();
         self.reset_peer_list_state();
-        self.shared.quota.close_sheet();
+        self.win.quota.close_sheet();
         self.win.agent_view_expanded_ask_id = None;
         self.win
             .control_plane
@@ -3988,7 +3989,7 @@ impl WorkspaceView {
                     || self.win.update.dialog_open()
                     || self.win.workspace_close.is_some()
                     || self.win.pastes.dialog.is_some()
-                    || self.shared.quota.sheet_open()
+                    || self.win.quota.sheet_open()
                     || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
@@ -4100,6 +4101,8 @@ impl WorkspaceView {
                 self.shared
                     .control_plane
                     .on_connected(connection_generation);
+                // Before the rest, which may ask whether a sheet is open.
+                effects.push(WindowEffect::QuotaReset);
                 effects.push(WindowEffect::ConnectionChanged {
                     connected: true,
                     reset: true,
@@ -4109,7 +4112,7 @@ impl WorkspaceView {
                 self.shared.waiting_seen_ms.clear();
                 self.shared.agent_bar.panes.forget_reports();
                 self.reset_connection_tracking(cx);
-                self.reset_quota();
+                self.shared.quota = quota::QuotaState::default();
                 effects.push(WindowEffect::Connected(Box::new(Connection {
                     existing_panes,
                     pane_tags,
@@ -4168,6 +4171,7 @@ impl WorkspaceView {
                 self.shared.daemon_build = DaemonBuild::Current;
                 self.shared.truncated_ask_ids.clear();
                 self.shared.control_plane.on_disconnected();
+                effects.push(WindowEffect::QuotaReset);
                 effects.push(WindowEffect::ConnectionChanged {
                     connected: false,
                     reset: true,
@@ -4175,7 +4179,7 @@ impl WorkspaceView {
                 self.shared.resume.connection_lost();
                 self.shared.question_texts.clear();
                 self.reset_connection_tracking(cx);
-                self.reset_quota();
+                self.shared.quota = quota::QuotaState::default();
                 self.shared.daemon.wait_for_daemon(connection_generation);
             }
             DaemonUiEvent::Find {
@@ -4599,8 +4603,6 @@ impl WorkspaceView {
                     .shared
                     .daemon
                     .is_accepted_generation(connection_generation)
-                    // Said where the account was chosen, with that sheet open.
-                    && !self.shared.quota.say_slow(STILL_RESUMING)
                 {
                     effects.push(WindowEffect::ResumeSlow);
                 }
@@ -4634,6 +4636,7 @@ impl WorkspaceView {
                     .is_accepted_generation(connection_generation)
                 {
                     self.take_quota(quota);
+                    effects.push(WindowEffect::QuotaRead);
                 }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
@@ -7588,7 +7591,7 @@ impl WorkspaceView {
                 || self.win.peer_forget.dialog.is_some()
                 || self.win.update.dialog_open()
                 || self.win.workspace_close.is_some()
-                || self.shared.quota.sheet_open(),
+                || self.win.quota.sheet_open(),
             quota_low: self.shared.quota.low_accounts(unix_now_ms()),
             offer_account_resume: self.shared.daemon.takes_quota(),
             cursor_view: self.win.agent_peer_cursor_view.clone(),
@@ -7779,7 +7782,7 @@ impl WorkspaceView {
                 || self.win.peer_forget.dialog.is_some()
                 || self.win.update.dialog_open()
                 || self.win.workspace_close.is_some()
-                || self.shared.quota.sheet_open(),
+                || self.win.quota.sheet_open(),
             error_notice: self.win.notices.text().map(SharedString::from),
             notice_is_error: self.win.notices.has_error(),
         }
