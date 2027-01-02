@@ -6,25 +6,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
+use crate::approval_policy::{AskOrigin, LevelCell, Resolver, authorize, rule_for};
 use termoth_adapters::{
     AdapterError, MthopBridge, MthopSession, MthopSnapshot, MthopWalWatcher, PackScan, counted,
     mthop_bus_state, notice_ask, read_decisions_file, scan_packs, validate_real_directory,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, ExactCommand,
-    HookDetail, HookEventNotice, HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery,
-    MAX_HOOK_EVENTS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PackStatus,
-    PackSummary, PaneId, PendingAskSummary, SubmitApprovalRequest, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary, ToolLabel,
+    ApprovalDecider, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalLevel,
+    ApprovalOutcome, ApprovalRiskLevel, DaemonMessage, ExactCommand, HookDetail, HookEventNotice,
+    HookEventSummary, HookHistory, HookHistoryEntry, HookHistoryQuery, MAX_HOOK_EVENTS,
+    MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES,
+    MAX_TIMELINE_EVENTS, MthopBusState, MthopPeerSummary, PackStatus, PackSummary, PaneId,
+    PendingAskSummary, SubmitApprovalRequest, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, ToolLabel,
 };
 use termoth_redact::{Redactor, RiskClassifier, strip_terminal_escapes_and_invisibles};
 use termoth_store::{
     AgentTag, ApprovalOutcome as StoreApprovalOutcome, ApprovalRiskLevel as StoreApprovalRiskLevel,
-    EventPrefix, HookEventQuery, HookEventRecord, HookPoint, HookSource, NewApprovalRecord,
-    NewHookEventRecord, NewTimelineEventRecord, StoreError, TimelineActor as StoreTimelineActor,
-    TimelineBody, TimelineDiffOrigin as StoreTimelineDiffOrigin, TimelineEventId,
-    TimelineEventRecord, TimelineKind, TimelineLabel, ToolName,
+    Decider, EventPrefix, HookEventQuery, HookEventRecord, HookPoint, HookSource,
+    NewApprovalRecord, NewHookEventRecord, NewTimelineEventRecord, StoreError,
+    TimelineActor as StoreTimelineActor, TimelineBody,
+    TimelineDiffOrigin as StoreTimelineDiffOrigin, TimelineEventId, TimelineEventRecord,
+    TimelineKind, TimelineLabel, ToolName,
 };
 use termoth_timeline::{
     ApprovalBrokerState, ApprovalResolution, ApprovalState, CasRejectReason, MAX_PENDING_APPROVALS,
@@ -161,6 +164,8 @@ struct BrokerInner {
     /// Unredacted commands of open approvals: memory only, dropped with their submission. No entry
     /// means the command may no longer be asked for; `None` means the hook sent none.
     exact: HashMap<ApprovalId, Option<ExactCommand>>,
+    /// Who asked and under which level, kept as long as [`Self::exact`].
+    origins: HashMap<ApprovalId, AskOrigin>,
     waiters: HashMap<ApprovalId, oneshot::Sender<ApprovalResolution>>,
     shutting_down: bool,
 }
@@ -930,6 +935,8 @@ pub(crate) enum ResolveFailure {
     Cas(CasRejectReason),
     CasConflict,
     PaneClosing,
+    /// The level, or who is calling, does not allow it. The ask keeps waiting.
+    Refused(&'static str),
     Store(DaemonError),
 }
 
@@ -952,6 +959,10 @@ impl ResolveFailure {
             Self::PaneClosing => DaemonMessage::Error {
                 code: "pane_closing".to_owned(),
                 message: "the terminal of this approval is closing".to_owned(),
+            },
+            Self::Refused(why) => DaemonMessage::Error {
+                code: "approval_refused".to_owned(),
+                message: why.to_owned(),
             },
             Self::Store(err) => DaemonMessage::Error {
                 code: "store_error".to_owned(),
@@ -981,6 +992,7 @@ struct TimelineEntryParams<'a> {
 /// read-only `mthop` v5 snapshot reader, workspace pending-decisions aggregator,
 /// and connected-client event broadcaster.
 pub(crate) struct ControlPlane {
+    level: LevelCell,
     store: StoreHandle,
     redactor: Arc<Redactor>,
     risk_classifier: Arc<RiskClassifier>,
@@ -1043,6 +1055,7 @@ impl ControlPlane {
             redactor,
             risk_classifier,
             submit_lock: Arc::new(AsyncMutex::new(())),
+            level: LevelCell::default(),
             stopping: watch::Sender::new(false),
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             cleanup_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
@@ -1057,6 +1070,7 @@ impl ControlPlane {
                 superseded_during_persist: HashMap::new(),
                 to_save: Vec::new(),
                 exact: HashMap::new(),
+                origins: HashMap::new(),
                 waiters: HashMap::new(),
                 shutting_down: false,
             })),
@@ -1224,7 +1238,8 @@ impl ControlPlane {
         _pending_permit: OwnedSemaphorePermit,
         hook_detail: Option<HookDetail>,
         exact: Option<ExactCommand>,
-        pane_gone: impl Fn(PaneId) -> bool + Send,
+        // The pane the asking hook runs in, and whether a pane is gone.
+        (asker, pane_gone): (Option<PaneId>, impl Fn(PaneId) -> bool + Send),
     ) -> DaemonMessage {
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
@@ -1289,6 +1304,16 @@ impl ControlPlane {
         let hook_detail = sanitize_hook_detail(&self.redactor, hook_detail);
         let exact = exact.and_then(ExactCommand::bounded);
 
+        // The level of a new ask is the one in force now, whatever changes while it waits.
+        let level = self.level.get();
+        let rule = rule_for(
+            level,
+            prepared.risk_level(),
+            Some(&hook_detail),
+            exact.as_ref(),
+            &self.risk_classifier,
+        );
+
         if *disconnect_rx.borrow() {
             return DaemonMessage::Error {
                 code: "client_disconnected".to_owned(),
@@ -1341,6 +1366,10 @@ impl ControlPlane {
 
             inner.persisting.insert(approval_id);
             inner.exact.insert(approval_id, exact);
+            let panes = [request.pane_id, asker];
+            inner
+                .origins
+                .insert(approval_id, AskOrigin { level, panes });
 
             let new_record = NewApprovalRecord {
                 approval_id: pending.approval_id.0,
@@ -1465,6 +1494,24 @@ impl ControlPlane {
             timestamp_ms: persist_created_ms,
         })
         .await;
+
+        if let Some(decider) = rule
+            && !*disconnect_rx.borrow()
+        {
+            let resolved = self
+                .resolve_approval(
+                    approval_id,
+                    payload_sha256,
+                    ApprovalDecision::Approve,
+                    None,
+                    Resolver::Rule(decider),
+                )
+                .await;
+            // Left pending, so it waits for the person like any other.
+            if let Err(fail) = resolved {
+                tracing::debug!(%approval_id, error = ?fail.into_error_message(), "not approved at once");
+            }
+        }
 
         let should_broadcast = !*disconnect_rx.borrow() && {
             let inner = self.lock_broker();
@@ -1727,6 +1774,25 @@ impl ControlPlane {
         }
     }
 
+    pub(crate) fn set_approval_level(&self, level: ApprovalLevel) {
+        self.level.set(level);
+    }
+
+    pub(crate) async fn list_decisions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ApprovalDecisionRecord>, DaemonError> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let decided = self.store.list_deciders(limit).await?;
+        Ok(decided
+            .into_iter()
+            .map(|(hook_event_id, decider)| ApprovalDecisionRecord {
+                hook_event_id,
+                decider: map_decider(decider),
+            })
+            .collect())
+    }
+
     /// The exact command of the approval that is still open under this id and digest. `None`
     /// when the hook sent none. Not found once a resolution has started or the text was dropped.
     pub(crate) fn exact_command(
@@ -1765,6 +1831,7 @@ impl ControlPlane {
         expected_payload_sha256: [u8; 32],
         decision: ApprovalDecision,
         reason: Option<String>,
+        resolver: Resolver,
     ) -> Result<ResolvedApproval, ResolveFailure> {
         if reason
             .as_ref()
@@ -1787,7 +1854,9 @@ impl ControlPlane {
                 outcome: ApprovalOutcome,
                 pane_id: Option<PaneId>,
                 summary: String,
+                decider: ApprovalDecider,
             },
+            Refused(&'static str),
             ClaimedExpired {
                 payload_sha256: [u8; 32],
             },
@@ -1798,6 +1867,8 @@ impl ControlPlane {
 
         let claim = {
             let mut inner = self.lock_broker();
+            let current = self.level.get();
+            let origin = inner.origins.get(&approval_id).copied();
             if inner.persisting.contains(&approval_id) {
                 ResolveClaim::Rejected(CasRejectReason::NotFound)
             } else if inner.resolving.contains(&approval_id) {
@@ -1821,7 +1892,10 @@ impl ControlPlane {
                             .waiters
                             .get(&approval_id)
                             .is_some_and(|tx| !tx.is_closed());
-                        if has_live_waiter {
+                        let allowed = authorize(resolver, decision, current, origin);
+                        if let (true, Err(why)) = (has_live_waiter, allowed) {
+                            ResolveClaim::Refused(why)
+                        } else if let (true, Ok(decider)) = (has_live_waiter, allowed) {
                             let pane_id = entry.pane_id;
                             let summary = entry.summary.clone();
                             inner.resolving.insert(approval_id);
@@ -1836,6 +1910,7 @@ impl ControlPlane {
                                 outcome,
                                 pane_id,
                                 summary,
+                                decider,
                             }
                         } else {
                             let digest = entry.payload_sha256;
@@ -1865,6 +1940,7 @@ impl ControlPlane {
             ResolveClaim::Rejected(reason) => Err(ResolveFailure::Cas(reason)),
             ResolveClaim::CasConflict => Err(ResolveFailure::CasConflict),
             ResolveClaim::PaneClosing => Err(ResolveFailure::PaneClosing),
+            ResolveClaim::Refused(why) => Err(ResolveFailure::Refused(why)),
             ResolveClaim::ClaimedExpired { payload_sha256 } => {
                 let mut resolving_guard = ResolvingGuard {
                     control_plane: self,
@@ -1941,6 +2017,7 @@ impl ControlPlane {
                 outcome,
                 pane_id,
                 summary,
+                decider,
             } => {
                 let mut resolving_guard = ResolvingGuard {
                     control_plane: self,
@@ -1955,11 +2032,12 @@ impl ControlPlane {
 
                 let store_res = self
                     .store
-                    .resolve_approval_cas(
+                    .resolve_approval_decided(
                         approval_id.0,
                         expected_payload_sha256,
                         map_store_outcome(resolution.outcome),
                         resolution.resolved_at_ms,
+                        Some(map_store_decider(decider)),
                     )
                     .await;
 
@@ -2040,7 +2118,11 @@ impl ControlPlane {
                         prefix: EventPrefix::ApprovalResolution,
                         stored_body,
                         pane_id,
-                        actor: TimelineActor::User,
+                        actor: if decider == ApprovalDecider::Person {
+                            TimelineActor::User
+                        } else {
+                            TimelineActor::System
+                        },
                         title: &summary,
                         body: &body,
                         timestamp_ms: resolution.resolved_at_ms,
@@ -2116,6 +2198,7 @@ impl ControlPlane {
                 continue;
             }
             inner.exact.remove(&id);
+            inner.origins.remove(&id);
             if inner.persisting.contains(&id) {
                 inner
                     .superseded_during_persist
@@ -2164,6 +2247,7 @@ impl ControlPlane {
         let mut inner = self.lock_broker();
         inner.shutting_down = true;
         inner.exact.clear();
+        inner.origins.clear();
         for id in inner.state.all_pending_ids() {
             if inner.persisting.contains(&id) {
                 inner
@@ -3109,6 +3193,28 @@ fn hook_record_to_summary(redactor: &Redactor, record: HookEventRecord) -> HookE
     }
 }
 
+fn map_store_decider(decider: ApprovalDecider) -> Decider {
+    match decider {
+        ApprovalDecider::Person => Decider::Person,
+        ApprovalDecider::ReadOnlyCommand => Decider::ReadOnlyCommand,
+        ApprovalDecider::FullAutomation => Decider::FullAutomation,
+        ApprovalDecider::AgentInPane(pane) => Decider::AgentInPane(pane.0),
+        ApprovalDecider::CommandLine => Decider::CommandLine,
+        ApprovalDecider::UnknownCaller => Decider::UnknownCaller,
+    }
+}
+
+fn map_decider(decider: Decider) -> ApprovalDecider {
+    match decider {
+        Decider::Person => ApprovalDecider::Person,
+        Decider::ReadOnlyCommand => ApprovalDecider::ReadOnlyCommand,
+        Decider::FullAutomation => ApprovalDecider::FullAutomation,
+        Decider::AgentInPane(pane) => ApprovalDecider::AgentInPane(PaneId(pane)),
+        Decider::CommandLine => ApprovalDecider::CommandLine,
+        Decider::UnknownCaller => ApprovalDecider::UnknownCaller,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -3120,6 +3226,9 @@ mod tests {
     use termoth_adapters::PackAsk;
 
     use super::*;
+    use crate::approval_policy::Caller;
+
+    const APP: Resolver = Resolver::App(Caller::Outside);
     use crate::{StoreConfig, read_framed};
 
     #[test]
@@ -3188,7 +3297,14 @@ mod tests {
                 timeout_ms: 30_000,
             };
             submitter
-                .submit_approval(request, disconnect_rx, permit, None, None, |_| false)
+                .submit_approval(
+                    request,
+                    disconnect_rx,
+                    permit,
+                    None,
+                    None,
+                    (None, |_| false),
+                )
                 .await
         });
 
@@ -3207,7 +3323,7 @@ mod tests {
             tokio::task::yield_now().await;
         };
         let resolved = control_plane
-            .resolve_approval(approval_id, digest, ApprovalDecision::Approve, None)
+            .resolve_approval(approval_id, digest, ApprovalDecision::Approve, None, APP)
             .await
             .map_err(|err| format!("{err:?}"))?;
         assert!(resolved.applied);
@@ -3257,7 +3373,14 @@ mod tests {
                 ..status_request()
             };
             submitter
-                .submit_approval(request, disconnect_rx, permit, None, None, |_| false)
+                .submit_approval(
+                    request,
+                    disconnect_rx,
+                    permit,
+                    None,
+                    None,
+                    (None, |_| false),
+                )
                 .await
         });
         let deadline = Instant::now() + LIMIT;
@@ -3271,7 +3394,7 @@ mod tests {
 
         control_plane.refuse_approvals_for(PaneId(3));
         let approved = control_plane
-            .resolve_approval(approval_id, [7; 32], ApprovalDecision::Approve, None)
+            .resolve_approval(approval_id, [7; 32], ApprovalDecision::Approve, None, APP)
             .await;
         assert!(matches!(approved, Err(ResolveFailure::PaneClosing)));
         assert!(
@@ -3336,9 +3459,14 @@ mod tests {
         let submitter = Arc::clone(&control_plane);
         let submit = tokio::spawn(async move {
             submitter
-                .submit_approval(status_request(), disconnect_rx, permit, None, None, |_| {
-                    false
-                })
+                .submit_approval(
+                    status_request(),
+                    disconnect_rx,
+                    permit,
+                    None,
+                    None,
+                    (None, |_| false),
+                )
                 .await
         });
 
@@ -3419,7 +3547,7 @@ mod tests {
                 permit,
                 None,
                 None,
-                |_| false,
+                (None, |_| false),
             ));
             let _ = submit
                 .as_mut()

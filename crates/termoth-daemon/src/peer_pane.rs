@@ -11,6 +11,7 @@ use termoth_protocol::{
 };
 use termoth_pty::{ProcessLineage, process_lineage_reader};
 
+use crate::approval_policy::Caller;
 use crate::control_plane::MAX_BLOCKING_IO_CONCURRENCY;
 
 const MAX_ANCESTORS: usize = 32;
@@ -62,16 +63,7 @@ impl PeerLocator {
         daemon_pid: u32,
         read: impl Fn(u32) -> Option<ProcessLineage>,
     ) -> Vec<MthopPeerLocated> {
-        // A pid two panes claim belongs to neither for sure.
-        let mut shells: HashMap<u32, Option<PaneId>> = HashMap::new();
-        for pane in panes {
-            if let Some(pid) = pane.shell_pid {
-                shells
-                    .entry(pid)
-                    .and_modify(|claim| *claim = None)
-                    .or_insert(Some(pane.pane_id));
-            }
-        }
+        let shells = shells_of(panes);
         // A launcher runs one session at a time, so a pid on two live rows is stale on one.
         let mut rows: HashMap<u32, usize> = HashMap::new();
         for pid in sessions.iter().filter_map(|session| session.pid) {
@@ -142,39 +134,90 @@ impl PeerLocator {
     }
 }
 
+/// Where the process on the other end of a connection stands. It is outside every terminal only
+/// when its ancestry was read up to the top without meeting a pane's shell.
+pub(crate) fn caller_of(pid: Option<u32>, panes: &[PanePidInfo], daemon_pid: u32) -> Caller {
+    match pid {
+        None => Caller::Unknown,
+        // The app running its own daemon.
+        Some(pid) if pid == daemon_pid => Caller::Outside,
+        Some(pid) => ancestry(
+            pid,
+            u64::MAX,
+            &shells_of(panes),
+            daemon_pid,
+            process_lineage_reader(),
+        ),
+    }
+}
+
+/// Each pane's shell. A pid two panes claim belongs to neither for sure.
+fn shells_of(panes: &[PanePidInfo]) -> HashMap<u32, Option<PaneId>> {
+    let mut shells: HashMap<u32, Option<PaneId>> = HashMap::new();
+    for pane in panes {
+        if let Some(pid) = pane.shell_pid {
+            shells
+                .entry(pid)
+                .and_modify(|claim| *claim = None)
+                .or_insert(Some(pane.pane_id));
+        }
+    }
+    shells
+}
+
 /// The pane whose shell is `pid` or one of its ancestors. `pid` and `used_at_ms` are what the bus
-/// declares; only the ancestry is read from the OS. A process id is reused once its owner exits,
-/// so the session's process must have started before the bus last used the row, each parent no
-/// later than its child, and the shell must be this daemon's own child. The result may be used to
-/// focus a pane; it never proves who the session is.
+/// declares; only the ancestry is read from the OS. The result may be used to focus a pane; it
+/// never proves who the session is.
 fn pane_of(
     pid: u32,
     used_at_ms: u64,
     shells: &HashMap<u32, Option<PaneId>>,
     daemon_pid: u32,
-    mut lineage: impl FnMut(u32) -> Option<ProcessLineage>,
+    lineage: impl FnMut(u32) -> Option<ProcessLineage>,
 ) -> Option<PaneId> {
+    match ancestry(pid, used_at_ms, shells, daemon_pid, lineage) {
+        Caller::InPane(pane) => Some(pane),
+        Caller::Outside | Caller::Unknown => None,
+    }
+}
+
+/// Walks from `pid` towards the top. A process id is reused once its owner exits, so the process
+/// must have started before `used_at_ms`, each parent no later than its child, and the shell must
+/// be this daemon's own child. Any doubt is [`Caller::Unknown`].
+fn ancestry(
+    pid: u32,
+    used_at_ms: u64,
+    shells: &HashMap<u32, Option<PaneId>>,
+    daemon_pid: u32,
+    mut lineage: impl FnMut(u32) -> Option<ProcessLineage>,
+) -> Caller {
     let mut current = pid;
-    let mut info = lineage(pid)?;
+    let Some(mut info) = lineage(pid) else {
+        return Caller::Unknown;
+    };
     if info.started_at_ms > used_at_ms.saturating_add(CLOCK_TOLERANCE_MS) {
-        return None;
+        return Caller::Unknown;
     }
     let mut seen = HashSet::new();
     while seen.len() < MAX_ANCESTORS && seen.insert(current) {
         if let Some(&claim) = shells.get(&current) {
-            return claim.filter(|_| info.parent_pid == daemon_pid);
+            return claim
+                .filter(|_| info.parent_pid == daemon_pid)
+                .map_or(Caller::Unknown, Caller::InPane);
         }
         if info.parent_pid <= 1 {
-            return None;
+            return Caller::Outside;
         }
-        let parent = lineage(info.parent_pid)?;
+        let Some(parent) = lineage(info.parent_pid) else {
+            return Caller::Unknown;
+        };
         if parent.started_at_ms > info.started_at_ms {
-            return None;
+            return Caller::Unknown;
         }
         current = info.parent_pid;
         info = parent;
     }
-    None
+    Caller::Unknown
 }
 
 #[cfg(test)]

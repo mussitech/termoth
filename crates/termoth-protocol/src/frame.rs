@@ -8,7 +8,7 @@ use crate::ProtocolError;
 pub const PROTOCOL_MAJOR: u16 = 1;
 
 /// Current wire protocol minor version (additive backward-compatible changes increment minor).
-pub const PROTOCOL_MINOR: u16 = 21;
+pub const PROTOCOL_MINOR: u16 = 23;
 
 /// Four-byte envelope magic identifying Termoth IPC frames.
 pub const MAGIC: [u8; 4] = *b"TMTH";

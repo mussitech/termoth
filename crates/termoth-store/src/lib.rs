@@ -37,10 +37,10 @@ use rusqlite::{Connection, OpenFlags};
 
 pub use clear_text::ClearTextError;
 pub use closed::{
-    AgentTag, EventPrefix, HookPoint, HookSource, NOT_KEPT, NewApprovalRecord, NewCommandBlock,
-    NewHookEventRecord, NewNotification, NewPane, NewProject, NewTimelineEventRecord, NewWorkspace,
-    NotificationSource, RowId, TimelineBody, TimelineEventId, TimelineKind, TimelineLabel,
-    ToolName,
+    AgentTag, Decider, EventPrefix, HookPoint, HookSource, NOT_KEPT, NewApprovalRecord,
+    NewCommandBlock, NewHookEventRecord, NewNotification, NewPane, NewProject,
+    NewTimelineEventRecord, NewWorkspace, NotificationSource, RowId, TimelineBody, TimelineEventId,
+    TimelineKind, TimelineLabel, ToolName,
 };
 pub use fs_security::{default_db_path, prepare_database_dir};
 pub use migrations::CURRENT_SCHEMA_VERSION;

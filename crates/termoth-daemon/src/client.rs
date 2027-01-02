@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
-    AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
+    AGENT_REPORTS_MIN_MINOR, APPROVAL_POLICY_MIN_MINOR, AgentReport, ApprovalDecision,
+    ApprovalDecisionRecord, ApprovalId, ApprovalLevel, ApprovalPolicyRequest, ClientMessage,
     DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
     EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome, FindStep,
     HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
@@ -534,6 +535,34 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MTHOP_QUOTA_MIN_MINOR)
     }
 
+    /// Sets how much the daemon approves on its own, which it takes only from the app. `false`
+    /// from a daemon too old to have levels.
+    pub async fn set_approval_level(&self, level: ApprovalLevel) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return Ok(false);
+        }
+        let request = ApprovalPolicyRequest::SetLevel(level);
+        match self.request(ClientMessage::ApprovalPolicy(request)).await? {
+            DaemonMessage::ApprovalLevelSet(set) if set == level => Ok(true),
+            other => Err(unexpected_reply("ApprovalLevelSet", &other)),
+        }
+    }
+
+    /// Who decided the newest approvals, by hook event. Empty from a daemon too old to say.
+    pub async fn approval_decisions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ApprovalDecisionRecord>, DaemonError> {
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return Ok(Vec::new());
+        }
+        let request = ApprovalPolicyRequest::ListDecisions { limit };
+        match self.request(ClientMessage::ApprovalPolicy(request)).await? {
+            DaemonMessage::ApprovalDecisions(decisions) => Ok(decisions),
+            other => Err(unexpected_reply("ApprovalDecisions", &other)),
+        }
+    }
+
     /// Sets the values given; the daemon keeps the absent ones. `false` from a daemon too old to
     /// take them.
     pub async fn set_daemon_settings(&self, settings: DaemonSettings) -> Result<bool, DaemonError> {
@@ -698,6 +727,7 @@ impl DaemonClient {
     }
 
     /// Resolves a pending CAS approval request using its exact 32-byte `expected_payload_sha256`.
+    /// The daemon takes it as a command line's or an agent's answer, and may refuse an approval.
     pub async fn resolve_approval(
         &self,
         approval_id: ApprovalId,
@@ -718,6 +748,33 @@ impl DaemonClient {
                 decision,
             },
         };
+        self.resolved(msg).await
+    }
+
+    /// The person's own answer, which only the app gives.
+    pub async fn resolve_approval_as_person(
+        &self,
+        approval_id: ApprovalId,
+        expected_payload_sha256: [u8; 32],
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    ) -> Result<ApprovalResolutionAck, DaemonError> {
+        // A daemon from before the levels takes any answer.
+        if self.daemon_minor().await? < APPROVAL_POLICY_MIN_MINOR {
+            return self
+                .resolve_approval(approval_id, expected_payload_sha256, decision, reason)
+                .await;
+        }
+        self.resolved(ClientMessage::ResolveApprovalAsPerson {
+            approval_id,
+            expected_payload_sha256,
+            decision,
+            reason,
+        })
+        .await
+    }
+
+    async fn resolved(&self, msg: ClientMessage) -> Result<ApprovalResolutionAck, DaemonError> {
         match self.request(msg).await? {
             DaemonMessage::ApprovalResolved {
                 approval_id,
@@ -1087,7 +1144,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::AgentStates { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
-        | DaemonMessage::DaemonSettings(_) => None,
+        | DaemonMessage::DaemonSettings(_)
+        | DaemonMessage::ApprovalLevelSet(_)
+        | DaemonMessage::ApprovalDecisions(_) => None,
     }
 }
 
@@ -1132,6 +1191,8 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
         DaemonMessage::FindResult { .. } => "FindResult",
         DaemonMessage::DaemonSettings(_) => "DaemonSettings",
+        DaemonMessage::ApprovalLevelSet(_) => "ApprovalLevelSet",
+        DaemonMessage::ApprovalDecisions(_) => "ApprovalDecisions",
     };
     DaemonError::UnexpectedReply { expected, actual }
 }

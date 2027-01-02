@@ -7,6 +7,7 @@
 //! bounded strictly by [`MAX_FRAME_BYTES`] (16 MiB) and validated against
 //! [`MAGIC`] (`TMTH`) and [`PROTOCOL_MAJOR`] before deserializing `T`.
 
+mod approval_policy;
 mod exact;
 mod find;
 mod frame;
@@ -15,6 +16,10 @@ mod messages;
 mod process_names;
 mod settings;
 
+pub use approval_policy::{
+    APPROVAL_POLICY_MIN_MINOR, ApprovalDecider, ApprovalDecisionRecord, ApprovalLevel,
+    ApprovalPolicyRequest,
+};
 pub use exact::{
     EXACT_COMMAND_MIN_MINOR, ExactCommand, ExactPart, ExactText, MAX_EXACT_COMMAND_BYTES,
     MAX_EXACT_WORDS,

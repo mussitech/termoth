@@ -10,15 +10,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    AgentReport, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail, KeyEvent,
-    MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
+    AgentReport, ApprovalDecision, ApprovalId, ApprovalPolicyRequest, ClientMessage, ClientRequest,
+    DaemonMessage, FindOutcome, HookDetail, KeyEvent, MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS,
+    MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo,
+    PaneStatus, PaneWait, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::approval_policy::{Caller, Resolver};
 use crate::control_plane::{
     ControlPlane, MthopWatcherHandle, refused_at_shutdown, sanitize_ipc_error_message,
 };
@@ -32,12 +34,12 @@ use crate::pane_actor::{
     validate_terminal_size,
 };
 use crate::pane_start::PaneStarts;
-use crate::peer_pane::PeerLocator;
+use crate::peer_pane::{PeerLocator, caller_of};
 use crate::settings::LiveSettings;
 use crate::store_worker::StoreHandle;
 use crate::transport::{
     BoundListener, ClientOutbound, EndpointClaim, IpcEndpoint, OutboundStatus, SharedStream,
-    read_framed,
+    peer_pid, read_framed,
 };
 use crate::{DaemonConfig, DaemonError};
 
@@ -675,8 +677,14 @@ enum DispatchOutcome {
 
 /// What one connection holds of the panes.
 struct ConnectionPanes {
+    peer_pid: Option<u32>,
     attached: HashSet<PaneId>,
     find_slots: Arc<Semaphore>,
+}
+
+/// Where a connection's process stands now, among the panes as they are now.
+fn caller(state: &DaemonState, peer_pid: Option<u32>) -> Caller {
+    caller_of(peer_pid, &state.list_pane_pids(), std::process::id())
 }
 
 async fn handle_connection(
@@ -685,6 +693,7 @@ async fn handle_connection(
     _conn_permit: OwnedSemaphorePermit,
 ) {
     let client_id: ClientId = state.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let peer_pid = peer_pid(&stream);
     let mut reader = SharedStream::new(stream);
     let writer = reader.clone();
     let (outbound, outbound_rx) = ClientOutbound::channel();
@@ -699,6 +708,7 @@ async fn handle_connection(
     let conn_quota_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_QUOTA_PER_CONN));
     let conn_support_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN));
     let mut panes = ConnectionPanes {
+        peer_pid,
         attached: HashSet::new(),
         find_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_FINDS_PER_CONN)),
     };
@@ -791,6 +801,10 @@ async fn handle_connection(
                         // Spawn blocking approval waits onto the connection's `JoinSet` so
                         // this connection (and every other connection) stays responsive for
                         // `ResolveApproval`, `ListPendingAsks`, and disconnect detection.
+                        let asker = match caller(&state, peer_pid) {
+                            Caller::InPane(pane) => Some(pane),
+                            Caller::Outside | Caller::Unknown => None,
+                        };
                         let cp = Arc::clone(&state.control_plane);
                         let panes = Arc::clone(&state);
                         let refusal = refused_at_shutdown(&request.agent_kind, &request.hook_event);
@@ -807,7 +821,7 @@ async fn handle_connection(
                                     pending_permit,
                                     hook_detail,
                                     exact,
-                                    move |pane_id| !panes.has_pane(pane_id),
+                                    (asker, move |pane_id| !panes.has_pane(pane_id)),
                                 ) => reply,
                                 () = cp.shutdown_grace_elapsed() => {
                                     tracing::warn!(
@@ -1302,35 +1316,50 @@ async fn dispatch_client_message(
             approval_id,
             expected_payload_sha256,
             decision,
-        } => match state
-            .control_plane
-            .resolve_approval(approval_id, expected_payload_sha256, decision, None)
-            .await
-        {
-            Ok(resolved) => DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
-                approval_id,
-                applied: resolved.applied,
-                reason: resolved.reason,
-            }),
-            Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
-        },
+        } => {
+            let resolver = Resolver::Other(caller(state, panes.peer_pid));
+            let answer = (approval_id, expected_payload_sha256, decision, None);
+            resolve_reply(state, resolver, answer).await
+        }
         ClientMessage::ResolveApprovalWithReason {
             approval_id,
             expected_payload_sha256,
             decision,
             reason,
-        } => match state
-            .control_plane
-            .resolve_approval(approval_id, expected_payload_sha256, decision, reason)
-            .await
-        {
-            Ok(resolved) => DispatchOutcome::Reply(DaemonMessage::ApprovalResolved {
-                approval_id,
-                applied: resolved.applied,
-                reason: resolved.reason,
-            }),
-            Err(fail) => DispatchOutcome::Reply(fail.into_error_message()),
-        },
+        } => {
+            let resolver = Resolver::Other(caller(state, panes.peer_pid));
+            let answer = (approval_id, expected_payload_sha256, decision, reason);
+            resolve_reply(state, resolver, answer).await
+        }
+        ClientMessage::ResolveApprovalAsPerson {
+            approval_id,
+            expected_payload_sha256,
+            decision,
+            reason,
+        } => {
+            let resolver = Resolver::App(caller(state, panes.peer_pid));
+            let answer = (approval_id, expected_payload_sha256, decision, reason);
+            resolve_reply(state, resolver, answer).await
+        }
+        ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::SetLevel(level)) => {
+            DispatchOutcome::Reply(if caller(state, panes.peer_pid) == Caller::Outside {
+                state.control_plane.set_approval_level(level);
+                DaemonMessage::ApprovalLevelSet(level)
+            } else {
+                DaemonMessage::Error {
+                    code: "approval_level_refused".to_owned(),
+                    message: "the approval level is changed only by the app".to_owned(),
+                }
+            })
+        }
+        ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::ListDecisions { limit }) => {
+            match state.control_plane.list_decisions(limit).await {
+                Ok(decisions) => {
+                    DispatchOutcome::Reply(DaemonMessage::ApprovalDecisions(decisions))
+                }
+                Err(err) => DispatchOutcome::Reply(error_reply("hooks_failed", &err)),
+            }
+        }
         ClientMessage::SubmitApproval(_)
         | ClientMessage::ForgetMthopSessions { .. }
         | ClientMessage::ResumeMthopSession { .. }
@@ -1422,6 +1451,26 @@ async fn dispatch_client_message(
         }
         ClientMessage::Shutdown => DispatchOutcome::Handled,
     }
+}
+
+async fn resolve_reply(
+    state: &Arc<DaemonState>,
+    resolver: Resolver,
+    answer: (ApprovalId, [u8; 32], ApprovalDecision, Option<String>),
+) -> DispatchOutcome {
+    let (approval_id, digest, decision, reason) = answer;
+    let resolved = state
+        .control_plane
+        .resolve_approval(approval_id, digest, decision, reason, resolver)
+        .await;
+    DispatchOutcome::Reply(match resolved {
+        Ok(resolved) => DaemonMessage::ApprovalResolved {
+            approval_id,
+            applied: resolved.applied,
+            reason: resolved.reason,
+        },
+        Err(fail) => fail.into_error_message(),
+    })
 }
 
 async fn active_pane_cwds(state: &Arc<DaemonState>) -> Vec<(PaneId, PathBuf)> {

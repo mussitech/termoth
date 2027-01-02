@@ -254,7 +254,7 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
             ApprovalDecision::Approve
         };
         let ack = client
-            .resolve_approval(
+            .resolve_approval_as_person(
                 request.approval_id,
                 digest,
                 decision,
@@ -287,7 +287,7 @@ async fn no_text_from_an_agent_or_a_shell_reaches_the_database_or_the_log()
     let request = next_approval(&mut events).await?;
     let digest = compute_payload_sha256(b"direct");
     let ack = client
-        .resolve_approval(request.approval_id, digest, ApprovalDecision::Deny, None)
+        .resolve_approval_as_person(request.approval_id, digest, ApprovalDecision::Deny, None)
         .await?;
     assert!(ack.applied);
     let _refused = tokio::time::timeout(WAIT, submission).await??;

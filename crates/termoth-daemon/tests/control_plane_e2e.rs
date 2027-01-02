@@ -18,11 +18,11 @@ use termoth_hook::{
     execute_hook_bytes, pane_of_daemon,
 };
 use termoth_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
-    ClientMessage, DaemonMessage, Envelope, FRAME_HEADER_LEN, HookEventCursor, HookEventNotice,
-    HookHistoryQuery, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority, PendingAskSource,
-    PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
-    encode_frame,
+    ApprovalDecider, ApprovalDecision, ApprovalId, ApprovalLevel, ApprovalOutcome, ApprovalRequest,
+    ApprovalRiskLevel, ClientMessage, DaemonMessage, Envelope, FRAME_HEADER_LEN, HookEventCursor,
+    HookEventNotice, HookHistoryQuery, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority,
+    PendingAskSource, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
+    TimelineActor, encode_frame,
 };
 #[cfg(unix)]
 use termoth_protocol::{KeyModifiers, MouseButton, MouseInput, MousePosition};
@@ -286,7 +286,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
     let mut bad_digest = expected_allow_digest;
     bad_digest[0] ^= 0xff;
     let bad_res = observer
-        .resolve_approval(req.approval_id, bad_digest, ApprovalDecision::Approve, None)
+        .resolve_approval_as_person(req.approval_id, bad_digest, ApprovalDecision::Approve, None)
         .await;
     assert!(
         matches!(
@@ -305,7 +305,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
 
     // Exact SHA-256 digest approves cleanly and unblocks `termoth-hook` with exact Claude JSON.
     let ack = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             req.approval_id,
             expected_allow_digest,
             ApprovalDecision::Approve,
@@ -333,7 +333,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
 
     // Duplicate resolution MUST be rejected without overwriting state.
     let dup_res = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             req.approval_id,
             expected_allow_digest,
             ApprovalDecision::Deny,
@@ -375,7 +375,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
     assert_eq!(deny_req.payload_sha256, expected_deny_digest);
 
     let deny_ack = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             deny_req.approval_id,
             expected_deny_digest,
             ApprovalDecision::Deny,
@@ -425,7 +425,7 @@ async fn termoth_hook_cas_approval_round_trip_allow_deny_and_wrong_sha256_reject
     assert!(!escalated_req.redacted_command.contains(&fake_aws));
 
     let _ = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             escalated_req.approval_id,
             downgraded_digest,
             ApprovalDecision::Deny,
@@ -978,7 +978,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         assert_eq!(req1.approval_id, ApprovalId(1));
 
         let _ = client
-            .resolve_approval(req1.approval_id, digest1, ApprovalDecision::Approve, None)
+            .resolve_approval_as_person(req1.approval_id, digest1, ApprovalDecision::Approve, None)
             .await?;
         let outcome1 = tokio::time::timeout(Duration::from_secs(10), submit_task)
             .await
@@ -1039,7 +1039,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         );
 
         let _ = client
-            .resolve_approval(req2.approval_id, digest2, ApprovalDecision::Approve, None)
+            .resolve_approval_as_person(req2.approval_id, digest2, ApprovalDecision::Approve, None)
             .await?;
         let outcome2 = tokio::time::timeout(Duration::from_secs(10), submit_task)
             .await
@@ -1111,7 +1111,7 @@ async fn daemon_restart_preserves_monotonic_approval_watermark_after_prune()
         );
 
         let _ = client
-            .resolve_approval(req4.approval_id, digest4, ApprovalDecision::Approve, None)
+            .resolve_approval_as_person(req4.approval_id, digest4, ApprovalDecision::Approve, None)
             .await?;
         let _ = tokio::time::timeout(Duration::from_secs(10), submit_task)
             .await
@@ -1346,7 +1346,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
 
     // Oversized resolve reason & wrong SHA-256 must both fail without corrupting pending state.
     let oversized_resolve = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             req.approval_id,
             evasion_digest,
             ApprovalDecision::Deny,
@@ -1361,7 +1361,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
     let mut wrong_digest = evasion_digest;
     wrong_digest[31] ^= 0x01;
     let mismatch_res = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             req.approval_id,
             wrong_digest,
             ApprovalDecision::Approve,
@@ -1374,7 +1374,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
     ));
 
     let ack = observer
-        .resolve_approval(
+        .resolve_approval_as_person(
             req.approval_id,
             evasion_digest,
             ApprovalDecision::Approve,
@@ -1535,7 +1535,7 @@ async fn evasion_sanitization_input_caps_cas_retry_and_list_hook_events_regressi
         }
 
         let hook_ack = observer
-            .resolve_approval(
+            .resolve_approval_as_person(
                 hook_req.approval_id,
                 digest,
                 ApprovalDecision::Approve,
@@ -1764,7 +1764,7 @@ async fn multiplexed_submit_approval_and_split_frame_cancel_safety() -> Result<(
         "expected in-flight SubmitApproval to be visible over the same connection"
     );
     let ack1 = mux
-        .resolve_approval(req1.approval_id, digest_1, ApprovalDecision::Approve, None)
+        .resolve_approval_as_person(req1.approval_id, digest_1, ApprovalDecision::Approve, None)
         .await?;
     assert!(ack1.applied);
 
@@ -1812,7 +1812,7 @@ async fn multiplexed_submit_approval_and_split_frame_cancel_safety() -> Result<(
     raw.flush().await?;
 
     let ack2 = mux
-        .resolve_approval(req2.approval_id, digest_2, ApprovalDecision::Approve, None)
+        .resolve_approval_as_person(req2.approval_id, digest_2, ApprovalDecision::Approve, None)
         .await?;
     assert!(ack2.applied);
 
@@ -1921,7 +1921,7 @@ async fn only_the_endpoint_owner_touches_the_store() -> Result<(), Box<dyn Error
     }
 
     let ack = client
-        .resolve_approval(request.approval_id, digest, ApprovalDecision::Approve, None)
+        .resolve_approval_as_person(request.approval_id, digest, ApprovalDecision::Approve, None)
         .await?;
     assert!(
         ack.applied,
@@ -2260,7 +2260,7 @@ async fn approval_outliving_its_requester_is_recorded_once_as_not_delivered()
     let watcher = DaemonClient::connect(&endpoint).await?;
     let approve = tokio::spawn(async move {
         observer
-            .resolve_approval(
+            .resolve_approval_as_person(
                 request.approval_id,
                 request.payload_sha256,
                 ApprovalDecision::Approve,
@@ -2312,5 +2312,93 @@ async fn approval_outliving_its_requester_is_recorded_once_as_not_delivered()
         .filter(|event| event.body == not_delivered)
         .count();
     assert_eq!(recorded, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDirGuard::new("lvl")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+    let (client, mut events) = connect_observer(&endpoint).await?;
+
+    let ask = |command: &str| {
+        let stdin = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string()
+        .into_bytes();
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.endpoint = Some(endpoint.clone());
+        opts.timeout_ms = 30_000;
+        tokio::spawn(async move { execute_hook_bytes(&stdin, &opts).await })
+    };
+
+    // Before the app has said a level, even a harmless command waits for it.
+    let first = ask("ls");
+    let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    let refused = client
+        .resolve_approval(
+            req.approval_id,
+            req.payload_sha256,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(DaemonError::Remote { ref code, .. }) if code == "approval_refused"),
+        "{refused:?}"
+    );
+    client
+        .resolve_approval_as_person(
+            req.approval_id,
+            req.payload_sha256,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await?;
+    assert!(first.await?.contains("allow"));
+
+    assert!(client.set_approval_level(ApprovalLevel::RiskyOnly).await?);
+    let harmless = tokio::time::timeout(Duration::from_secs(10), ask("ls")).await??;
+    assert!(harmless.contains("allow"), "{harmless}");
+
+    let second = ask("rm notes.txt");
+    let req = loop {
+        let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        if req.redacted_command.contains("rm") {
+            break req;
+        }
+    };
+    client
+        .resolve_approval(
+            req.approval_id,
+            req.payload_sha256,
+            ApprovalDecision::Approve,
+            None,
+        )
+        .await?;
+    assert!(second.await?.contains("allow"));
+
+    let decided: Vec<ApprovalDecider> = client
+        .approval_decisions(10)
+        .await?
+        .iter()
+        .map(|record| record.decider)
+        .collect();
+    assert_eq!(
+        decided,
+        [
+            ApprovalDecider::CommandLine,
+            ApprovalDecider::ReadOnlyCommand,
+            ApprovalDecider::Person
+        ]
+    );
     Ok(())
 }

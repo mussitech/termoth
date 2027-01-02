@@ -103,6 +103,43 @@ impl HookPoint {
     }
 }
 
+/// Who decided an approval: a closed value, and the pane for an agent's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decider {
+    Person,
+    ReadOnlyCommand,
+    FullAutomation,
+    AgentInPane(u64),
+    CommandLine,
+    UnknownCaller,
+}
+
+impl Decider {
+    pub(crate) const fn columns(self) -> (&'static str, Option<u64>) {
+        match self {
+            Self::Person => ("person", None),
+            Self::ReadOnlyCommand => ("read_only", None),
+            Self::FullAutomation => ("full_automation", None),
+            Self::AgentInPane(pane) => ("pane", Some(pane)),
+            Self::CommandLine => ("command_line", None),
+            Self::UnknownCaller => ("unknown", None),
+        }
+    }
+
+    /// `None` for text this program did not write.
+    pub(crate) fn from_columns(decider: &str, pane: Option<u64>) -> Option<Self> {
+        match (decider, pane) {
+            ("person", _) => Some(Self::Person),
+            ("read_only", _) => Some(Self::ReadOnlyCommand),
+            ("full_automation", _) => Some(Self::FullAutomation),
+            ("pane", Some(pane)) => Some(Self::AgentInPane(pane)),
+            ("command_line", _) => Some(Self::CommandLine),
+            ("unknown", _) => Some(Self::UnknownCaller),
+            _ => None,
+        }
+    }
+}
+
 const KNOWN_TOOLS: &[&str] = &[
     "Agent",
     "AskUserQuestion",

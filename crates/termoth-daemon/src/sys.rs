@@ -575,6 +575,26 @@ pub(crate) mod win {
     }
 }
 
+/// The process at the other end of a Unix socket, which `peer_creds` does not give on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_pid(socket: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>()).ok()?;
+    // SAFETY: `pid` is a valid output buffer of `len` bytes, and the descriptor is borrowed open.
+    let failed = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::from_mut(&mut pid).cast(),
+            &mut len,
+        )
+    } != 0;
+    u32::try_from(pid).ok().filter(|pid| !failed && *pid > 0)
+}
+
 /// The highest descriptor number [`start_isolated`] goes through.
 // shortcut: one call per number up to the limit; read the open ones instead if a descriptor above
 // this ever shows up.
