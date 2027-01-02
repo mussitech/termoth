@@ -286,7 +286,7 @@ impl WorkspaceView {
             .ui_state_saver
             .as_ref()
             .and_then(|saver| saver.hold_notice());
-        changed |= std::mem::replace(&mut self.notices.layout, held) != held;
+        changed |= self.notices.layout_held(held);
         // Reads files, so only while something waits.
         let waiting = |view: &Self| {
             (

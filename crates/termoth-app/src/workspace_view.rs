@@ -453,6 +453,8 @@ struct FooterNotices {
     resume: Option<String>,
     /// Why the layout is not being saved.
     layout: Option<&'static str>,
+    /// The reason closed with the `×`, not said again while it lasts.
+    layout_closed: Option<&'static str>,
     /// A resume is taking long; not true once it is answered.
     resume_slow: bool,
     /// Why a restart to update did not happen.
@@ -466,6 +468,21 @@ struct FooterNotices {
 }
 
 impl FooterNotices {
+    /// The `×`.
+    fn dismiss(&mut self) {
+        *self = Self {
+            layout_closed: self.layout.or(self.layout_closed),
+            ..Self::default()
+        };
+    }
+
+    /// Takes why the layout is not being saved; `true` when what is said changed.
+    fn layout_held(&mut self, held: Option<&'static str>) -> bool {
+        self.layout_closed = self.layout_closed.filter(|closed| held == Some(*closed));
+        let said = held.filter(|_| self.layout_closed.is_none());
+        std::mem::replace(&mut self.layout, said) != said
+    }
+
     /// A failed restart and a later error are both said.
     fn daemon_failed(&mut self, notice: DaemonNotice) {
         if notice.important {
@@ -913,7 +930,7 @@ impl WorkspaceView {
                         let unsaved = view
                             .ui_state_saver
                             .as_ref()
-                            .is_some_and(UiStateSaver::has_unsaved);
+                            .is_some_and(UiStateSaver::awaits_write);
                         view.poll_recall(unsaved, cx);
                         if view.resume.poll_is_due() {
                             view.daemon.list_mthop_peers();
@@ -9101,7 +9118,7 @@ impl Render for WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.notices = FooterNotices::default();
+                        this.notices.dismiss();
                         cx.notify();
                     });
                 })

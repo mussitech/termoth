@@ -957,7 +957,7 @@ pub enum UpdateChoice {
 }
 
 /// The file of the "Check for updates" switch, apart from the layout: every window writes that
-/// one whole, and a rejected one is replaced with defaults.
+/// one whole, and one it cannot use is set aside or stops being saved.
 #[must_use]
 pub fn update_choice_path(ui_state_path: &Path) -> PathBuf {
     ui_state_path.with_file_name("update-checks")
@@ -1084,6 +1084,14 @@ fn drop_superseded(state: &mut SaverState) {
     state.unsaved = None;
     state.queued = false;
     tracing::warn!("workspace-ui.json was replaced by another window; dropped an unsaved layout");
+}
+
+/// The file can be read again: saves go on, with what was waiting for that.
+fn release_hold(state: &mut SaverState, wake: &Condvar) {
+    if state.hold.take().is_some() && state.unsaved.is_some() {
+        state.queued = true;
+        wake.notify_all();
+    }
 }
 
 /// What [`UiStateSaver::latest`] found.
@@ -1231,10 +1239,11 @@ impl UiStateSaver {
         let mut superseded = false;
         {
             let mut state = lock(&self.shared.state);
-            if let Some(unsaved) = &state.unsaved {
+            if let Some(unsaved) = state.unsaved.clone() {
                 if !is_replaced(current.as_deref(), file.as_deref()) {
+                    release_hold(&mut state, &self.shared.wake);
                     return Ok(LatestLayout {
-                        state: Some(unsaved.clone()),
+                        state: Some(unsaved),
                         superseded,
                     });
                 }
@@ -1244,6 +1253,7 @@ impl UiStateSaver {
         }
         let state = current.as_deref().map(parse_ui_state).transpose()?;
         *file = current;
+        release_hold(&mut lock(&self.shared.state), &self.shared.wake);
         Ok(LatestLayout { state, superseded })
     }
 
@@ -1353,6 +1363,14 @@ impl UiStateSaver {
         lock(&self.shared.state).unsaved.is_some()
     }
 
+    /// Whether a scheduled layout is still on its way to the disk. A held one is not: it may
+    /// never get there.
+    #[must_use]
+    pub fn awaits_write(&self) -> bool {
+        let state = lock(&self.shared.state);
+        state.unsaved.is_some() && state.hold.is_none()
+    }
+
     /// Schedules an atomic background write of `state` without blocking the UI thread.
     pub fn schedule(&self, state: PersistedUiState) {
         let mut guard = lock(&self.shared.state);
@@ -1431,14 +1449,14 @@ fn run_saver_loop(path: &Path, debounce: Duration, shared: &SaverShared) {
 /// [`UiStateSaver::latest`]. With `keep_newer_file`, a replaced file is left as it is.
 fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
     let mut file = lock(&shared.file);
-    let (state, revision) = {
+    let (state, revision, hold) = {
         let mut guard = lock(&shared.state);
         guard.queued = false;
         guard.urgent = false;
         let Some(state) = guard.unsaved.clone() else {
             return;
         };
-        (state, guard.revision)
+        (state, guard.revision, guard.hold)
     };
     if keep_newer_file {
         match read_state_file_if_present(path) {
@@ -1453,18 +1471,18 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
             }
         }
     }
-    if let Err(hold) = set_aside::make_way(path, file.as_deref()) {
+    if let Err(hold) = set_aside::make_way(path, file.as_deref(), hold) {
         let mut guard = lock(&shared.state);
         guard.hold = Some(hold);
         guard.tried = revision;
         shared.wake.notify_all();
         return;
     }
+    lock(&shared.state).hold = None;
     match write_state_file(path, &state) {
         Ok(written) => {
             *file = Some(written);
             let mut guard = lock(&shared.state);
-            guard.hold = None;
             if guard.revision == revision {
                 guard.unsaved = None;
             }

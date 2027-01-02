@@ -24,6 +24,8 @@ pub(super) enum Hold {
     Newer,
     /// The file cannot be used and could not be moved out of the way.
     Stuck,
+    /// Its folder is not trusted; nothing is known to be wrong with the file.
+    Folder,
 }
 
 impl Hold {
@@ -32,6 +34,9 @@ impl Hold {
         match self {
             Self::Newer => "Tabs are not being saved: the saved layout is from a newer Termoth",
             Self::Stuck => "Tabs are not being saved: the saved layout cannot be used or set aside",
+            Self::Folder => {
+                "Tabs are not being saved: the saved layout's folder has unsafe permissions"
+            }
         }
     }
 }
@@ -81,6 +86,9 @@ fn find(path: &Path, read: Result<Option<Vec<u8>>, StatePersistError>) -> Found 
             if fs::symlink_metadata(path).is_err_and(|err| err.kind() == ErrorKind::NotFound) =>
         {
             Found::Absent
+        }
+        Err(err) if matches!(&err, StatePersistError::InsecurePermissions { path: refused, .. } if refused != path) => {
+            Found::Keep(Hold::Folder, err)
         }
         Err(
             err @ (StatePersistError::InsecurePermissions { .. }
@@ -149,13 +157,17 @@ pub(super) fn open(path: &Path) -> Opened {
     opened
 }
 
-/// Asked right before a save replaces the file; `known` is what this window last read or wrote.
-pub(super) fn make_way(path: &Path, known: Option<&[u8]>) -> Result<(), Hold> {
+/// Asked right before a save replaces the file; `known` is what this window last read or wrote,
+/// `hold` why the last save was not made.
+pub(super) fn make_way(path: &Path, known: Option<&[u8]>, hold: Option<Hold>) -> Result<(), Hold> {
     let read = read_state_file_if_present(path);
     if matches!(&read, Ok(current) if current.as_deref() == known) {
         return Ok(());
     }
     match find(path, read) {
+        // A good file this window was kept from reading is not its to replace: only a reread
+        // that takes the file in, `UiStateSaver::latest`, ends that.
+        Found::Healthy(..) if known.is_none() => hold.map_or(Ok(()), Err),
         Found::Absent | Found::Healthy(..) => Ok(()),
         Found::Aside(why, err) => clear(path, why, &err),
         Found::Keep(hold, err) => Err(held(hold, &err)),
@@ -182,20 +194,21 @@ mod tests {
         let newer = br#"{"version":2,"workspaces":{}}"#.to_vec();
         let large = vec![b' '; MAX_UI_STATE_BYTES + 1];
         let loose = br#"{"version":1,"forget_age":"never seen"}"#.to_vec();
-        // What the file holds, its mode, the slots already taken, whether it stays in place.
+        // What the file holds, the slots already taken, whether it stays in place.
         let mut cases = vec![
-            ("damaged", &damaged, 0o600, 0, false),
-            ("third damaged", &damaged, 0o600, 2, false),
-            ("no name left", &damaged, 0o600, MAX_SET_ASIDE, true),
-            ("newer", &newer, 0o600, 0, true),
-            ("too large", &large, 0o600, 0, false),
+            ("damaged", &damaged, 0, false),
+            ("third damaged", &damaged, 2, false),
+            ("no name left", &damaged, MAX_SET_ASIDE, true),
+            ("newer", &newer, 0, true),
+            ("too large", &large, 0, false),
         ];
         if cfg!(unix) {
-            cases.push(("permissions", &loose, 0o644, 0, false));
+            cases.push(("permissions", &loose, 0, false));
+            cases.push(("loose folder", &loose, 0, true));
         }
         // Found at startup, and appearing under a running window.
         for appears_later in [false, true] {
-            for &(name, raw, mode, taken, stays) in &cases {
+            for &(name, raw, taken, stays) in &cases {
                 let dir = std::env::temp_dir().join(format!(
                     "termoth-ui-aside-{}-{appears_later}-{name}",
                     std::process::id()
@@ -213,13 +226,20 @@ mod tests {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let permissions = fs::Permissions::from_mode(mode);
-                    fs::set_permissions(&path, permissions).map_err(|source| {
-                        StatePersistError::Io {
-                            path: path.clone(),
-                            source,
-                        }
-                    })?;
+                    let loosened = match name {
+                        "permissions" => Some((&path, 0o644)),
+                        "loose folder" => Some((&dir, 0o755)),
+                        _ => None,
+                    };
+                    if let Some((target, mode)) = loosened {
+                        let permissions = fs::Permissions::from_mode(mode);
+                        fs::set_permissions(target, permissions).map_err(|source| {
+                            StatePersistError::Io {
+                                path: target.clone(),
+                                source,
+                            }
+                        })?;
+                    }
                 }
                 let saver = started.unwrap_or_else(|| UiStateSaver::without_worker(path.clone()));
                 saver.schedule(PersistedUiState::default());
@@ -230,6 +250,7 @@ mod tests {
                     assert!(holds(&dir, copy), "{name}: an earlier copy was replaced");
                 }
                 assert_eq!(saver.has_unsaved(), stays, "{name}");
+                assert!(!saver.awaits_write(), "{name}: would keep the recall lock");
                 assert_eq!(saver.hold_notice().is_some(), stays, "{name}");
                 let _ = fs::remove_dir_all(dir);
             }
