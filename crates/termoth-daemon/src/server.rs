@@ -19,7 +19,9 @@ use termoth_timeline::MAX_PENDING_APPROVALS;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::control_plane::{ControlPlane, MthopWatcherHandle, sanitize_ipc_error_message};
+use crate::control_plane::{
+    ControlPlane, MthopWatcherHandle, refused_at_shutdown, sanitize_ipc_error_message,
+};
 use crate::cwd_probe::{CwdProbes, Unused};
 use crate::mthop_dismiss::MthopDismisser;
 use crate::mthop_forget::MthopForgetter;
@@ -255,6 +257,15 @@ impl DaemonState {
         self.lock_panes().live.get(&pane_id).cloned()
     }
 
+    /// Whether this daemon runs that pane, one being closed included. An approval or event that
+    /// names any other is kept as of no pane: an id not yet given out would pass to a later pane.
+    // shortcut: a pane is listed only once its start returns, so a hook run faster than that would
+    // lose its pane; list it before the start if that is ever seen.
+    fn has_pane(&self, pane_id: PaneId) -> bool {
+        let reg = self.lock_panes();
+        reg.live.contains_key(&pane_id) || reg.closing.contains_key(&pane_id)
+    }
+
     fn begin_close_pane(&self, pane_id: PaneId) -> Option<PaneHandle> {
         let mut reg = self.lock_panes();
         let handle = reg.live.remove(&pane_id)?;
@@ -375,13 +386,14 @@ impl DaemonServer {
             Arc::clone(&redactor),
         ));
 
+        let instance_id = random_instance_id();
         let state = Arc::new(DaemonState {
             config,
             store,
             redactor,
             control_plane,
             cwd_probes: CwdProbes::default(),
-            pane_starts: PaneStarts::default(),
+            pane_starts: PaneStarts::for_daemon(instance_id),
             tag_orders: StdMutex::default(),
             panes: StdMutex::new(PaneRegistry::default()),
             pane_slots,
@@ -393,7 +405,7 @@ impl DaemonServer {
             connection_slots,
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
-            instance_id: random_instance_id(),
+            instance_id,
             settings: LiveSettings::default(),
             exited_tx,
             shutdown_requested: AtomicBool::new(false),
@@ -543,7 +555,7 @@ impl DaemonServer {
         self.state.control_plane.save_refusals().await;
 
         // Signal all tracked client connection tasks to flush in-flight replies (including
-        // `ApprovalSubmissionOutcome::Superseded`) and close cleanly before draining `panes`.
+        // `ApprovalSubmissionOutcome`: see `refused_at_shutdown`) and close cleanly before draining `panes`.
         // Fall back to hard abort only if a connection stalls past `SUBMIT_DRAIN_TIMEOUT`.
         self.state.begin_connection_drain();
         let conn_drain = tokio::time::timeout(SUBMIT_DRAIN_TIMEOUT, async {
@@ -619,7 +631,7 @@ fn raise_open_file_limit() {
 }
 
 /// An id for this daemon start, from the standard library's randomly keyed hasher. Not a secret.
-fn random_instance_id() -> u64 {
+pub(crate) fn random_instance_id() -> u64 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u32(std::process::id());
     hasher.write_u128(
@@ -730,7 +742,11 @@ async fn handle_connection(
                         shutdown_requested_by_client = true;
                         break;
                     }
-                    ClientMessage::SubmitApproval(request) => {
+                    ClientMessage::SubmitApproval(mut request) => {
+                        // Zero stays, to be refused as invalid.
+                        request.pane_id = request
+                            .pane_id
+                            .filter(|id| id.0 == 0 || state.has_pane(*id));
                         // Gate both per-connection and global pending-approval concurrency
                         // BEFORE spawning a task or waiting on `submit_lock`.
                         let conn_permit = match Arc::clone(&conn_submit_slots).try_acquire_owned() {
@@ -773,6 +789,8 @@ async fn handle_connection(
                         // this connection (and every other connection) stays responsive for
                         // `ResolveApproval`, `ListPendingAsks`, and disconnect detection.
                         let cp = Arc::clone(&state.control_plane);
+                        let panes = Arc::clone(&state);
+                        let refusal = refused_at_shutdown(&request.agent_kind, &request.hook_event);
                         let out = outbound.clone();
                         let disc = disconnect_rx.clone();
                         pending_submits.spawn(async move {
@@ -786,15 +804,13 @@ async fn handle_connection(
                                     pending_permit,
                                     hook_detail,
                                     exact,
+                                    move |pane_id| !panes.has_pane(pane_id),
                                 ) => reply,
                                 () = cp.shutdown_grace_elapsed() => {
                                     tracing::warn!(
                                         "refused an approval still unanswered at shutdown"
                                     );
-                                    DaemonMessage::Error {
-                                        code: "shutting_down".to_owned(),
-                                        message: "daemon is shutting down".to_owned(),
-                                    }
+                                    refusal
                                 }
                             };
                             let _ = out.send_reply(req_id, reply).await;
@@ -1192,12 +1208,14 @@ async fn dispatch_client_message(
             let Some(handle) = state.begin_close_pane(pane_id) else {
                 return DispatchOutcome::Reply(pane_not_found_reply(pane_id));
             };
+            // The process is told to stop before any hook of its asks is answered.
+            let close_res = handle.close(force).await;
+            // Gone before its asks are ended, so one recorded later sees that it is.
+            state.finish_close_pane(pane_id);
             state
                 .control_plane
                 .supersede_for_pane(pane_id, "pane closed")
                 .await;
-            let close_res = handle.close(force).await;
-            state.finish_close_pane(pane_id);
             match close_res {
                 Ok(exit_code) => {
                     DispatchOutcome::Reply(DaemonMessage::PaneClosed { pane_id, exit_code })
@@ -1212,7 +1230,7 @@ async fn dispatch_client_message(
             if !bytes.is_empty() {
                 state
                     .control_plane
-                    .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                    .supersede_answered_in_pane(pane_id)
                     .await;
             }
             match handle.send_input(bytes) {
@@ -1239,7 +1257,7 @@ async fn dispatch_client_message(
             }
             state
                 .control_plane
-                .supersede_for_pane(pane_id, "superseded by direct terminal input")
+                .supersede_answered_in_pane(pane_id)
                 .await;
             match handle.send_input(bytes) {
                 Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
@@ -1261,7 +1279,10 @@ async fn dispatch_client_message(
                 Err(err) => DispatchOutcome::Reply(error_reply("set_title_failed", &err)),
             }
         }
-        ClientMessage::EmitHookEvent(notice) => {
+        ClientMessage::EmitHookEvent(mut notice) => {
+            if !state.has_pane(notice.pane_id) {
+                notice.pane_id = PaneId(0);
+            }
             match state
                 .control_plane
                 .emit_hook_event(notice, hook_detail)

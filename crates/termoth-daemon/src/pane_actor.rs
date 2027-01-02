@@ -267,7 +267,9 @@ impl PaneHandle {
         };
 
         // The pane reports where its process starts, also when that is not what was asked for.
-        let (pty, start_dir) = starts.start(pty_cfg, params.request.cwd.is_some()).await?;
+        let (pty, start_dir) = starts
+            .start(pty_cfg, params.pane_id, params.request.cwd.is_some())
+            .await?;
         let pty = Arc::new(pty);
         let initial_cwd = start_dir
             .as_deref()
@@ -973,7 +975,7 @@ impl Drop for PaneActor {
 /// The program is about to get what may answer the agent's own prompt, as a typed key can, so the
 /// approvals that wait now no longer stand. One that it causes comes after this.
 fn supersede_approvals(control_plane: &Arc<ControlPlane>, pane_id: PaneId) {
-    control_plane.supersede_for_pane_now(pane_id, "superseded by direct terminal input");
+    control_plane.supersede_answered_in_pane_now(pane_id);
 }
 
 impl PaneActor {

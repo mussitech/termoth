@@ -15,7 +15,7 @@ use termoth_daemon::{
 };
 use termoth_hook::{
     FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookRunOptions, compute_payload_sha256,
-    execute_hook_bytes,
+    execute_hook_bytes, pane_of_daemon,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
@@ -514,6 +514,35 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
     let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
     assert_eq!(req.pane_id, pane_id);
 
+    // The same pane's ask for which the agent shows no question.
+    let stdin_bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo held-by-termoth" }
+    }))?;
+    let hook_ep = endpoint.clone();
+    let held_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.pane_id = Some(pane_id);
+        opts.endpoint = Some(hook_ep);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&stdin_bytes, &opts).await
+    });
+    let held = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+
+    // The environment's pane counts only for the daemon that set it.
+    let instance = client.daemon_info().await?.instance_id.ok_or("instance")?;
+    for (named, pane) in [
+        (Some(instance.to_string()), Some(pane_id)),
+        (Some((instance ^ 1).to_string()), None),
+        (None, None),
+    ] {
+        assert_eq!(
+            pane_of_daemon(&endpoint, pane_id, named.as_deref()).await,
+            pane
+        );
+    }
+
     // Direct terminal input to the pane must supersede the pending approval immediately.
     client.send_input(pane_id, b"\n".to_vec()).await?;
 
@@ -526,13 +555,42 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
         .map_err(|_| "timed out waiting for superseded termoth-hook output")??;
     assert_eq!(hook_stdout, FAIL_CLOSED_PASSTHROUGH_JSON);
 
+    // Answered on the same connection, so after the input.
     let remaining_asks = client.list_pending_asks().await?;
-    assert!(
-        !remaining_asks
-            .iter()
-            .any(|a| a.approval_id == Some(req.approval_id)),
-        "superseded approval must be removed from pending asks"
-    );
+    let pending: Vec<_> = remaining_asks
+        .iter()
+        .filter_map(|a| a.approval_id)
+        .collect();
+    assert_eq!(pending, [held.approval_id]);
+
+    // A closed pane refuses it: the agent may outlive the pane, and `{}` would let its tool run.
+    client.close_pane(pane_id, true).await?;
+    let held_stdout = tokio::time::timeout(Duration::from_secs(10), held_task).await??;
+    assert!(held_stdout.contains("\"deny\""), "{held_stdout}");
+
+    // So does a pane whose shell exits.
+    let exiting = client
+        .spawn_pane(interactive_shell_request(), Some("exit-pane".to_owned()))
+        .await?;
+    let stdin_bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo held-past-the-shell" }
+    }))?;
+    let hook_ep = endpoint.clone();
+    let exit_task = tokio::spawn(async move {
+        let mut opts = HookRunOptions::new(HookAgent::Claude);
+        opts.pane_id = Some(exiting);
+        opts.endpoint = Some(hook_ep);
+        opts.timeout_ms = 30_000;
+        execute_hook_bytes(&stdin_bytes, &opts).await
+    });
+    wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+    client.send_input(exiting, b"exit\r".to_vec()).await?;
+    let exit_stdout = tokio::time::timeout(Duration::from_secs(20), exit_task).await??;
+    assert!(exit_stdout.contains("\"deny\""), "{exit_stdout}");
+    let remaining_asks = client.list_pending_asks().await?;
+    assert!(remaining_asks.iter().all(|a| a.approval_id.is_none()));
 
     client.shutdown().await?;
     drop(client);
@@ -545,6 +603,10 @@ async fn send_input_supersedes_pending_approval_and_unblocks_termoth_hook_fail_c
         .get_approval(req.approval_id.0)?
         .ok_or("missing persisted superseded approval")?;
     assert_eq!(row.outcome, Some(StoreApprovalOutcome::Superseded));
+    let row = store
+        .get_approval(held.approval_id.0)?
+        .ok_or("missing persisted refused approval")?;
+    assert_eq!(row.outcome, Some(StoreApprovalOutcome::Denied));
 
     Ok(())
 }
@@ -852,7 +914,7 @@ async fn list_pending_asks_merges_p0_through_p3_and_preserves_readonly_mthop_v5(
     let p1_outcome = tokio::time::timeout(Duration::from_secs(10), p1_task)
         .await
         .map_err(|_| "timed out awaiting p1 shutdown supersede")???;
-    assert_eq!(p1_outcome.outcome, ApprovalOutcome::Superseded);
+    assert_eq!(p1_outcome.outcome, ApprovalOutcome::Denied);
     let p0_outcome = tokio::time::timeout(Duration::from_secs(10), p0_task)
         .await
         .map_err(|_| "timed out awaiting p0 shutdown supersede")???;
@@ -1097,9 +1159,11 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
         sha256_prefix4(fake_gh.as_bytes())
     );
 
+    let pane_id = client.spawn_pane(interactive_shell_request(), None).await?;
+
     client
         .emit_hook_event(HookEventNotice {
-            pane_id: PaneId(7),
+            pane_id,
             hook_name: "claude:PostToolUse".to_owned(),
             detail: format!("tool completed aws={fake_aws} gh={fake_gh}"),
             // Future-dated: the daemon clamps it to its own clock.
@@ -1109,21 +1173,21 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
 
     let notice =
         wait_for_hook_notice(&mut events, "claude:PostToolUse", Duration::from_secs(10)).await?;
-    assert_eq!(notice.pane_id, PaneId(7));
+    assert_eq!(notice.pane_id, pane_id);
     assert!(notice.timestamp_ms < 4_000_000_000_000_000);
     assert!(!notice.detail.contains(&fake_aws));
     assert!(!notice.detail.contains(&fake_gh));
     assert!(notice.detail.contains(&expected_aws_tag));
     assert!(notice.detail.contains(&expected_gh_tag));
 
-    let pane7_timeline = client.list_timeline(Some(PaneId(7)), 20).await?;
-    assert_eq!(pane7_timeline.len(), 1);
-    assert_eq!(pane7_timeline[0].actor, TimelineActor::Claude);
-    assert_eq!(pane7_timeline[0].kind, "hook");
-    assert!(!pane7_timeline[0].summary.contains(&fake_aws));
-    assert!(!pane7_timeline[0].summary.contains(&fake_gh));
-    assert!(pane7_timeline[0].summary.contains(&expected_aws_tag));
-    assert!(pane7_timeline[0].summary.contains(&expected_gh_tag));
+    let pane_timeline = client.list_timeline(Some(pane_id), 20).await?;
+    assert_eq!(pane_timeline.len(), 1);
+    assert_eq!(pane_timeline[0].actor, TimelineActor::Claude);
+    assert_eq!(pane_timeline[0].kind, "hook");
+    assert!(!pane_timeline[0].summary.contains(&fake_aws));
+    assert!(!pane_timeline[0].summary.contains(&fake_gh));
+    assert!(pane_timeline[0].summary.contains(&expected_aws_tag));
+    assert!(pane_timeline[0].summary.contains(&expected_gh_tag));
 
     let other_pane_timeline = client.list_timeline(Some(PaneId(99)), 20).await?;
     assert!(other_pane_timeline.is_empty());
@@ -1141,7 +1205,7 @@ async fn emit_hook_event_redacts_persists_and_surfaces_in_list_timeline()
     assert_eq!(hook_rows[0].hook_name, "claude:PostToolUse");
     assert_eq!(hook_rows[0].detail, NOT_KEPT);
 
-    let timeline_rows = store.list_timeline_events(Some(7), 10)?;
+    let timeline_rows = store.list_timeline_events(Some(pane_id.0), 10)?;
     assert_eq!(timeline_rows.len(), 1);
     assert_eq!(timeline_rows[0].body, NOT_KEPT);
 
