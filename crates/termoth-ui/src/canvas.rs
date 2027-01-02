@@ -179,7 +179,9 @@ fn grid_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(grid_origin(bounds), grid_size(bounds))
 }
 
-fn terminal_line_height(font_size: f32) -> f32 {
+/// The height of a terminal line at `font_size`.
+#[must_use]
+pub fn terminal_line_height(font_size: f32) -> f32 {
     (font_size * DEFAULT_TERMINAL_LINE_HEIGHT / DEFAULT_TERMINAL_FONT_SIZE)
         .round()
         .max(1.0)

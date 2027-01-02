@@ -43,7 +43,7 @@ pub use badges::{
 pub use canvas::{
     CANVAS_PADDING_X, CANVAS_PADDING_Y, DEFAULT_TERMINAL_FONT_SIZE, MAX_IME_MARKED_BYTES,
     TerminalCanvas, TerminalCanvasEvent, TerminalGridElement, TerminalGridPrepaintState,
-    pointer_tracker,
+    pointer_tracker, terminal_line_height,
 };
 pub use fonts::{
     BUNDLED_FONT_FACES, FontLoadError, MAX_SHAPED_RUN_BYTES, MONO_FONT_FAMILY,

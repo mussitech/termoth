@@ -6,11 +6,11 @@ use gpui::{
 };
 use termoth_ui::{TermothTheme, ui_font};
 
-use super::controls::{asks, choices, segmented, stepper, switch};
+use super::controls::{asks, segmented, stepper, switch};
 use super::dropdown::dropdown;
 use super::registry::{Setting, SettingKind};
-use super::{RowState, SettingsActions};
-use crate::chrome::{chrome_hairline, overlay_hairline, ui_body_font};
+use super::{RowState, SettingsActions, SettingsCommand};
+use crate::chrome::{UiCallback, chrome_hairline, overlay_hairline, ui_body_font};
 
 const CARD_RADIUS: f32 = 14.0;
 
@@ -232,6 +232,40 @@ pub(crate) fn row_button(
         .child(label.into())
 }
 
+/// `Reset`, for a setting that has a default. It keeps its room while hidden, so that choosing a
+/// value moves nothing.
+pub(super) fn reset_link(
+    theme: &TermothTheme,
+    setting: &Setting,
+    state: &RowState,
+    on_command: &UiCallback<SettingsCommand>,
+) -> Option<AnyElement> {
+    setting.default.as_ref()?;
+    let hover_bg = theme.colors.papel.alpha(0.08);
+    let hover_fg = theme.colors.papel;
+    let reset = div()
+        .id((setting.key, usize::MAX))
+        .flex_shrink_0()
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .font(ui_font(FontWeight::MEDIUM, false))
+        .text_size(px(11.5))
+        .line_height(px(18.0))
+        .text_color(theme.colors.apagado)
+        .child("Reset");
+    Some(match state.reset.clone() {
+        Some(command) => asks(
+            reset
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg)),
+            command,
+            on_command,
+        )
+        .into_any_element(),
+        None => reset.invisible().into_any_element(),
+    })
+}
+
 /// The row of one setting: its name with `Reset` while it differs from the default, its sentence
 /// and its control.
 pub(super) fn setting_row(
@@ -239,6 +273,7 @@ pub(super) fn setting_row(
     setting: &Setting,
     state: &RowState,
     focused: bool,
+    wrap: bool,
     actions: &SettingsActions,
 ) -> Div {
     let on_command = &actions.on_command;
@@ -249,39 +284,14 @@ pub(super) fn setting_row(
         .map(|line| (line, theme.colors.cursor));
     let info = state.info.clone().map(|line| (line, theme.colors.apagado));
 
-    // Keeps its room while hidden, so that choosing a value moves nothing.
-    let reset = setting.default.is_some().then(|| {
-        let hover_bg = theme.colors.papel.alpha(0.08);
-        let hover_fg = theme.colors.papel;
-        let reset = div()
-            .id((setting.key, usize::MAX))
-            .flex_shrink_0()
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .font(ui_font(FontWeight::MEDIUM, false))
-            .text_size(px(11.5))
-            .line_height(px(18.0))
-            .text_color(theme.colors.apagado)
-            .child("Reset");
-        match state.reset.clone() {
-            Some(command) => asks(
-                reset
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg)),
-                command,
-                on_command,
-            )
-            .into_any_element(),
-            None => reset.invisible().into_any_element(),
-        }
-    });
+    let reset = reset_link(theme, setting, state, on_command);
 
     let control: Option<AnyElement> = match setting.kind {
         SettingKind::Switch => {
             Some(switch(theme, setting, state, focused, on_command).into_any_element())
         }
         SettingKind::Segmented => {
-            Some(segmented(theme, setting, state, focused, on_command).into_any_element())
+            Some(segmented(theme, setting, state, focused, wrap, on_command).into_any_element())
         }
         SettingKind::Stepper => {
             Some(stepper(theme, setting, state, focused, on_command).into_any_element())
@@ -289,6 +299,7 @@ pub(super) fn setting_row(
         SettingKind::Select => {
             Some(dropdown(theme, setting, state, focused, actions).into_any_element())
         }
+        // Drawn as cards of their own, by [`super::levels`].
         SettingKind::Choices => None,
         SettingKind::ReadOnly => state.options.first().map(|option| {
             let dot = state.healthy.map(|healthy| {
@@ -301,7 +312,7 @@ pub(super) fn setting_row(
             settings_value(theme, dot, option.label.clone()).into_any_element()
         }),
     };
-    let header = frame(
+    frame(
         theme,
         setting.name,
         reset,
@@ -310,16 +321,5 @@ pub(super) fn setting_row(
         [warning, info],
     )
     // At the right edge on a line of its own too.
-    .children(control.map(|control| div().ml_auto().max_w_full().child(control)));
-
-    if setting.kind != SettingKind::Choices {
-        return header;
-    }
-    div().w_full().flex().flex_col().child(header).child(
-        div()
-            .w_full()
-            .px(px(15.0))
-            .pb(px(15.0))
-            .child(choices(theme, setting, state, focused, on_command)),
-    )
+    .children(control.map(|control| div().ml_auto().max_w_full().child(control)))
 }

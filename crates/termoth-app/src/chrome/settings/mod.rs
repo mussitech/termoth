@@ -9,7 +9,9 @@ mod controls;
 mod dropdown;
 pub mod entry;
 pub mod keyboard;
+mod levels;
 pub(crate) mod nav;
+pub(crate) mod preview;
 pub mod registry;
 pub(crate) mod row;
 mod screen;
@@ -150,6 +152,11 @@ pub struct SettingsScreenModel {
     pub slid_from: Option<SettingsSection>,
     /// Scroll position of the menu.
     pub nav_scroll: ScrollHandle,
+    /// The page is too narrow for the approval cards side by side.
+    pub stack_levels: bool,
+    /// A row is narrower than its widest segmented control, which then takes a second line.
+    pub wrap_segments: bool,
+    pub preview: preview::TerminalSample,
 }
 
 /// Callbacks from the screen into the view.

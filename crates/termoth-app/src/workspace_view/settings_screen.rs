@@ -16,6 +16,7 @@ use crate::chrome::palette::PaletteCommand;
 use crate::chrome::settings::entry::{SettingsEntry, SettingsEntryActions, render_settings_entry};
 use crate::chrome::settings::keyboard::shortcut_groups;
 use crate::chrome::settings::nav;
+use crate::chrome::settings::preview::TerminalSample;
 use crate::chrome::settings::registry::{SETTINGS, Setting, matches_query};
 use crate::chrome::settings::{
     AboutModel, AttentionCommand, SettingId, SettingKind, SettingsActions, SettingsCommand,
@@ -27,6 +28,10 @@ use crate::control_plane_state::DEFAULT_HOOK_EVENTS_LIMIT;
 const MAX_QUERY_CHARS: usize = 60;
 /// Under this width the menu shows icons only.
 const COMPACT_BELOW: f32 = 760.0;
+/// Below this, the menu and the page's padding leave no room for three approval cards.
+const STACK_LEVELS_BELOW: f32 = 860.0;
+/// Below this, the longest segmented control does not fit on one line.
+const WRAP_SEGMENTS_BELOW: f32 = 560.0;
 
 /// What the screen holds while its tab is open; the section is kept in the control plane.
 #[derive(Default)]
@@ -466,6 +471,12 @@ impl WorkspaceView {
             open_generation: self.win.settings.generation,
             animate_enter: self.win.settings.animate,
             compact: content_width < COMPACT_BELOW,
+            stack_levels: content_width < STACK_LEVELS_BELOW,
+            wrap_segments: content_width < WRAP_SEGMENTS_BELOW,
+            preview: TerminalSample {
+                family: self.win.terminal_font.family.clone(),
+                size: f32::from(self.win.terminal_font.saved.choice.size()),
+            },
             section,
             query: self.win.settings.query.clone().into(),
             hits: search(&self.win.settings.query),

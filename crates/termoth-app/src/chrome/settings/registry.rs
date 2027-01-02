@@ -244,7 +244,7 @@ pub const SETTINGS: &[Setting] = &[
                    downloads nothing.",
         words: "version upgrade network release",
         kind: SettingKind::Switch,
-        card: Card::New,
+        card: Card::Joined,
         default: Some(SettingsCommand::Updates(true)),
     },
     Setting {
@@ -399,7 +399,7 @@ pub const SETTINGS: &[Setting] = &[
                    approved.",
         words: "timeout permission ask hook",
         kind: SettingKind::Segmented,
-        card: Card::Joined,
+        card: Card::New,
         default: Some(SettingsCommand::Daemon(
             DaemonSettingsCommand::ApprovalWait(DEFAULT_APPROVAL_WAIT),
         )),
@@ -412,7 +412,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The age the Forget confirmation starts at; nothing is forgotten by itself.",
         words: "history delete old peers mthop",
         kind: SettingKind::Segmented,
-        card: Card::New,
+        card: Card::Joined,
         default: Some(SettingsCommand::ForgetAge(ForgetAge::Week)),
     },
     Setting {

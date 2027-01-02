@@ -1,8 +1,9 @@
-//! The controls of a setting's row: switch, segments, choices and stepper.
+//! The controls of a setting's row: switch, segments and stepper.
 
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Div, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
@@ -12,7 +13,7 @@ use termoth_ui::{TermothTheme, ui_font};
 
 use super::registry::Setting;
 use super::{RowState, SettingsCommand};
-use crate::chrome::{UiCallback, chrome_hairline, overlay_hairline, ui_body_font};
+use crate::chrome::{UiCallback, chrome_hairline};
 
 /// A detail line reads at 4.5:1 or more, also on the surface of the chosen option.
 pub(super) fn detail_color(theme: &TermothTheme, chosen: bool) -> Hsla {
@@ -25,7 +26,9 @@ pub(super) fn detail_color(theme: &TermothTheme, chosen: bool) -> Hsla {
 
 /// A ring that is always there, so that focus moves nothing.
 pub(super) fn focus_ring(theme: &TermothTheme, focused: bool, radius: f32) -> Div {
+    // The negative margin gives back what the ring takes, so that a row stays its own height.
     div()
+        .m(px(-2.0))
         .p(px(1.0))
         .border_1()
         .rounded(px(radius + 2.0))
@@ -36,7 +39,7 @@ pub(super) fn focus_ring(theme: &TermothTheme, focused: bool, radius: f32) -> Di
         })
 }
 
-/// The recessed track segments, steps and choices sit in.
+/// The recessed track segments and steps sit in.
 fn track(theme: &TermothTheme) -> Div {
     div()
         .p(px(3.0))
@@ -140,6 +143,7 @@ pub(super) fn segmented(
     setting: &Setting,
     state: &RowState,
     focused: bool,
+    wrap: bool,
     on_command: &UiCallback<SettingsCommand>,
 ) -> Div {
     let hover_fg = theme.colors.papel;
@@ -171,111 +175,19 @@ pub(super) fn segmented(
             None => segment,
         }
     });
-    focus_ring(theme, focused, 10.0).max_w_full().child(
-        track(theme)
-            .min_w(px(236.0))
-            .max_w_full()
-            .flex()
-            .flex_row()
-            .children(segments),
-    )
-}
-
-/// A few choices one under the other, each with what it does in full.
-pub(super) fn choices(
-    theme: &TermothTheme,
-    setting: &Setting,
-    state: &RowState,
-    focused: bool,
-    on_command: &UiCallback<SettingsCommand>,
-) -> Div {
-    let (body_font, body_size, body_lh) = ui_body_font(theme);
-    let hover_bg = theme.colors.papel.alpha(0.04);
-    let lines = state.options.iter().enumerate().map(|(index, option)| {
-        let chosen = state.selected == Some(index);
-        let mark = div()
-            .w(px(14.0))
-            .h(px(14.0))
-            .mt(px(2.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(theme.geometry.radius_pill)
-            .border_1()
-            .border_color(if chosen {
-                theme.colors.asa
-            } else {
-                theme.colors.apagado
-            })
-            .children(chosen.then(|| {
-                div()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded(theme.geometry.radius_pill)
-                    .bg(theme.colors.asa)
-            }));
-        let text = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .font(ui_font(FontWeight::MEDIUM, false))
-                    .text_size(body_size)
-                    .line_height(body_lh)
-                    .text_color(theme.colors.papel)
-                    .child(option.label.clone()),
-            )
-            .children(option.detail.clone().map(|detail| {
-                div()
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
-                    .text_color(detail_color(theme, chosen))
-                    .child(detail)
-            }));
-        let line = div()
-            .id((setting.key, index))
-            .w_full()
-            .px(px(10.0))
-            .py(px(8.0))
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if focused && state.highlighted == Some(index) {
-                theme.colors.asa
-            } else if chosen {
-                overlay_hairline(theme)
-            } else {
-                theme.colors.asa.alpha(0.0)
-            })
-            .font(body_font.clone())
-            .cursor_pointer()
-            .child(mark)
-            .child(text);
-        let line = if chosen {
-            raised(theme, line)
-        } else {
-            line.hover(move |s| s.bg(hover_bg))
-        };
-        match option.command.clone() {
-            Some(command) => asks(line, command, on_command),
-            None => line,
-        }
-    });
-    focus_ring(theme, focused, 10.0).w_full().child(
-        track(theme)
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .children(lines),
-    )
+    focus_ring(theme, focused, 10.0)
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            track(theme)
+                .min_w(px(236.0))
+                .max_w_full()
+                .flex()
+                .flex_row()
+                // A narrow window takes a second line over a cut label.
+                .when(wrap, Div::flex_wrap)
+                .children(segments),
+        )
 }
 
 /// `−`, the value, `+`. A step with no command is drawn faded.

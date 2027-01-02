@@ -10,8 +10,10 @@ use gpui::{
 };
 use termoth_ui::TermothTheme;
 
+use super::levels::levels;
 use super::nav::{nav, search_field};
-use super::registry::{Card, SettingId, SettingsSection};
+use super::preview::preview;
+use super::registry::{Card, SettingId, SettingKind, SettingsSection};
 use super::row::{card, card_part, card_title, setting_row, settings_row};
 use super::{SettingsActions, SettingsScreenModel, about, agents, keyboard};
 use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
@@ -127,17 +129,18 @@ fn page(
         }));
         return children;
     }
-    let mut children = vec![(
-        0.0,
-        header(
-            theme,
-            model,
-            actions,
-            model.section.title(),
-            model.section.sentence(),
-        )
-        .into_any_element(),
-    )];
+    let mut head = header(
+        theme,
+        model,
+        actions,
+        model.section.title(),
+        model.section.sentence(),
+    );
+    // Part of the header's child, so that the rows keep their places for `scroll_to_item`.
+    if model.section == SettingsSection::Appearance {
+        head = head.child(preview(theme, &model.preview));
+    }
+    let mut children = vec![(0.0, head.into_any_element())];
     let starts = |at: usize| {
         at == 0
             || model
@@ -146,12 +149,24 @@ fn page(
                 .is_none_or(|(setting, _)| setting.card != Card::Joined)
     };
     children.extend(model.rows.iter().enumerate().map(|(at, (setting, state))| {
+        if setting.kind == SettingKind::Choices {
+            let cards = levels(
+                theme,
+                setting,
+                state,
+                model.focus == Some(setting.id),
+                model.stack_levels,
+                actions,
+            );
+            return (CARD_GAP, cards.into_any_element());
+        }
         let (first, last) = (starts(at), starts(at + 1));
         let row = setting_row(
             theme,
             setting,
             state,
             model.focus == Some(setting.id),
+            model.wrap_segments,
             actions,
         );
         let mut part = div().w_full().flex().flex_col().gap(px(10.0));
