@@ -933,11 +933,18 @@ impl TerminalCanvas {
     pub fn send_paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste_bytes(text, self.viewport.key_mode_state().bracketed_paste);
         if !bytes.is_empty() {
-            self.link_hover = None;
-            self.forget_pending_scrolls();
+            self.begin_paste(cx);
             cx.emit(TerminalCanvasEvent::Paste(bytes));
-            cx.notify();
         }
+    }
+
+    /// Readies the view for a paste that the caller sends, and says whether the program asked
+    /// for bracketed paste.
+    pub fn begin_paste(&mut self, cx: &mut Context<Self>) -> bool {
+        self.link_hover = None;
+        self.forget_pending_scrolls();
+        cx.notify();
+        self.viewport.key_mode_state().bracketed_paste
     }
 
     /// Reads plain text from the host clipboard and pastes it via [`Self::paste_text`].

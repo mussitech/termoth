@@ -224,6 +224,48 @@ pub fn process_kernel_name(pid: u32) -> Option<String> {
     (!name.is_empty()).then(|| String::from_utf8_lossy(&name).into_owned())
 }
 
+/// Every process with the process group it is in. One that ends meanwhile may be left out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[must_use]
+pub fn process_groups() -> Vec<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    let pids = process_ids();
+    #[cfg(target_os = "linux")]
+    let pids: Vec<u32> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    pids.into_iter()
+        .filter_map(|pid| {
+            let id = libc::pid_t::try_from(pid).ok()?;
+            // SAFETY: `getpgid` takes a plain value and fails with -1.
+            let group = unsafe { libc::getpgid(id) };
+            Some((pid, u32::try_from(group).ok()?))
+        })
+        .collect()
+}
+
+/// The file name of the program a process runs. Never its arguments or environment.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_name(pid: u32) -> Option<String> {
+    Some(
+        process_path(pid)?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// The name the kernel holds for a process, cut at 15 bytes. Never its arguments or environment.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn process_name(pid: u32) -> Option<String> {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(name.trim_end_matches('\n').to_owned())
+}
+
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
 /// one walk of the process tree. The boot time is worked out once, here, so that a clock step
 /// cannot reorder the start times of one walk. Never reads arguments or environment.

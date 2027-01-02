@@ -81,6 +81,10 @@ pub const CLIPBOARD_WRITE_MIN_MINOR: u16 = 24;
 /// [`ClientMessage::ReadPaneText`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const PANE_TEXT_MIN_MINOR: u16 = 24;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadForegroundProgram`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const FOREGROUND_PROGRAM_MIN_MINOR: u16 = 24;
+
 /// Most text one [`DaemonMessage::PaneText`] holds; older history is left out.
 pub const MAX_PANE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1316,6 +1320,12 @@ pub enum ClientMessage {
     ReadPaneText {
         pane_id: PaneId,
     },
+    /// Asks which program reads what is typed into a pane now, answered by
+    /// [`DaemonMessage::ForegroundProgram`]. Send only when the daemon's `Pong` reports at least
+    /// [`FOREGROUND_PROGRAM_MIN_MINOR`].
+    ReadForegroundProgram {
+        pane_id: PaneId,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1410,6 +1420,10 @@ impl fmt::Debug for ClientMessage {
             Self::AcceptClipboardWrites => f.write_str("AcceptClipboardWrites"),
             Self::ReadPaneText { pane_id } => f
                 .debug_struct("ReadPaneText")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::ReadForegroundProgram { pane_id } => f
+                .debug_struct("ReadForegroundProgram")
                 .field("pane_id", pane_id)
                 .finish(),
             Self::ClearPane { pane_id } => f
@@ -1536,6 +1550,7 @@ impl ClientMessage {
             | Self::ClearPane { .. }
             | Self::AcceptClipboardWrites
             | Self::ReadPaneText { .. }
+            | Self::ReadForegroundProgram { .. }
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings
@@ -1716,6 +1731,12 @@ pub enum DaemonMessage {
         /// The oldest of the history did not fit in [`MAX_PANE_TEXT_BYTES`].
         truncated: bool,
     },
+    /// Reply to [`ClientMessage::ReadForegroundProgram`]: the program's file name, never its
+    /// arguments. `None` when it is not certain.
+    ForegroundProgram {
+        pane_id: PaneId,
+        name: Option<String>,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1736,6 +1757,11 @@ impl fmt::Debug for DaemonMessage {
                 .field("pane_id", pane_id)
                 .field("bytes", &text.len())
                 .field("truncated", truncated)
+                .finish(),
+            Self::ForegroundProgram { pane_id, name } => f
+                .debug_struct("ForegroundProgram")
+                .field("pane_id", pane_id)
+                .field("name", name)
                 .finish(),
             Self::FindResult { pane_id, .. } => f
                 .debug_struct("FindResult")
@@ -1969,6 +1995,7 @@ impl DaemonMessage {
             | Self::DaemonSettings(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }
+            | Self::ForegroundProgram { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

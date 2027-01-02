@@ -30,8 +30,8 @@ use termoth_protocol::{
     PendingAskSummary, ScrollTo, SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
-use termoth_ui::SplitAxis;
 use termoth_ui::layout::ProjectId;
+use termoth_ui::{SplitAxis, encode_paste_bytes};
 use termoth_vt::{KeyModeState, RenderFrameDelta};
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runtime};
@@ -45,6 +45,7 @@ use crate::control_plane_state::{
 };
 use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::exact_view::{ExactReply, ExactTarget};
+use crate::quote_paths::dropped_paths;
 use crate::settings_link::SettingsLink;
 use crate::state_persist::{LayoutWrite, default_ui_state_path};
 use crate::workspace_view::unix_now_ms;
@@ -490,6 +491,8 @@ pub enum DaemonUiEvent {
     },
     /// Answers [`DaemonBridge::copy_pane_text`]: the text, and whether older text was left
     /// out. `Ok(None)` from a daemon too old to read it.
+    /// Files of a drop whose names could not be typed safely.
+    DropLeftOut { left_out: usize, total: usize },
     PaneText {
         pane_id: PaneId,
         outcome: Result<Option<(String, bool)>, ()>,
@@ -701,6 +704,11 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("pane_id", pane_id)
                 .field("bytes", &text.len())
                 .finish(),
+            Self::DropLeftOut { left_out, total } => f
+                .debug_struct("DropLeftOut")
+                .field("left_out", left_out)
+                .field("total", total)
+                .finish(),
             Self::PaneText { pane_id, .. } => f
                 .debug_struct("PaneText")
                 .field("pane_id", pane_id)
@@ -820,6 +828,11 @@ enum InputAction {
     Scroll(ScrollTo),
     Mouse(MouseInput),
     Clear,
+    /// Dropped files: their line is written once the daemon has said who reads it.
+    Drop {
+        paths: Vec<PathBuf>,
+        bracketed: bool,
+    },
 }
 
 /// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
@@ -1332,12 +1345,6 @@ impl PeriodicRead {
     }
 }
 
-/// A line break, or a key in the Kitty encoding, which is how Enter may arrive there.
-fn may_submit(bytes: &[u8]) -> bool {
-    bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
-        || (bytes.starts_with(b"\x1b[") && bytes.ends_with(b"u"))
-}
-
 #[derive(Default)]
 struct ConnectionState {
     generation: u64,
@@ -1351,8 +1358,6 @@ struct ConnectionState {
     find_tx: Option<mpsc::UnboundedSender<FindRequest>>,
     /// The place in the lane of each release still to come, taken with its press.
     releases: Vec<(MouseButton, mpsc::OwnedPermit<InputCommand>)>,
-    /// When each pane was last sent what may start a program.
-    submitted_at: HashMap<PaneId, Instant>,
     pending_acks: Option<Arc<PendingFrameAcks>>,
     pending_resizes: Option<Arc<PendingResizes>>,
     control_plane_event_seq: Option<Arc<AtomicU64>>,
@@ -1651,6 +1656,7 @@ impl DaemonBridge {
                     InstallOutcome::Superseded(stale)
                 } else {
                     let input_client = Arc::clone(&client);
+                    let input_events = event_tx.clone();
                     let input_task = rt.spawn(async move {
                         while let Some(cmd) = input_rx.recv().await {
                             // Never log raw input bytes (security invariant).
@@ -1664,6 +1670,16 @@ impl DaemonBridge {
                                     run_rpc(input_client.scroll_pane(cmd.pane_id, to))
                                         .await
                                         .map(|_| ())
+                                }
+                                InputAction::Drop { paths, bracketed } => {
+                                    type_dropped(
+                                        &input_client,
+                                        cmd.pane_id,
+                                        &paths,
+                                        bracketed,
+                                        &input_events,
+                                    )
+                                    .await
                                 }
                                 InputAction::Clear => run_rpc(input_client.clear_pane(cmd.pane_id))
                                     .await
@@ -2215,12 +2231,9 @@ impl DaemonBridge {
         if bytes.is_empty() {
             return false;
         }
-        let input_tx = self.pane_connection().and_then(|mut guard| {
-            if may_submit(&bytes) {
-                guard.submitted_at.insert(pane_id, Instant::now());
-            }
-            guard.input_tx.clone()
-        });
+        let input_tx = self
+            .pane_connection()
+            .and_then(|guard| guard.input_tx.clone());
         let Some(tx) = input_tx else {
             return false;
         };
@@ -2236,11 +2249,15 @@ impl DaemonBridge {
         }
     }
 
-    /// Time since `pane_id` was last sent what may start a program, if it was.
-    #[must_use]
-    pub fn since_submit(&self, pane_id: PaneId) -> Option<Duration> {
-        let guard = self.pane_connection()?;
-        guard.submitted_at.get(&pane_id).map(Instant::elapsed)
+    /// Types the paths of dropped files into `pane_id`, in order with what is typed.
+    pub fn send_dropped_paths(&self, pane_id: PaneId, paths: Vec<PathBuf>, bracketed: bool) {
+        let input_tx = self
+            .pane_connection()
+            .and_then(|guard| guard.input_tx.clone());
+        let action = InputAction::Drop { paths, bracketed };
+        if input_tx.is_none_or(|tx| tx.try_send(InputCommand { pane_id, action }).is_err()) {
+            tracing::debug!(%pane_id, "dropping a file drop: the fast lane is full or closed");
+        }
     }
 
     /// Whether the daemon takes [`Self::mouse_input`].
@@ -2998,6 +3015,38 @@ fn pane_start_reason(message: &str) -> Option<&'static str> {
     .into_iter()
     .find(|&(sent, _)| message == sanitize_ipc_error_message(&DaemonError::LimitExceeded(sent)))
     .map(|(_, reason)| reason)
+}
+
+/// How long the daemon has to say who reads a drop, as what is typed after it waits.
+const FRONT_ANSWER_LIMIT: Duration = Duration::from_millis(500);
+
+/// Types the paths into `pane_id`, quoted for who reads there now; nothing once it is gone.
+async fn type_dropped(
+    client: &DaemonClient,
+    pane_id: PaneId,
+    paths: &[PathBuf],
+    bracketed: bool,
+    events: &async_channel::Sender<DaemonUiEvent>,
+) -> Result<(), DaemonError> {
+    let answer = tokio::time::timeout(FRONT_ANSWER_LIMIT, client.foreground_program(pane_id)).await;
+    let program = match answer {
+        Ok(Ok(program)) => program,
+        Ok(Err(err)) if is_pane_gone(&err) => return Ok(()),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    let (line, left_out) = dropped_paths(paths, program.as_deref());
+    if left_out > 0 {
+        // Never waits: the UI being busy must not hold what is typed.
+        let _ = events.try_send(DaemonUiEvent::DropLeftOut {
+            left_out,
+            total: paths.len(),
+        });
+    }
+    let bytes = encode_paste_bytes(&line, bracketed);
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    client.send_input_async(pane_id, bytes).await
 }
 
 async fn run_rpc<T, F>(fut: F) -> Result<T, DaemonError>

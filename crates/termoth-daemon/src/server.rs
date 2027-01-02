@@ -1158,6 +1158,17 @@ async fn dispatch_client_message(
                 Err(err) => optional_reply(req_id, error_reply("clear_failed", &err)),
             }
         }
+        ClientMessage::ReadForegroundProgram { pane_id } => {
+            let Some(handle) = state.get_pane(pane_id) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.program_in_front().await {
+                Ok(name) => {
+                    optional_reply(req_id, DaemonMessage::ForegroundProgram { pane_id, name })
+                }
+                Err(err) => optional_reply(req_id, error_reply("read_program_failed", &err)),
+            }
+        }
         ClientMessage::ReadPaneText { pane_id } => {
             // Only who sees the pane reads it.
             let handle = state.get_pane(pane_id);

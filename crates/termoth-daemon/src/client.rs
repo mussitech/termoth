@@ -7,16 +7,17 @@ use termoth_protocol::{
     AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, CLEAR_PANE_MIN_MINOR,
     CLIPBOARD_WRITE_MIN_MINOR, ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR,
     DaemonMessage, DaemonSettings, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR,
-    FindOutcome, FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory,
-    HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
-    MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
-    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput,
-    MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
-    MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
-    MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR,
-    PANE_TEXT_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary,
-    PaneWait, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
-    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    FOREGROUND_PROGRAM_MIN_MINOR, FindOutcome, FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice,
+    HookEventSummary, HookHistory, HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
+    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR,
+    MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState, MthopDismissReply,
+    MthopDismissRequest, MthopDismissSupport, MthopForgetRequest, MthopForgetResult,
+    MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable, MthopResumeOutcome,
+    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PANE_TEXT_MIN_MINOR,
+    PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary, PaneWait,
+    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -635,6 +636,21 @@ impl DaemonClient {
         }
     }
 
+    /// The program that reads what is typed into `pane_id` now. `None` when it is not certain,
+    /// and from a daemon too old to say.
+    pub async fn foreground_program(&self, pane_id: PaneId) -> Result<Option<String>, DaemonError> {
+        if self.daemon_minor().await? < FOREGROUND_PROGRAM_MIN_MINOR {
+            return Ok(None);
+        }
+        match self
+            .request(ClientMessage::ReadForegroundProgram { pane_id })
+            .await?
+        {
+            DaemonMessage::ForegroundProgram { name, .. } => Ok(name),
+            other => Err(unexpected_reply("ForegroundProgram", &other)),
+        }
+    }
+
     /// Tells an attached pane what the person did with the mouse, without waiting for a reply.
     /// `false` from a daemon too old to take it.
     pub async fn mouse_input(
@@ -1137,6 +1153,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
         | DaemonMessage::PaneText { .. }
+        | DaemonMessage::ForegroundProgram { .. }
         | DaemonMessage::DaemonSettings(_) => None,
     }
 }
@@ -1154,6 +1171,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::HookEventNotice(_) => "HookEventNotice",
         DaemonMessage::ClipboardWrite { .. } => "ClipboardWrite",
         DaemonMessage::PaneText { .. } => "PaneText",
+        DaemonMessage::ForegroundProgram { .. } => "ForegroundProgram",
         DaemonMessage::Error { .. } => "Error",
         DaemonMessage::Pong { .. } => "Pong",
         DaemonMessage::PaneList { .. } => "PaneList",

@@ -142,6 +142,9 @@ enum ResizeOutcome {
 pub(crate) enum PaneCmd {
     Clear,
     /// The history and screen as text, for the person to copy.
+    ForegroundGroup {
+        reply: oneshot::Sender<Option<u32>>,
+    },
     ReadText {
         reply: oneshot::Sender<Result<(String, bool), DaemonError>>,
     },
@@ -521,6 +524,24 @@ impl PaneHandle {
             .send(PaneCmd::Clear)
             .await
             .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    /// The name of the program that reads what is typed, read now.
+    pub(crate) async fn program_in_front(&self) -> Result<Option<String>, DaemonError> {
+        let gone = || DaemonError::PaneNotFound(self.pane_id);
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::ForegroundGroup { reply })
+            .await
+            .map_err(|_| gone())?;
+        let group = answer.await.map_err(|_| gone())?;
+        let Some(first) = self.shell_pid else {
+            return Ok(None);
+        };
+        // The list of processes is read off the server's thread.
+        tokio::task::spawn_blocking(move || crate::front_program::read(first, group))
+            .await
+            .map_err(|_| gone())
     }
 
     /// The history and screen as text, and whether the oldest of it was left out.
@@ -1357,6 +1378,10 @@ impl PaneActor {
             }
             PaneCmd::Clear => {
                 self.handle_clear();
+                None
+            }
+            PaneCmd::ForegroundGroup { reply } => {
+                let _ = reply.send(self.pty.foreground_group());
                 None
             }
             PaneCmd::ReadText { reply } => {

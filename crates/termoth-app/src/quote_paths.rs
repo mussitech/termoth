@@ -14,16 +14,6 @@ pub enum Quoting {
 }
 
 impl Quoting {
-    /// From a program's name or path. A shell that is not known reads as the system's does.
-    #[must_use]
-    pub fn of_program(program: &str) -> Self {
-        Self::of_shell(program).unwrap_or(if cfg!(windows) {
-            Self::PowerShell
-        } else {
-            Self::Posix
-        })
-    }
-
     /// `None` for a program that is not a known shell.
     #[must_use]
     pub fn of_shell(program: &str) -> Option<Self> {
@@ -57,15 +47,25 @@ pub fn quoted_paths(paths: &[PathBuf], quoting: Quoting) -> (String, usize) {
     (line, left_out)
 }
 
-/// As [`quoted_paths`] when what reads the line is not a known shell: a name that some shell
-/// would not take as written is left out, whatever quotes `guess` puts around it.
+/// The line for files dropped where `program` reads: quoted for it when it is a known shell.
+/// Anything else, as an agent or `ssh`, and no answer, gets only names that every shell reads
+/// as written.
 #[must_use]
-pub fn quoted_paths_for_unknown_shell(paths: &[PathBuf], guess: Quoting) -> (String, usize) {
-    // A backslash separates folders on Windows, where `cmd` does not know single quotes.
-    let special = if cfg!(windows) {
-        "'\"`$%!&|<>^"
+pub fn dropped_paths(paths: &[PathBuf], program: Option<&str>) -> (String, usize) {
+    match program.and_then(Quoting::of_shell) {
+        Some(quoting) => quoted_paths(paths, quoting),
+        None => quoted_paths_for_unknown_shell(paths),
+    }
+}
+
+/// Leaves out a name that some shell would not take as written inside the quotes.
+fn quoted_paths_for_unknown_shell(paths: &[PathBuf]) -> (String, usize) {
+    // A backslash separates folders on Windows, where `cmd` does not know single quotes and
+    // every shell reads double quotes. Elsewhere every shell reads single quotes.
+    let (special, quoting) = if cfg!(windows) {
+        ("'\"`$%!&|<>^", Quoting::Cmd)
     } else {
-        "'\"`$%!\\"
+        ("'\"`$%!\\", Quoting::Posix)
     };
     let safe: Vec<PathBuf> = paths
         .iter()
@@ -76,7 +76,7 @@ pub fn quoted_paths_for_unknown_shell(paths: &[PathBuf], guess: Quoting) -> (Str
         })
         .cloned()
         .collect();
-    let (line, left_out) = quoted_paths(&safe, guess);
+    let (line, left_out) = quoted_paths(&safe, quoting);
     (line, left_out + paths.len() - safe.len())
 }
 
@@ -144,12 +144,131 @@ mod tests {
             "'C:\\it''s ’’$x' "
         );
         assert_eq!(line("C:\\a & b", Quoting::Cmd), "\"C:\\a & b\" ");
-        let names = [PathBuf::from("a b"), PathBuf::from("it's $(x)")];
-        let (typed, left_out) = quoted_paths_for_unknown_shell(&names, Quoting::Posix);
-        assert_eq!((typed.as_str(), left_out), ("'a b' ", 1));
         for quoting in [Quoting::Posix, Quoting::PowerShell, Quoting::Cmd] {
             let (typed, left_out) = quoted_paths(&[PathBuf::from("a\nrm x")], quoting);
             assert_eq!((typed.as_str(), left_out), ("", 1));
         }
+    }
+
+    /// Quoting for one shell lets a crafted name run in another: who reads is asked at the
+    /// drop, and an unsure answer types only what is safe everywhere.
+    #[test]
+    fn a_drop_is_quoted_for_the_program_in_front() {
+        use termoth_daemon::{Front, FrontProcess, program_in_front};
+
+        // (pid, parent, group, name); the pane's first process is 10.
+        type Case = (
+            &'static str,
+            &'static [(u32, u32, u32, &'static str)],
+            Front,
+            Option<&'static str>,
+        );
+        let cases: [Case; 11] = [
+            (
+                "single shell",
+                &[(10, 1, 10, "zsh")],
+                Front::Group(10),
+                Some("zsh"),
+            ),
+            (
+                "helpers and a background job",
+                &[
+                    (10, 1, 10, "zsh"),
+                    (11, 10, 11, "gitstatusd"),
+                    (12, 10, 12, "sleep"),
+                ],
+                Front::Group(10),
+                Some("zsh"),
+            ),
+            (
+                "nested shell",
+                &[(10, 1, 10, "zsh"), (11, 10, 11, "pwsh")],
+                Front::Group(11),
+                Some("pwsh"),
+            ),
+            (
+                "program in front",
+                &[(10, 1, 10, "zsh"), (11, 10, 11, "ssh")],
+                Front::Group(11),
+                Some("ssh"),
+            ),
+            (
+                "script running a program",
+                &[
+                    (10, 1, 10, "zsh"),
+                    (11, 10, 11, "bash"),
+                    (12, 11, 11, "ssh"),
+                ],
+                Front::Group(11),
+                None,
+            ),
+            ("leader gone", &[(10, 1, 10, "zsh")], Front::Group(99), None),
+            (
+                "windows single shell",
+                &[(10, 1, 0, "pwsh.exe")],
+                Front::Tree,
+                Some("pwsh.exe"),
+            ),
+            (
+                "windows nested shell",
+                &[
+                    (10, 1, 0, "pwsh.exe"),
+                    (11, 10, 0, "cmd.exe"),
+                    (12, 10, 0, "conhost.exe"),
+                ],
+                Front::Tree,
+                Some("cmd.exe"),
+            ),
+            (
+                "windows program in front",
+                &[(10, 1, 0, "cmd.exe"), (11, 10, 0, "ssh.exe")],
+                Front::Tree,
+                Some("ssh.exe"),
+            ),
+            (
+                "windows program with a shell of its own",
+                &[
+                    (10, 1, 0, "pwsh.exe"),
+                    (11, 10, 0, "ssh.exe"),
+                    (12, 11, 0, "cmd.exe"),
+                ],
+                Front::Tree,
+                None,
+            ),
+            (
+                "windows two children",
+                &[
+                    (10, 1, 0, "pwsh.exe"),
+                    (11, 10, 0, "cmd.exe"),
+                    (12, 10, 0, "node.exe"),
+                ],
+                Front::Tree,
+                None,
+            ),
+        ];
+        for (case, rows, front, expected) in cases {
+            let processes: Vec<FrontProcess> = rows
+                .iter()
+                .map(|&(pid, parent, group, _)| FrontProcess {
+                    pid,
+                    parent: Some(parent),
+                    group: Some(group),
+                    start: u64::from(pid),
+                })
+                .collect();
+            let name = |wanted| {
+                let row = rows.iter().find(|row| row.0 == wanted)?;
+                Some(row.3.to_owned())
+            };
+            let found = program_in_front(&processes, 10, front, name);
+            assert_eq!(found.as_deref(), expected, "{case}");
+        }
+        let names = [PathBuf::from("a b"), PathBuf::from("it's $(x)")];
+        let everywhere = if cfg!(windows) { "\"a b\" " } else { "'a b' " };
+        for program in [None, Some("ssh"), Some("claude")] {
+            let (typed, left_out) = dropped_paths(&names, program);
+            assert_eq!((typed.as_str(), left_out), (everywhere, 1), "{program:?}");
+        }
+        assert_eq!(dropped_paths(&names, Some("-zsh")).1, 0);
     }
 }

@@ -22,6 +22,7 @@
 mod client;
 mod control_plane;
 mod cwd_probe;
+mod front_program;
 mod live_text;
 mod lock_file;
 mod mthop_command;
@@ -75,6 +76,7 @@ pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
     sanitize_ipc_error_message,
 };
+pub use front_program::{Front, FrontProcess, program_in_front};
 pub use mthop_dismiss::MTHOP_DISMISS_UNCONFIRMED;
 pub use pane_actor::{
     PaneEffectState, VtEffectOutcome, normalize_local_cwd, process_vt_effects_to_store,

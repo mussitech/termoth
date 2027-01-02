@@ -211,7 +211,7 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 
 ### Files dropped on a terminal
 
-- Their paths are typed, quoted for the shell (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`) when it is the only process of the pane, listed after the last Enter. Else, as with any program or a second shell, they are quoted for the shell of Settings, and then a name with quotes, `$` and the like (and, outside Windows, a backslash) is left out, each followed by a space. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
+- Their paths are typed, each followed by a space, quoted for the program that reads them, asked when they are dropped: the leader of the terminal's foreground group, or on Windows the last of a chain of single child shells. Helpers and background jobs do not count. When it is a shell (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`) the quoting is its own. Else, as with an agent or `ssh`, with a shell script that runs another program, or with no answer in `500 ms` (an older daemon gives none), a name is quoted in a way every shell reads (single quotes; double quotes on Windows), and a name with quotes, `$` and the like (and, outside Windows, a backslash) is left out. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
 
 ## 6. Motion & Reduced Motion
 
