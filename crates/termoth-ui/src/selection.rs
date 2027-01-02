@@ -325,6 +325,16 @@ pub fn sanitize_hyperlink_uri(raw: &str) -> Option<String> {
         .then_some(normalized)
 }
 
+/// Whether pasting `text` would run or press something by itself: a program that did not ask for
+/// bracketed paste reads every line break and control character as a key.
+#[must_use]
+pub fn paste_needs_warning(text: &str, bracketed_paste: bool) -> bool {
+    !bracketed_paste
+        && text
+            .chars()
+            .any(|ch| ch != '\t' && (ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')))
+}
+
 /// Encodes clipboard paste text for PTY transmission, wrapping in bracketed paste
 /// (`\x1b[200~...\x1b[201~`) when `bracketed_paste` is enabled and stripping ESC
 /// (`\x1b`), C1 CSI (`\u{009b}`), and NUL (`\0`) in a single linear pass so pasted

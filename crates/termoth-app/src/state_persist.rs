@@ -273,6 +273,20 @@ pub struct PersistedUiState {
     /// The shell and folder of new terminals, as the person chose them.
     #[serde(flatten)]
     pub new_terminals: NewTerminalChoice,
+    /// "Warn before pasting several lines", absent until the person chooses.
+    #[serde(
+        default,
+        deserialize_with = "switch_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paste_warning: Option<bool>,
+}
+
+/// A value that is not on or off leaves the choice unmade, and the layout readable.
+fn switch_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
 /// A saved choice of one window, on or off unless said otherwise. While `None` the default stands.
@@ -323,6 +337,7 @@ impl Default for PersistedUiState {
             reduced_motion: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
+            paste_warning: None,
         }
     }
 }
@@ -408,6 +423,7 @@ impl PersistedUiState {
             reduced_motion: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
+            paste_warning: None,
         }
     }
 
@@ -418,6 +434,7 @@ impl PersistedUiState {
         self.reduced_motion = other.reduced_motion;
         self.terminal_font.clone_from(&other.terminal_font);
         self.new_terminals.clone_from(&other.new_terminals);
+        self.paste_warning = other.paste_warning;
     }
 
     /// The daemon the saved pane ids belong to.
@@ -551,10 +568,11 @@ pub enum Choice {
     FontFamily,
     TerminalShell,
     StartFolder,
+    PasteWarning,
 }
 
 impl Choice {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::SidebarWidth,
         Self::AgentRosterWidth,
         Self::ForgetAge,
@@ -563,6 +581,7 @@ impl Choice {
         Self::FontFamily,
         Self::TerminalShell,
         Self::StartFolder,
+        Self::PasteWarning,
     ];
 
     /// Its field in the layout file.
@@ -576,6 +595,7 @@ impl Choice {
             Self::FontFamily => "font_family",
             Self::TerminalShell => "terminal_shell",
             Self::StartFolder => "start_folder",
+            Self::PasteWarning => "paste_warning",
         }
     }
 

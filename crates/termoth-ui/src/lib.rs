@@ -64,7 +64,8 @@ pub use scroll::{ScrollCommand, scroll_shortcut};
 pub use selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, MAX_HYPERLINK_URI_BYTES, MAX_PASTE_BYTES,
     MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, MAX_SELECTION_EXTRACT_BYTES, SearchMatch,
-    SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes, sanitize_hyperlink_uri,
+    SelectionMode, TerminalSelection, ViewportSearch, encode_paste_bytes, paste_needs_warning,
+    sanitize_hyperlink_uri,
 };
 pub use termoth_theme::WorkspaceColor;
 pub use theme::{

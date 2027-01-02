@@ -196,6 +196,11 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 - **Pointer:** an arrow while the program owns the mouse, the text beam otherwise, the hand on a link that opens.
 - With a daemon too old to take the mouse, it stays the person's.
 
+### Paste warning
+
+- A paste of several lines, or with control characters, asks once when the program did not ask for bracketed paste: a confirmation card (Cancel focused) with the text, hidden characters written as `[U+001B]`, at most 20 lines of 160 characters, and a count of what is left out. Nothing else asks, and text sent by automation never meets it.
+- `Warn before pasting several lines` (on by default) turns the whole question off.
+
 ## 6. Motion & Reduced Motion
 
 - **Easing curve:** `cubic-bezier(0.2, 0.8, 0.2, 1)` across all transitions except the sidebar accordion (crisp deceleration, zero overshoot).

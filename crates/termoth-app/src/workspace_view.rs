@@ -7,6 +7,7 @@ mod held_keys;
 mod local_files;
 mod mthop_notice;
 mod new_terminals;
+mod paste;
 mod quota;
 mod resume;
 mod tab_keys;
@@ -57,6 +58,7 @@ use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
 use self::notifications::Notifications;
+use self::paste::Pastes;
 use self::reduced_motion::Motion;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
@@ -516,6 +518,7 @@ enum Confirmation {
     CloseWorkspace,
     DaemonRestart,
     ForgetPeers,
+    Paste,
 }
 
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
@@ -646,6 +649,7 @@ pub struct WorkspaceView {
     section_motion: HashMap<ProjectId, SectionMotion>,
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
+    pastes: Pastes,
     daemon_settings: DaemonSettingsChoice,
     daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
@@ -1008,6 +1012,7 @@ impl WorkspaceView {
             notifications: Notifications::new(),
             terminal_font: TerminalFont::new(choices.terminal_font, cx),
             new_terminals: NewTerminals::new(choices.new_terminals),
+            pastes: Pastes::new(choices.paste_warning),
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
@@ -1311,7 +1316,7 @@ impl WorkspaceView {
 
     /// Each menu or modal, whether it is open. A new one goes here: it then takes the focus
     /// from the terminal, and a held key that closes it stops there.
-    fn overlays(&self) -> [bool; 11] {
+    fn overlays(&self) -> [bool; 12] {
         [
             self.context_menu.is_some(),
             self.palette.open,
@@ -1324,6 +1329,7 @@ impl WorkspaceView {
             self.update.dialog_open(),
             self.quota.sheet_open(),
             self.workspace_close.is_some(),
+            self.pastes.dialog.is_some(),
         ]
     }
 
@@ -1391,6 +1397,7 @@ impl WorkspaceView {
         self.workspace_close = None;
         self.workspace_close_check = None;
         self.update.close_dialog();
+        self.pastes.dialog = None;
         self.monitor_modal_open = false;
         self.inline_rename = None;
         self.blur_agent_composer();
@@ -3634,6 +3641,8 @@ impl WorkspaceView {
             age = dialog.age;
             can_confirm = dialog.plan().is_some();
             (Confirmation::ForgetPeers, dialog.focus)
+        } else if let Some(dialog) = self.pastes.dialog.as_ref() {
+            (Confirmation::Paste, button(dialog.confirm_focused))
         } else {
             return false;
         };
@@ -3683,6 +3692,8 @@ impl WorkspaceView {
             (Confirmation::DaemonRestart, false) => self.cancel_daemon_restart(window, cx),
             (Confirmation::ForgetPeers, true) => self.confirm_forget_peers(window, cx),
             (Confirmation::ForgetPeers, false) => self.cancel_forget_peers(window, cx),
+            (Confirmation::Paste, true) => self.confirm_paste(window, cx),
+            (Confirmation::Paste, false) => self.cancel_paste(window, cx),
         }
         true
     }
@@ -3698,6 +3709,8 @@ impl WorkspaceView {
             dialog.restart_focused = confirm;
         } else if let Some(dialog) = self.peer_forget.dialog.as_mut() {
             dialog.focus = focus;
+        } else if let Some(dialog) = self.pastes.dialog.as_mut() {
+            dialog.confirm_focused = confirm;
         }
     }
 
@@ -3854,6 +3867,7 @@ impl WorkspaceView {
             self.reduced_motion.load(choices.reduced_motion, cx);
             self.terminal_font.saved.load(&choices.terminal_font);
             self.new_terminals.saved.load(&choices.new_terminals);
+            self.pastes.warning.load(choices.paste_warning);
         }
         self.apply_terminal_font(cx);
         self.persisted_hydrated = false;
@@ -3936,6 +3950,7 @@ impl WorkspaceView {
     fn handle_canvas_event(
         &mut self,
         pane_id: PaneId,
+        canvas: &Entity<TerminalCanvas>,
         event: &TerminalCanvasEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3951,6 +3966,14 @@ impl WorkspaceView {
                 }
                 self.resume.memory.note_input(pane_id);
                 self.daemon.send_input_async(pane_id, bytes.clone());
+            }
+            TerminalCanvasEvent::ConfirmPaste(text) => {
+                if matches!(self.daemon_state, DaemonConnectionState::Connected)
+                    && !self.has_modal_or_inline_focus()
+                    && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+                {
+                    self.ask_paste(canvas, text, window, cx);
+                }
             }
             TerminalCanvasEvent::Resize(size) => {
                 let prev = self.last_reported_sizes.get(&pane_id).copied();
@@ -3999,6 +4022,7 @@ impl WorkspaceView {
                     || self.peer_forget.dialog.is_some()
                     || self.update.dialog_open()
                     || self.workspace_close.is_some()
+                    || self.pastes.dialog.is_some()
                     || self.quota.sheet_open()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
@@ -5152,8 +5176,8 @@ impl WorkspaceView {
                     canvas
                 });
                 let canvas_sub =
-                    cx.subscribe_in(&canvas, window, move |view, _canvas, event, window, cx| {
-                        view.handle_canvas_event(pane_id, event, window, cx);
+                    cx.subscribe_in(&canvas, window, move |view, canvas, event, window, cx| {
+                        view.handle_canvas_event(pane_id, canvas, event, window, cx);
                     });
                 Some(slot.insert(PaneEntry {
                     canvas,
@@ -10162,6 +10186,8 @@ impl Render for WorkspaceView {
 
         // Under the dialogs, which take the keys first.
         root = root.children(self.render_quota(&theme, viewport_size, view.clone()));
+
+        root = root.children(self.render_paste_warning(&theme, view.clone()));
 
         if let Some(dialog) = &self.daemon_restart_dialog {
             let restart_actions = DaemonRestartActions {

@@ -41,7 +41,7 @@ use crate::links::{
 use crate::scroll::WheelRows;
 use crate::selection::{
     GridPoint, MAX_COMBINING_MARKS_PER_CELL, SearchMatch, SelectionMode, TerminalSelection,
-    ViewportSearch, encode_paste_bytes,
+    ViewportSearch, encode_paste_bytes, paste_needs_warning,
 };
 use crate::theme::{TermothTheme, rgb_to_hsla};
 use crate::viewport::{
@@ -190,6 +190,8 @@ fn terminal_line_height(font_size: f32) -> f32 {
 pub enum TerminalCanvasEvent {
     /// Encoded VT/Kitty input bytes ready to forward to the pane PTY.
     Input(Vec<u8>),
+    /// A paste that waits for the person's answer.
+    ConfirmPaste(String),
     /// Measured terminal grid and pixel dimensions changed after layout.
     Resize(TerminalSize),
     /// User activated a sanitized link (OSC 8 or printed address) with the link modifier held.
@@ -212,6 +214,10 @@ pub enum TerminalCanvasEvent {
 impl fmt::Debug for TerminalCanvasEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConfirmPaste(text) => f
+                .debug_struct("ConfirmPaste")
+                .field("len", &text.len())
+                .finish(),
             Self::Input(bytes) => f
                 .debug_struct("Input")
                 .field("bytes_len", &bytes.len())
@@ -868,10 +874,20 @@ impl TerminalCanvas {
         true
     }
 
+    /// Pastes what a person asked to paste. Text that would act by itself is handed to the shell
+    /// as [`TerminalCanvasEvent::ConfirmPaste`], which answers with [`Self::send_paste`].
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if paste_needs_warning(text, self.viewport.key_mode_state().bracketed_paste) {
+            cx.emit(TerminalCanvasEvent::ConfirmPaste(text.to_owned()));
+        } else {
+            self.send_paste(text, cx);
+        }
+    }
+
     /// Sends pasted text to the pane PTY, wrapping in bracketed paste
     /// (`\x1b[200~...\x1b[201~`) and stripping ESC, C1 CSI, and NUL bytes in a single
     /// linear pass when bracketed paste mode is enabled.
-    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub fn send_paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste_bytes(text, self.viewport.key_mode_state().bracketed_paste);
         if !bytes.is_empty() {
             self.link_hover = None;
