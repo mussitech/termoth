@@ -1,5 +1,6 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
@@ -10,15 +11,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    AgentReport, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail, KeyEvent,
-    MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
+    AgentReport, AppPresence, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail,
+    KeyEvent, MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::apps::Apps;
 use crate::control_plane::{
     ControlPlane, MthopWatcherHandle, refused_at_shutdown, sanitize_ipc_error_message,
 };
@@ -87,6 +89,7 @@ struct DaemonState {
     mthop_quota: MthopQuotaReader,
     mthop_dismisser: Arc<MthopDismisser>,
     connection_slots: Arc<Semaphore>,
+    apps: Apps,
     next_pane_id: AtomicU64,
     instance_id: u64,
     next_client_id: AtomicU64,
@@ -405,6 +408,7 @@ impl DaemonServer {
             mthop_quota,
             mthop_dismisser,
             connection_slots,
+            apps: Apps::default(),
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
             instance_id,
@@ -542,72 +546,94 @@ impl DaemonServer {
     }
 
     async fn graceful_shutdown(mut self) -> Result<(), DaemonError> {
-        // Mark shutdown under the pane registry lock before aborting connections so any
-        // in-flight `spawn_pane` finishing its current poll registers into `closing`.
-        self.state.lock_panes().shutting_down = true;
-        self.state.request_shutdown();
+        // The socket stays this daemon's until its panes are gone and its database is closed, but
+        // nobody is served any more.
+        let listener = &self.listener;
+        let teardown = async {
+            // Mark shutdown under the pane registry lock before aborting connections so any
+            // in-flight `spawn_pane` finishing its current poll registers into `closing`.
+            self.state.lock_panes().shutting_down = true;
+            self.state.request_shutdown();
 
-        // Refused before anything here waits, so that none can be approved meanwhile.
-        self.state.control_plane.refuse_all_pending();
+            // Refused before anything here waits, so that none can be approved meanwhile.
+            self.state.control_plane.refuse_all_pending();
 
-        if let Some(watcher) = self.mthop_watcher.take() {
-            watcher.stop().await;
-        }
+            if let Some(watcher) = self.mthop_watcher.take() {
+                watcher.stop().await;
+            }
 
-        // Saved before draining connections, so SQLite records clean outcomes.
-        self.state.control_plane.save_refusals().await;
+            // Saved before draining connections, so SQLite records clean outcomes.
+            self.state.control_plane.save_refusals().await;
 
-        // Signal all tracked client connection tasks to flush in-flight replies (including
-        // `ApprovalSubmissionOutcome`: see `refused_at_shutdown`) and close cleanly before draining `panes`.
-        // Fall back to hard abort only if a connection stalls past `SUBMIT_DRAIN_TIMEOUT`.
-        self.state.begin_connection_drain();
-        let conn_drain = tokio::time::timeout(SUBMIT_DRAIN_TIMEOUT, async {
-            while self.connections.join_next().await.is_some() {}
-        })
-        .await;
-        if conn_drain.is_err() {
-            self.connections.abort_all();
-            while self.connections.join_next().await.is_some() {}
-        }
+            // Signal all tracked client connection tasks to flush in-flight replies (including
+            // `ApprovalSubmissionOutcome`: see `refused_at_shutdown`) and close cleanly before draining `panes`.
+            // Fall back to hard abort only if a connection stalls past `SUBMIT_DRAIN_TIMEOUT`.
+            self.state.begin_connection_drain();
+            let conn_drain = tokio::time::timeout(SUBMIT_DRAIN_TIMEOUT, async {
+                while self.connections.join_next().await.is_some() {}
+            })
+            .await;
+            if conn_drain.is_err() {
+                self.connections.abort_all();
+                while self.connections.join_next().await.is_some() {}
+            }
 
-        let (live_handles, closing_handles): (Vec<PaneHandle>, Vec<PaneHandle>) = {
-            let mut reg = self.state.lock_panes();
-            (
-                std::mem::take(&mut reg.live).into_values().collect(),
-                std::mem::take(&mut reg.closing).into_values().collect(),
-            )
+            let (live_handles, closing_handles): (Vec<PaneHandle>, Vec<PaneHandle>) = {
+                let mut reg = self.state.lock_panes();
+                (
+                    std::mem::take(&mut reg.live).into_values().collect(),
+                    std::mem::take(&mut reg.closing).into_values().collect(),
+                )
+            };
+
+            let close_timeout = Duration::from_millis(self.state.config.pty_grace_period_ms)
+                .saturating_add(Duration::from_secs(5));
+
+            // A start under way closes its own process; give it the time a pane gets.
+            let starts_settled =
+                tokio::time::timeout(close_timeout, self.state.pane_starts.settled());
+
+            let mut close_tasks = Vec::with_capacity(live_handles.len() + closing_handles.len());
+            for handle in live_handles.into_iter().chain(closing_handles) {
+                close_tasks.push(tokio::spawn(async move {
+                    let _ = tokio::time::timeout(close_timeout, handle.close_and_wait(false)).await;
+                }));
+            }
+            for task in close_tasks {
+                let _ = task.await;
+            }
+
+            // Commits queued writes and releases the database. On timeout the worker keeps the
+            // database lock until it really stops.
+            if tokio::time::timeout(Duration::from_secs(5), self.state.store.close())
+                .await
+                .is_err()
+            {
+                tracing::warn!("store close timed out; queued writes may be lost");
+            }
+            (starts_settled,)
         };
-
-        let close_timeout = Duration::from_millis(self.state.config.pty_grace_period_ms)
-            .saturating_add(Duration::from_secs(5));
-
-        // A start under way closes its own process; give it the time a pane gets.
-        let starts_settled = tokio::time::timeout(close_timeout, self.state.pane_starts.settled());
-
-        let mut close_tasks = Vec::with_capacity(live_handles.len() + closing_handles.len());
-        for handle in live_handles.into_iter().chain(closing_handles) {
-            close_tasks.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(close_timeout, handle.close_and_wait(false)).await;
-            }));
-        }
-        for task in close_tasks {
-            let _ = task.await;
-        }
-
-        // Commits queued writes and releases the database. On timeout the worker keeps the
-        // database lock until it really stops.
-        if tokio::time::timeout(Duration::from_secs(5), self.state.store.close())
-            .await
-            .is_err()
-        {
-            tracing::warn!("store close timed out; queued writes may be lost");
-        }
+        let (starts_settled,) = tokio::select! {
+            settled = teardown => settled,
+            never = turn_away(listener) => match never {},
+        };
         self.listener.cleanup_socket();
         drop(self.listener);
         // Last: a caller that gives up on this wait has lost nothing else of the shutdown.
         let _ = starts_settled.await;
         tracing::info!("termothd shutdown complete");
         Ok(())
+    }
+}
+
+/// Closes each new connection at once while the daemon ends, so that an app started meanwhile does
+/// not wait on one that serves nobody, and starts its own when the socket is gone.
+async fn turn_away(listener: &BoundListener) -> Infallible {
+    loop {
+        match listener.accept().await {
+            Ok(stream) => drop(stream),
+            Err(_) => tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await,
+        }
     }
 }
 
@@ -744,6 +770,22 @@ async fn handle_connection(
                             .await;
                         shutdown_requested_by_client = true;
                         break;
+                    }
+                    ClientMessage::AppPresence(ask) => {
+                        let (others, shutting_down) = state.apps.answer(client_id, ask);
+                        let reply = DaemonMessage::AppPresence {
+                            others,
+                            shutting_down,
+                        };
+                        let sent = outbound.send_reply(req_id, reply).await;
+                        // As for `Shutdown`: the reply is written before the daemon drains.
+                        if shutting_down && ask == AppPresence::ShutdownIfLast {
+                            shutdown_requested_by_client = true;
+                            break;
+                        }
+                        if !matches!(sent, Ok(OutboundStatus::Sent)) {
+                            break;
+                        }
                     }
                     ClientMessage::SubmitApproval(mut request) => {
                         // Zero stays, to be refused as invalid.
@@ -949,6 +991,8 @@ async fn handle_connection(
         }
     }
 
+    state.apps.leave(client_id);
+
     // On client disconnect (as opposed to graceful daemon shutdown where `refuse_all_pending`
     // has already refused approvals), signal in-flight `SubmitApproval` tasks to expire
     // cleanly and commit `TimedOut` to SQLite before tearing down the connection.
@@ -1103,6 +1147,7 @@ async fn dispatch_client_message(
             {
                 Ok(()) => {
                     panes.attached.insert(pane_id);
+                    state.apps.join(client_id);
                     // `PaneActor::handle_attach` already enqueued `PaneAttached` onto `outbound`
                     // strictly ahead of any subsequent `RenderDelta`.
                     DispatchOutcome::Handled
@@ -1462,7 +1507,7 @@ async fn dispatch_client_message(
         ClientMessage::GetDaemonSettings => {
             DispatchOutcome::Reply(DaemonMessage::DaemonSettings(state.settings.get()))
         }
-        ClientMessage::Shutdown => DispatchOutcome::Handled,
+        ClientMessage::Shutdown | ClientMessage::AppPresence(_) => DispatchOutcome::Handled,
     }
 }
 

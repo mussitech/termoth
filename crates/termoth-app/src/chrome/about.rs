@@ -20,7 +20,7 @@ use crate::runtime::{DAEMON_VERSION_UNKNOWN, DaemonBuild};
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Set by the build script; unset for a build outside a git checkout.
 const BUILD_COMMIT: Option<&str> = option_env!("TERMOTH_BUILD_COMMIT");
-const TAGLINE: &str = "A terminal app written in Rust, whose shells can outlive the window.";
+const TAGLINE: &str = "A terminal app written in Rust.";
 /// The one list of what Termoth builds upon; the credits are read from it.
 const THIRD_PARTY_NOTICES: &str = include_str!("../../../../THIRD_PARTY_NOTICES.md");
 

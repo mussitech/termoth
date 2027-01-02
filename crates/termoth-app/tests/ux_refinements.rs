@@ -141,6 +141,7 @@ fn ui_state_persistence_enforces_owner_only_permissions_redaction_and_safety_bou
         panels: Default::default(),
         forget_age: Default::default(),
         reduced_motion: None,
+        ask_before_closing: None,
         terminal_font: Default::default(),
         new_terminals: Default::default(),
         paste_warning: None,

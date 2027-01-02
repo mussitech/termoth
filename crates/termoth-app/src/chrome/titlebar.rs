@@ -939,7 +939,7 @@ fn render_csd_window_controls(theme: &TermothTheme) -> AnyElement {
         .child(
             ctrl_btn("csd-close", "×")
                 .hover(move |s| s.bg(close_hover_bg).text_color(hover_fg))
-                .on_click(|_, window, _| window.remove_window()),
+                .on_click(|_, _, cx| crate::workspace_view::request_quit(cx)),
         )
         .into_any_element()
 }
