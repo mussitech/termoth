@@ -5,15 +5,30 @@ use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::worktrees::sisters;
+
 /// Folders of the home folder where the system looks for things to run.
 const SYSTEM: [&str; 2] = ["Library", "AppData/Roaming"];
+
+/// The projects of a call that runs in `folders`: that of each, and the other checkouts of the
+/// same repository, each held to the same rules.
+pub(crate) fn project_roots<'a>(folders: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = folders.into_iter().filter_map(project_root).collect();
+    let others: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| sisters(root))
+        .filter_map(|checkout| project_root(&checkout).filter(|root| *root == checkout))
+        .collect();
+    roots.extend(others);
+    roots
+}
 
 /// The project of a call that runs in `folder`: the repository holding it, else the folder
 /// itself. Canonical, so that `/tmp` and what it links to are one place.
 ///
 /// `None` for the home folder and those above it, for one of [`SYSTEM`], and for a folder with a
 /// hidden part other than that of a git worktree. A repository at home or above does not count.
-pub(crate) fn project_root(folder: &Path) -> Option<PathBuf> {
+fn project_root(folder: &Path) -> Option<PathBuf> {
     if !folder.is_absolute() {
         return None;
     }
@@ -37,9 +52,13 @@ pub(crate) fn inside(roots: &[PathBuf], path: &Path) -> Option<String> {
     relative(roots, &fs::canonicalize(path).ok()?)
 }
 
-/// `real`, canonical, from the project holding it.
+/// `real`, canonical, from the project holding it: the innermost, as a worktree under the
+/// `.worktrees` of another checkout.
 pub(crate) fn relative(roots: &[PathBuf], real: &Path) -> Option<String> {
-    let rest = roots.iter().find_map(|root| real.strip_prefix(root).ok())?;
+    let rest = roots
+        .iter()
+        .filter_map(|root| real.strip_prefix(root).ok())
+        .min_by_key(|rest| rest.components().count())?;
     rest.to_str().map(str::to_owned)
 }
 

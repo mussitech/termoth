@@ -48,6 +48,7 @@ mod secret_names;
 mod server;
 mod settings;
 mod store_worker;
+mod worktrees;
 // Minimal OS IPC security-primitive `unsafe` (effective UID, Windows SID/DACL) is strictly
 // isolated to `sys.rs`.
 #[allow(unsafe_code)]

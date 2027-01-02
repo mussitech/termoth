@@ -10,7 +10,7 @@ use termoth_redact::RiskClassifier;
 
 use crate::offload::Offload;
 use crate::patch_paths::{Patch, patch_of};
-use crate::project_root::{inside, project_root, relative};
+use crate::project_root::{inside, project_roots, relative};
 use crate::read_only::{ShellReads, is_open_path, read_only};
 use crate::read_tools::reads_open_paths;
 
@@ -94,7 +94,7 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
     if folders.is_empty() || folders.len() > MAX_RUN_FOLDERS {
         return Found::default();
     }
-    let roots: Vec<PathBuf> = folders.iter().filter_map(|dir| project_root(dir)).collect();
+    let roots = project_roots(folders.iter().copied());
     // A relative path says nothing when which of several folders it starts at is not known.
     let single = match folders.as_slice() {
         [folder] => Some(*folder),
@@ -350,6 +350,82 @@ mod tests {
                 &classifier,
             );
             assert_eq!(checked.await.runs_inside, runs_inside, "{run_in}");
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_worktree_registered_both_ways_is_part_of_the_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("termoth-worktree-{}", std::process::id()));
+        let repo = dir.join("repo");
+        for folder in [
+            "repo/.git/worktrees",
+            "repo/.claude/worktrees/b",
+            "repo/src",
+        ] {
+            fs::create_dir_all(dir.join(folder))?;
+        }
+        // `.worktrees` on another volume.
+        for folder in ["volume/a", "volume/lone", "volume/x", "away"] {
+            fs::create_dir_all(dir.join(folder))?;
+        }
+        std::os::unix::fs::symlink(dir.join("volume"), repo.join(".worktrees"))?;
+        let register = |id: &str, worktree: &str| -> std::io::Result<()> {
+            let entry = repo.join(".git/worktrees").join(id);
+            fs::create_dir_all(&entry)?;
+            let marker = dir.join(worktree).join(".git");
+            fs::write(entry.join("gitdir"), format!("{}\n", marker.display()))
+        };
+        let points = |worktree: &str, id: &str| {
+            let entry = repo.join(".git/worktrees").join(id);
+            fs::write(
+                dir.join(worktree).join(".git"),
+                format!("gitdir: {}\n", entry.display()),
+            )
+        };
+        register("a", "volume/a")?;
+        points("volume/a", "a")?;
+        register("b", "repo/.claude/worktrees/b")?;
+        points("repo/.claude/worktrees/b", "b")?;
+        // Registered, but its `.git` file names another entry.
+        register("lone", "volume/lone")?;
+        points("volume/lone", "a")?;
+        // `.worktrees/x/.git` and one outside name an entry that does not name them.
+        points("volume/x", "a")?;
+        points("away", "a")?;
+
+        let (probes, classifier) = (probes(), RiskClassifier::new()?);
+        let edits = async |cwd: &str, path: &str| {
+            let context = AskContext {
+                folders: vec![dir.join(cwd).to_string_lossy().into_owned()],
+                run_in: Vec::new(),
+                edit: Some(FileEdit {
+                    path: dir.join(path).to_string_lossy().into_owned(),
+                    bytes: 1,
+                }),
+            };
+            check(&probes, Some("Write"), None, Some(&context), &classifier)
+                .await
+                .edits_inside
+        };
+        for (cwd, path, inside) in [
+            ("repo", "repo/.worktrees/a/new.rs", true),
+            ("repo", "volume/a/new.rs", true),
+            ("repo", "repo/.claude/worktrees/b/new.rs", true),
+            ("repo/.worktrees/a", "repo/src/new.rs", true),
+            ("repo/.worktrees/a", "repo/.claude/worktrees/b/new.rs", true),
+            ("repo", "repo/.worktrees/a/.git", false),
+            ("repo", "repo/.worktrees/a/.env", false),
+            ("repo/.worktrees/a", "repo/.git/config", false),
+            ("repo", "repo/.worktrees/lone/new.rs", false),
+            ("repo", "repo/.worktrees/x/new.rs", false),
+            ("repo", "repo/.worktrees/x/.git", false),
+            ("away", "repo/src/new.rs", false),
+            ("repo/.worktrees/lone", "repo/src/new.rs", false),
+        ] {
+            assert_eq!(edits(cwd, path).await, inside, "{cwd} {path}");
         }
         fs::remove_dir_all(&dir)?;
         Ok(())
