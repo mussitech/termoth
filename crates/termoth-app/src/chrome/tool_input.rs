@@ -21,6 +21,7 @@ use termoth_ui::TermothTheme;
 use self::parse::{Field, Fields, looks_like_object, parse};
 use crate::chrome::asks_hub::MAX_INSPECT_LINES;
 use crate::chrome::exact_command::{keep_in_view, short_window, span_highlight};
+use crate::chrome::scroll_hint::scroll_fade;
 use crate::chrome::{caption_font, chrome_hairline, mono_metric_font, without_ligatures};
 use crate::exact_view::{Segment, SpanKind};
 
@@ -79,9 +80,17 @@ fn took_wheel(text: &ScrollHandle, before: &Cell<f32>) -> bool {
 /// stops there: the list scrolling with it would take the header out of view. Text under no header
 /// is given as `bare`, and holds the wheel only while it moves: it may fill the list, which is the
 /// way to the rest of the card and to the other asks.
-fn area(frame: Stateful<Div>, fill: bool, bare: Option<ScrollHandle>) -> AnyElement {
+fn area(
+    frame: Stateful<Div>,
+    fill: bool,
+    bare: Option<ScrollHandle>,
+    // Fades a cut edge, so that a sliced line says there is more.
+    (scroll, ground): (&ScrollHandle, Hsla),
+) -> AnyElement {
+    let fade = scroll_fade(scroll, ground, px(6.0));
     if !fill {
-        return frame.into_any_element();
+        let area = div().relative().w_full().flex_shrink_0();
+        return area.child(frame).child(fade).into_any_element();
     }
     div()
         .relative()
@@ -105,6 +114,7 @@ fn area(frame: Stateful<Div>, fill: bool, bare: Option<ScrollHandle>) -> AnyElem
                 .h_full()
                 .max_h(relative(1.0)),
         )
+        .child(fade)
         .into_any_element()
 }
 
@@ -166,6 +176,7 @@ struct Style {
     error: Hsla,
     hover: Hsla,
     hairline: Hsla,
+    ground: Hsla,
 }
 
 impl Style {
@@ -315,6 +326,7 @@ impl ToolInput {
                 error: theme.colors.erro,
                 hover: theme.colors.grafite,
                 hairline: chrome_hairline(theme),
+                ground: theme.colors.noite,
             },
         }
     }
@@ -371,9 +383,12 @@ impl RenderOnce for ToolInput {
                 .track_scroll(&scroll)
                 .children(exact_lines(&style, &source))
                 .children(foot);
-            return column
-                .children(note)
-                .child(area(frame, filling, Some(scroll)));
+            return column.children(note).child(area(
+                frame,
+                filling,
+                Some(scroll.clone()),
+                (&scroll, style.ground),
+            ));
         };
 
         let (title, action) = if exact {
@@ -424,7 +439,7 @@ impl RenderOnce for ToolInput {
                     .caption(style.warning)
                     .child("Plan shown first \u{b7} the text as received has another order")
             }));
-        let frame = frame.h(px(height));
+        let frame = frame.track_scroll(&scroll).h(px(height));
         let frame = if exact {
             frame.children(exact_lines(&style, &source))
         } else {
@@ -437,6 +452,7 @@ impl RenderOnce for ToolInput {
                 )
                 .children(fields.list.iter().map(|field| style.field(field)))
         };
-        header.child(area(frame.children(foot), filling, None))
+        let fade = (&scroll, style.ground);
+        header.child(area(frame.children(foot), filling, None, fade))
     }
 }

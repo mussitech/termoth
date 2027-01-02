@@ -484,20 +484,35 @@ impl Element for ExactBlock {
         );
 
         let hidden = on_screen.below + on_screen.clipped;
-        let unit = if hidden == 1 { "row" } else { "rows" };
+        let unit = |count: usize| if count == 1 { "row" } else { "rows" };
+        // A row scrolled half out counts as above.
+        let above = ((-offset - slack) / row_height).ceil().max(0.0) as usize;
+        let past = if above > 0 {
+            format!("▲ {above} above · ")
+        } else {
+            String::new()
+        };
         let (scroll_line, scroll_color) = if on_screen.clipped > 0 {
             let key = if on_screen.page_down { "PgDn" } else { "PgUp" };
+            let unit = unit(hidden);
             (
-                format!("{hidden} {unit} outside the visible area · {key}"),
+                format!("{past}{hidden} {unit} outside the visible area · {key}"),
                 style.warning,
             )
         } else if hidden > 0 {
+            let unit = unit(hidden);
+            let line = if above > 0 {
+                format!("{past}▼ {hidden} more {unit} below · PgUp PgDn")
+            } else {
+                format!("▼ {hidden} more {unit} below, scroll to read · PgDn")
+            };
+            (line, style.warning)
+        } else if above > 0 {
+            let unit = unit(above);
             (
-                format!("▼ {hidden} more {unit} below, scroll to read · PgDn"),
-                style.warning,
+                format!("▲ {above} {unit} above · end of command · PgUp"),
+                style.dim,
             )
-        } else if rows.len() > shown {
-            ("End of command · PgUp to go back".to_owned(), style.dim)
         } else {
             ("All lines shown".to_owned(), style.dim)
         };
