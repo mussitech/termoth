@@ -16,6 +16,8 @@ struct Tween {
     from: f32,
     to: f32,
     started_at: Instant,
+    /// Travels at an even pace instead of easing out.
+    even: bool,
 }
 
 impl Tween {
@@ -31,7 +33,12 @@ impl Tween {
         }
         let elapsed = now.saturating_duration_since(self.started_at);
         let delta = (elapsed.as_secs_f32() / ACCORDION_DURATION.as_secs_f32()).min(1.0);
-        self.from + (self.to - self.from) * ease_out_quint()(delta)
+        let eased = if self.even {
+            delta
+        } else {
+            ease_out_quint()(delta)
+        };
+        self.from + (self.to - self.from) * eased
     }
 }
 
@@ -78,6 +85,7 @@ pub struct Accordion {
     id: ElementId,
     open: bool,
     animate: bool,
+    even_close: bool,
     content_height: Pixels,
     content: Option<AnyElement>,
 }
@@ -106,9 +114,18 @@ impl Accordion {
             id: id.into(),
             open,
             animate,
+            even_close: false,
             content_height,
             content: Some(content.into_any_element()),
         }
+    }
+
+    /// Closes at an even pace. For a lone row, which easing out would empty in the first
+    /// quarter of the time, so that it reads as a cut.
+    #[must_use]
+    pub const fn even_close(mut self) -> Self {
+        self.even_close = true;
+        self
     }
 }
 
@@ -141,6 +158,7 @@ impl Element for Accordion {
                     from: target,
                     to: target,
                     started_at: now,
+                    even: false,
                 });
                 if !self.animate {
                     tween.from = target;
@@ -150,6 +168,7 @@ impl Element for Accordion {
                         from: tween.value(now),
                         to: target,
                         started_at: now,
+                        even: self.even_close && !self.open,
                     };
                 }
                 let progress = tween.value(now);

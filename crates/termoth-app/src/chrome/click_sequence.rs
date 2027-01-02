@@ -32,6 +32,9 @@ pub enum ClickTarget {
     TabMenu(TabId),
     Pane(PaneId),
     NewWorkspace,
+    /// The row of the Settings tab.
+    Settings,
+    CloseSettings,
     Background,
 }
 
@@ -40,7 +43,7 @@ impl ClickTarget {
     const fn is_single_click_only(self) -> bool {
         matches!(
             self,
-            Self::CloseWorkspace(_) | Self::CloseTab(_) | Self::UnpinTab(_)
+            Self::CloseWorkspace(_) | Self::CloseTab(_) | Self::CloseSettings | Self::UnpinTab(_)
         )
     }
 }

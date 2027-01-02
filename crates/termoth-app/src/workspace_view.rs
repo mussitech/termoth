@@ -855,6 +855,7 @@ impl WorkspaceView {
                 sidebar_clicks: Rc::default(),
                 pressed_while_moving: false,
                 section_motion: HashMap::new(),
+                settings_motion: SectionMotion::new(false),
                 _focus_sub: focus_sub,
                 _focus_lost_sub: focus_lost_sub,
                 _window_activation_sub: window_activation_sub,
@@ -1617,15 +1618,20 @@ impl WorkspaceView {
         self.win.pressed_while_moving || self.is_accordion_animating()
     }
 
-    /// Rows slide while a section opens or closes.
+    /// Rows slide while a section or the Settings row opens or closes.
     fn is_accordion_animating(&self) -> bool {
         let now = Instant::now();
         self.win.section_motion.values().any(|m| m.is_running(now))
+            || self.win.settings_motion.is_running(now)
     }
 
     /// Records section open/close changes, whatever caused them, before the sidebar renders.
     fn sync_section_motion(&mut self, animate: bool) {
         let now = Instant::now();
+        let settings_open = self.win.control_plane.settings_open;
+        self.win
+            .settings_motion
+            .observe(settings_open, animate, now);
         let projects = self.win.workspace.projects();
         self.win
             .section_motion
@@ -8198,6 +8204,7 @@ impl Render for WorkspaceView {
                     })
                 },
                 on_dismiss_rename: Rc::clone(&on_dismiss_rename),
+                settings_tab: self.settings_tab(cx),
             };
             self.reveal_sidebar_row(&theme, &sidebar_projects, window);
             render_sidebar(
@@ -8210,7 +8217,6 @@ impl Render for WorkspaceView {
                 &sidebar_actions,
             )
         };
-        let sidebar_element = self.with_settings_entry(&theme, sidebar_element, cx);
 
         // Gone, or on screen: nothing left to point at.
         let on_screen = (matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)

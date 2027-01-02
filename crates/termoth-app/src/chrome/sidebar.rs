@@ -20,9 +20,10 @@ use crate::chrome::drag_preview::{
     DragPreviewView, DraggedTab, DraggedWorkspace, DraggedWorkspaceTabPreview,
     MAX_WORKSPACE_DRAG_PREVIEW_TABS, is_in_center_drop_band,
 };
+use crate::chrome::settings::entry::{SettingsTab, render_settings_tab};
 use crate::chrome::tab_row::{
-    TAB_ROW_HEIGHT, tab_action_button, tab_action_pill, tab_close_button, tab_detail,
-    tab_right_slot_width, tab_row_frame, tab_row_surface, tab_title,
+    TAB_ROW_HEIGHT, tab_action_button, tab_action_pill, tab_close_button, tab_content, tab_detail,
+    tab_hint, tab_middle_column, tab_right_slot, tab_row_frame, tab_row_surface, tab_title,
 };
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, SanitizedGitSummary, UiAction, UiCallback,
@@ -145,6 +146,8 @@ pub struct SidebarActions {
     pub on_new_workspace: UiAction,
     pub on_quick_terminal: UiAction,
     pub on_dismiss_rename: UiAction,
+    /// The row of Settings, under the last workspace while it is open.
+    pub settings_tab: SettingsTab,
 }
 
 impl std::fmt::Debug for SidebarActions {
@@ -155,7 +158,7 @@ impl std::fmt::Debug for SidebarActions {
 
 /// Wires a sidebar button or row: its press is recorded in the click sequence, and its click runs
 /// only if the sequence accepts it. The action learns whether the press was a repeated click.
-fn sequenced_click(
+pub(crate) fn sequenced_click(
     element: Stateful<Div>,
     actions: &SidebarActions,
     target: ClickTarget,
@@ -357,13 +360,12 @@ pub fn sidebar_tab_row_width(theme: &TermothTheme) -> Pixels {
         - px(SECTION_BORDER_WIDTH * 2.0 + RAIL_SPACE + RAIL_GAP + ROW_INSET)
 }
 
-/// The room a tab row leaves at the left and right of the drawer, seam included, so that a row
-/// drawn outside the list lines up with those in it.
-pub(crate) fn tab_row_insets(theme: &TermothTheme) -> (Pixels, Pixels) {
-    let side = theme.geometry.spacing_sm + px(SECTION_BORDER_WIDTH);
+/// The room a tab row outside a workspace section leaves inside the list, so that it lines up
+/// with those in one.
+pub(crate) fn outside_card_insets() -> (Pixels, Pixels) {
     (
-        side + px(RAIL_SPACE + RAIL_GAP),
-        side + px(ROW_INSET + SIDEBAR_HAIRLINE_WIDTH),
+        px(SECTION_BORDER_WIDTH + RAIL_SPACE + RAIL_GAP),
+        px(SECTION_BORDER_WIDTH + ROW_INSET),
     )
 }
 
@@ -670,8 +672,6 @@ pub fn render_sidebar(
     let (metric_font, _, _) = mono_metric_font(theme);
     let workspace_preview_width = sidebar_section_width(theme);
     let tab_preview_width = sidebar_tab_row_width(theme);
-
-    let right_slot_width = tab_right_slot_width();
 
     let waiting_spans: Vec<(PaneId, RowSpan)> = tab_spans(theme, projects)
         .into_iter()
@@ -1663,24 +1663,12 @@ pub fn render_sidebar(
                     },
                 );
 
-                div()
-                    .w(right_slot_width)
-                    .h(px(right_slot_height))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
+                tab_right_slot(right_slot_height)
                     .child(tab_action_pill(theme).child(menu_btn).child(second_btn))
             } else {
-                let mut default_meta = div()
-                    .w(right_slot_width)
-                    .h(px(right_slot_height))
-                    .flex_shrink_0()
+                let mut default_meta = tab_right_slot(right_slot_height)
                     .overflow_hidden()
-                    .flex()
                     .flex_row()
-                    .items_center()
-                    .justify_end()
                     .gap(px(3.0));
 
                 if tab.pinned {
@@ -1708,26 +1696,12 @@ pub fn render_sidebar(
                     );
                 }
                 if let Some(hint) = tab.shortcut_hint.as_ref() {
-                    default_meta = default_meta.child(
-                        div()
-                            .flex_shrink_0()
-                            .font(metric_font.clone())
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(row_muted)
-                            .child(hint.clone()),
-                    );
+                    default_meta = default_meta.child(tab_hint(theme, hint.clone(), row_muted));
                 }
                 default_meta
             };
 
-            let middle_col = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(1.0));
+            let middle_col = tab_middle_column();
             let (middle_col, trailing_slot) = if waiting.is_some() {
                 let title_row = div()
                     .w_full()
@@ -1744,16 +1718,7 @@ pub fn render_sidebar(
                 )
             };
 
-            let mut row_inner = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(badge_el)
-                .child(middle_col)
-                .children(trailing_slot);
+            let mut row_inner = tab_content(badge_el, middle_col, trailing_slot);
 
             if is_dragged_ghost {
                 row_inner = row_inner.opacity(0.25);
@@ -1949,6 +1914,9 @@ pub fn render_sidebar(
         );
         project_list = project_list.child(section.child(section_content));
     }
+
+    // Not a workspace's tab: it is neither dragged nor a drop target.
+    project_list = project_list.child(render_settings_tab(theme, actions, animate_accordion));
 
     // Spacious empty-canvas zone below workspace sections:
     // - Double-click opens a Quick Terminal cleanly.
