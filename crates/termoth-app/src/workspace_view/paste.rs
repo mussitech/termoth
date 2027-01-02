@@ -57,10 +57,7 @@ impl WorkspaceView {
             "Not pasted: the daemon is not connected."
         } else if self.has_overlay()
             || self.win.inline_rename.is_some()
-            || matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::AgentView
-            )
+            || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
         {
             "Not pasted: close what covers the terminal."
         } else {

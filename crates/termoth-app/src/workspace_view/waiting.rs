@@ -131,10 +131,8 @@ impl WorkspaceView {
             })
             .collect();
         // A pane Settings covers is not on screen, so it is not skipped.
-        let on_screen = matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::Terminal
-        ) && !self.shared.control_plane.settings_shown;
+        let on_screen = matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
+            && !self.win.control_plane.settings_shown;
         let current = on_screen
             .then(|| self.win.workspace.active_pane())
             .flatten();

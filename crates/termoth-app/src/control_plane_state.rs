@@ -13,8 +13,8 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
 
-use crate::chrome::card_preview::hides_text;
-use crate::exact_view::ExactTarget;
+mod view;
+pub use view::ControlPlaneView;
 
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
 pub type AskPriority = PendingAskPriority;
@@ -196,6 +196,27 @@ impl PendingAsksHubState {
     }
 }
 
+/// How an approval ended, as the shared half knows it, for a window to report with
+/// [`ControlPlaneView::resolved`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Resolution {
+    approval_id: ApprovalId,
+    kind: ResolutionFeedbackKind,
+    detail: Option<String>,
+    /// Shown or answered here.
+    tracked: bool,
+    applied_before: bool,
+}
+
+impl fmt::Debug for Resolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Resolution")
+            .field("approval_id", &self.approval_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResolvedTombstone {
     seq: u64,
@@ -310,22 +331,13 @@ pub struct PeerPlace {
 /// Pure-Rust, UI-agnostic mirror of the `termoth-daemon` M3 control plane.
 ///
 /// Tracks pending user-attention asks (P0..P3), discovered read-only `mthop` peers,
-/// redacted timeline activity, persisted hook events, in-flight CAS approval resolutions,
-/// and modal/surface navigation flags without any GPUI dependency.
+/// redacted timeline activity, persisted hook events and in-flight CAS approval resolutions
+/// without any GPUI dependency. What a window shows of it is its [`ControlPlaneView`].
 ///
 /// All free-text payloads are omitted from [`fmt::Debug`] (printing counts and metadata only)
 /// so structured logs never leak command previews, summaries, or user reasons.
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct ControlPlaneState {
-    pub surface_mode: SurfaceMode,
-    pub asks_hub: PendingAsksHubState,
-    /// Settings has a tab.
-    pub settings_open: bool,
-    /// The Settings screen is what is on screen; never true while it has no tab.
-    pub settings_shown: bool,
-    pub settings_section: SettingsSection,
-    pub inspector_open: bool,
-    pub timeline_filter_pane: Option<PaneId>,
     pub pending_asks: Vec<PendingAskSummary>,
     pub mthop_peers: Vec<MthopPeerSummary>,
     /// Key and location of each of [`Self::mthop_peers`], by index; empty from an older daemon.
@@ -370,13 +382,6 @@ pub struct ControlPlaneState {
 impl fmt::Debug for ControlPlaneState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlPlaneState")
-            .field("surface_mode", &self.surface_mode)
-            .field("asks_hub", &self.asks_hub)
-            .field("settings_open", &self.settings_open)
-            .field("settings_shown", &self.settings_shown)
-            .field("inspector_open", &self.inspector_open)
-            .field("settings_section", &self.settings_section)
-            .field("timeline_filter_pane", &self.timeline_filter_pane)
             .field("pending_asks_count", &self.pending_asks.len())
             .field("mthop_peers_count", &self.mthop_peers.len())
             .field("timeline_count", &self.timeline.len())
@@ -467,8 +472,9 @@ impl ControlPlaneState {
     /// Replaces the pending-asks list from an authoritative daemon snapshot captured at
     /// `snapshot_seq`, ignoring strictly older out-of-order snapshots, preserving daemon
     /// intra-tier ordering, blocking stale-snapshot resurrection of newer resolutions,
-    /// merging newer optimistic asks without dropping active in-flight CAS locks, clamping
-    /// incoming string bounds, and reconciling selection/inspect state.
+    /// merging newer optimistic asks without dropping active in-flight CAS locks, and clamping
+    /// incoming string bounds. A window's selection and inspect state are not touched here:
+    /// [`ControlPlaneView::asks_changed`] reconciles them.
     pub fn apply_pending_asks(&mut self, asks: Vec<PendingAskSummary>, snapshot_seq: u64) {
         if self
             .last_snapshot_seq
@@ -528,7 +534,6 @@ impl ControlPlaneState {
         }
         self.pending_asks = merged;
         self.bump_generation();
-        self.reconcile_selection_only();
     }
 
     fn is_dismissed_question(&self, ask: &PendingAskSummary) -> bool {
@@ -539,8 +544,8 @@ impl ControlPlaneState {
                 .contains(&(ask.ask_id.clone(), ask.created_at_ms))
     }
 
-    /// Takes the questions the daemon reported closed, by id and time, off the list.
-    pub fn drop_dismissed_questions(&mut self, closed: &[(String, u64)]) {
+    /// Records the questions the daemon reported closed, by id and time.
+    fn mark_questions_dismissed(&mut self, closed: &[(String, u64)]) {
         for question in closed {
             if !self.dismissed_questions.contains(question) {
                 self.dismissed_questions.push_back(question.clone());
@@ -549,39 +554,13 @@ impl ControlPlaneState {
         while self.dismissed_questions.len() > MAX_PENDING_ASKS {
             self.dismissed_questions.pop_front();
         }
-        let next = self.question_nearest_a_leaving_selection();
+    }
+
+    fn remove_dismissed_questions(&mut self) {
         let mut asks = std::mem::take(&mut self.pending_asks);
         asks.retain(|ask| !self.is_dismissed_question(ask));
         self.pending_asks = asks;
         self.bump_generation();
-        self.reconcile_selection_only();
-        if let Some(next) = next {
-            self.asks_hub.selected_ask_id = next;
-            self.collapse_inspect_off_selection();
-        }
-    }
-
-    /// `Some` when the selected ask is one that is leaving: the question nearest to it, or
-    /// nothing. Never an approval, which the approve key would then act on.
-    fn question_nearest_a_leaving_selection(&self) -> Option<Option<String>> {
-        let selected = self.asks_hub.selected_ask_id.as_deref()?;
-        let from = self
-            .pending_asks
-            .iter()
-            .position(|ask| ask.ask_id == selected)?;
-        if !self.is_dismissed_question(self.pending_asks.get(from)?) {
-            return None;
-        }
-        let nearest = self
-            .pending_asks
-            .iter()
-            .enumerate()
-            .filter(|(_, ask)| {
-                ask.source == PendingAskSource::MthopMessage && !self.is_dismissed_question(ask)
-            })
-            // The one after, when two are as near.
-            .min_by_key(|&(at, _)| (at.abs_diff(from), at < from));
-        Some(nearest.map(|(_, ask)| ask.ask_id.clone()))
     }
 
     /// Replaces the discovered `mthop` peer list from an authoritative daemon snapshot,
@@ -598,17 +577,9 @@ impl ControlPlaneState {
         self.bump_generation();
     }
 
-    /// Applies a timeline snapshot if and only if `pane_filter` matches the currently active
-    /// [`Self::timeline_filter_pane`], retaining the newest [`MAX_TIMELINE_EVENTS`] entries
-    /// with bounded string lengths.
-    pub fn apply_timeline(
-        &mut self,
-        pane_filter: Option<PaneId>,
-        mut events: Vec<TimelineEventSummary>,
-    ) {
-        if pane_filter != self.timeline_filter_pane {
-            return;
-        }
+    /// Applies a timeline snapshot, retaining the newest [`MAX_TIMELINE_EVENTS`] entries with
+    /// bounded string lengths.
+    fn apply_timeline(&mut self, mut events: Vec<TimelineEventSummary>) {
         if events.len() > MAX_TIMELINE_EVENTS {
             let excess = events.len() - MAX_TIMELINE_EVENTS;
             events.drain(..excess);
@@ -717,16 +688,15 @@ impl ControlPlaneState {
         self.hook_cut = cut;
     }
 
-    /// Updates [`Self::timeline_filter_pane`], clearing stale timeline rows when the filter
-    /// changes and returning `true` so callers can trigger a fresh `list_timeline` RPC.
-    pub fn set_timeline_filter_pane(&mut self, pane_id: Option<PaneId>) -> bool {
-        if self.timeline_filter_pane == pane_id {
-            return false;
-        }
-        self.timeline_filter_pane = pane_id;
+    fn clear_timeline(&mut self) {
         self.timeline.clear();
         self.bump_generation();
-        true
+    }
+
+    /// Whether the whole hook history is being held.
+    #[must_use]
+    pub const fn holds_full_history(&self) -> bool {
+        self.hook_history_full
     }
 
     /// Optimistically inserts a live pushed [`ApprovalRequest`] stamped at `event_seq` into
@@ -757,7 +727,6 @@ impl ControlPlaneState {
             .cloned()
         {
             self.record_optimistic_approval(req.approval_id, event_seq, existing);
-            self.reconcile_selection_only();
             self.bump_generation();
             return true;
         }
@@ -807,25 +776,13 @@ impl ControlPlaneState {
         self.pending_asks.push(ask);
         sort_pending_asks(&mut self.pending_asks);
         self.pending_asks.truncate(MAX_PENDING_ASKS);
-        self.reconcile_selection_only();
         self.bump_generation();
         self.record_listed_approval(req.approval_id);
         true
     }
 
-    /// Validates and locks an interactive CAS approval resolution for `ask_id`.
-    ///
-    /// Returns `None` if:
-    /// - `ask_id` is not present in [`Self::pending_asks`],
-    /// - the ask is a read-only item (e.g. P2 `mthop` reply or P3 decision file) or lacks both
-    ///   `approval_id` and a non-zero 32-byte `payload_sha256`, or
-    /// - a resolution for that `approval_id` is already in flight.
-    #[must_use]
-    pub fn begin_resolution(
-        &mut self,
-        ask_id: &str,
-        decision: ApprovalDecision,
-    ) -> Option<PendingResolutionRequest> {
+    /// Locks `ask_id` for one resolution, with the digest it is to be resolved against.
+    fn lock_resolution(&mut self, ask_id: &str) -> Option<(ApprovalId, [u8; 32])> {
         let ask = self.pending_asks.iter().find(|ask| ask.ask_id == ask_id)?;
         if !is_ask_resolvable(ask) {
             return None;
@@ -835,39 +792,8 @@ impl ControlPlaneState {
         if !self.in_flight_resolutions.insert(approval_id) {
             return None;
         }
-        let selected = self.asks_hub.selected_ask_id.as_deref() == Some(ask_id);
-        self.asks_hub.follow = self
-            .pending_asks
-            .iter()
-            .position(|ask| selected && ask.ask_id == ask_id)
-            .map(|at| {
-                let after = self.pending_asks.iter().skip(at + 1);
-                let wrapped = self.pending_asks.iter().take(at);
-                let next = after.chain(wrapped).filter_map(|ask| ask.approval_id);
-                (ask_id.to_owned(), next.collect())
-            });
-
-        let reason = match decision {
-            ApprovalDecision::Approve => {
-                self.asks_hub.deny_reason_draft.clear();
-                None
-            }
-            ApprovalDecision::Deny => {
-                let trimmed = self.asks_hub.deny_reason_draft.trim();
-                let extracted = (!trimmed.is_empty())
-                    .then(|| truncate_utf8(trimmed, MAX_DENY_REASON_DRAFT_BYTES).to_owned());
-                self.asks_hub.deny_reason_draft.clear();
-                extracted
-            }
-        };
-
         self.bump_generation();
-        Some(PendingResolutionRequest {
-            approval_id,
-            expected_payload_sha256,
-            decision,
-            reason,
-        })
+        Some((approval_id, expected_payload_sha256))
     }
 
     /// Reconciles local state when a daemon broadcast reports that an approval was
@@ -883,25 +809,17 @@ impl ControlPlaneState {
         applied: bool,
         reason: Option<String>,
         event_seq: Option<u64>,
-    ) {
+    ) -> Resolution {
         let kind = if applied {
             ResolutionFeedbackKind::Applied
         } else {
             ResolutionFeedbackKind::NotApplied
         };
-        // A request that was never shown or answered here has nothing to report.
-        let ours = self.listed_approvals.contains(&approval_id)
-            || self.in_flight_resolutions.contains(&approval_id)
-            || self
-                .asks_hub
-                .last_feedback
-                .as_ref()
-                .is_some_and(|fb| fb.approval_id == approval_id);
-        let previous = self.asks_hub.last_feedback.clone();
-        self.apply_resolution_outcome(approval_id, kind, reason, event_seq);
-        if !ours {
-            self.asks_hub.last_feedback = previous;
-        }
+        let tracked = self.listed_approvals.contains(&approval_id)
+            || self.in_flight_resolutions.contains(&approval_id);
+        let mut resolution = self.apply_resolution_outcome(approval_id, kind, reason, event_seq);
+        resolution.tracked = tracked;
+        resolution
     }
 
     /// Remembers that `approval_id` was shown, dropping the oldest beyond the ask limit.
@@ -914,15 +832,15 @@ impl ControlPlaneState {
 
     /// Reconciles local state when a client-initiated CAS `resolve_approval` RPC finishes,
     /// distinguishing terminal `Applied`/`NotApplied` outcomes from non-terminal `Failed`
-    /// outcomes while never overwriting an already-`Applied` banner for `approval_id`.
+    /// outcomes while saying whether it was already applied.
     pub fn on_approval_resolution_outcome(
         &mut self,
         approval_id: ApprovalId,
         kind: ResolutionFeedbackKind,
         reason: Option<String>,
         event_seq: Option<u64>,
-    ) {
-        self.apply_resolution_outcome(approval_id, kind, reason, event_seq);
+    ) -> Resolution {
+        self.apply_resolution_outcome(approval_id, kind, reason, event_seq)
     }
 
     fn apply_resolution_outcome(
@@ -931,96 +849,46 @@ impl ControlPlaneState {
         kind: ResolutionFeedbackKind,
         reason: Option<String>,
         event_seq: Option<u64>,
-    ) {
+    ) -> Resolution {
         if let Some(seq) = event_seq {
             self.latest_event_seq = self.latest_event_seq.max(seq);
         }
         self.in_flight_resolutions.remove(&approval_id);
 
-        let bounded_reason = reason
+        let detail = reason
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(|text| truncate_utf8(text, MAX_PROTOCOL_TEXT_BYTES).to_owned());
 
-        let already_applied = self
+        let applied_before = self
             .resolved_tombstones
             .get(&approval_id)
-            .is_some_and(|tomb| tomb.applied)
-            || self.asks_hub.last_feedback.as_ref().is_some_and(|fb| {
-                fb.approval_id == approval_id && fb.kind == ResolutionFeedbackKind::Applied
-            });
+            .is_some_and(|tomb| tomb.applied);
 
-        match kind {
-            ResolutionFeedbackKind::Applied => {
-                self.optimistic_approvals.remove(&approval_id);
-                self.pending_asks
-                    .retain(|ask| ask.approval_id != Some(approval_id));
-                let tomb_seq = event_seq.unwrap_or(self.latest_event_seq);
-                self.record_resolved_tombstone(approval_id, tomb_seq, true);
-
-                let preserved_detail = self
-                    .asks_hub
-                    .last_feedback
-                    .as_ref()
-                    .filter(|fb| {
-                        fb.approval_id == approval_id && fb.kind == ResolutionFeedbackKind::Applied
-                    })
-                    .and_then(|fb| fb.detail.clone());
-                self.asks_hub.last_feedback = Some(ResolutionFeedback {
-                    approval_id,
-                    kind: ResolutionFeedbackKind::Applied,
-                    detail: bounded_reason.or(preserved_detail),
-                });
-            }
-            ResolutionFeedbackKind::NotApplied => {
-                self.optimistic_approvals.remove(&approval_id);
-                self.pending_asks
-                    .retain(|ask| ask.approval_id != Some(approval_id));
-                let tomb_seq = event_seq.unwrap_or(self.latest_event_seq);
-                self.record_resolved_tombstone(approval_id, tomb_seq, false);
-
-                if !already_applied {
-                    let preserved_detail = self
-                        .asks_hub
-                        .last_feedback
-                        .as_ref()
-                        .filter(|fb| {
-                            fb.approval_id == approval_id
-                                && fb.kind == ResolutionFeedbackKind::NotApplied
-                        })
-                        .and_then(|fb| fb.detail.clone());
-                    self.asks_hub.last_feedback = Some(ResolutionFeedback {
-                        approval_id,
-                        kind: ResolutionFeedbackKind::NotApplied,
-                        detail: bounded_reason.or(preserved_detail),
-                    });
-                }
-            }
-            ResolutionFeedbackKind::Failed => {
-                // The card is still there to be decided.
-                self.asks_hub.follow = None;
-                if !already_applied {
-                    self.asks_hub.last_feedback = Some(ResolutionFeedback {
-                        approval_id,
-                        kind: ResolutionFeedbackKind::Failed,
-                        detail: bounded_reason,
-                    });
-                }
-            }
+        if kind != ResolutionFeedbackKind::Failed {
+            self.optimistic_approvals.remove(&approval_id);
+            self.pending_asks
+                .retain(|ask| ask.approval_id != Some(approval_id));
+            let tomb_seq = event_seq.unwrap_or(self.latest_event_seq);
+            let applied = kind == ResolutionFeedbackKind::Applied;
+            self.record_resolved_tombstone(approval_id, tomb_seq, applied);
         }
 
-        self.reconcile_selection_only();
         self.bump_generation();
+        Resolution {
+            approval_id,
+            kind,
+            detail,
+            tracked: true,
+            applied_before,
+        }
     }
 
-    /// Prunes pane-scoped `HookApproval` asks, optimistic entries, in-flight resolution locks,
-    /// and any active timeline filter targeting `pane_id` when a pane closes or restarts,
+    /// Prunes pane-scoped `HookApproval` asks, optimistic entries and in-flight resolution
+    /// locks targeting `pane_id` when a pane closes or restarts,
     /// tombstoning pruned approval IDs so an in-flight pre-close snapshot cannot flash them back.
-    ///
-    /// Returns `true` when [`Self::timeline_filter_pane`] was cleared to `None` so callers can
-    /// trigger an unfiltered `list_timeline` refresh.
-    pub fn on_pane_closed(&mut self, pane_id: PaneId) -> bool {
+    fn on_pane_closed(&mut self, pane_id: PaneId) {
         let mut removed_approvals: BTreeSet<ApprovalId> = BTreeSet::new();
         self.pending_asks.retain(|ask| {
             let matches_pane =
@@ -1044,24 +912,12 @@ impl ControlPlaneState {
             self.record_resolved_tombstone(approval_id, tomb_seq, false);
         }
 
-        let timeline_filter_cleared = if self.timeline_filter_pane == Some(pane_id) {
-            self.timeline_filter_pane = None;
-            self.timeline.clear();
-            true
-        } else {
-            false
-        };
-
-        self.reconcile_selection_only();
         self.bump_generation();
-        timeline_filter_cleared
     }
 
-    /// Clears all remote control-plane snapshots, optimistic/tombstone tracking, selection,
-    /// feedback banners, timeline pane filter, connection generation, and in-flight CAS
-    /// resolution locks when the daemon IPC connection drops or resets.
+    /// Clears all remote control-plane snapshots, optimistic/tombstone tracking, connection
+    /// generation, and in-flight CAS resolution locks when the daemon IPC connection drops or resets.
     pub fn on_disconnected(&mut self) {
-        self.timeline_filter_pane = None;
         self.pending_asks.clear();
         self.optimistic_approvals.clear();
         self.dismissed_questions.clear();
@@ -1084,230 +940,7 @@ impl ControlPlaneState {
         self.active_connection_generation = None;
         self.latest_event_seq = 0;
         self.last_snapshot_seq = None;
-        self.asks_hub.selected_ask_id = None;
-        self.asks_hub.follow = None;
-        self.asks_hub.followed = false;
-        self.asks_hub.expanded_ask_id = None;
-        self.asks_hub.deny_reason_draft.clear();
-        self.asks_hub.last_feedback = None;
         self.bump_generation();
-    }
-
-    /// Toggles the read-only expanded redacted-payload inspection state (`v` shortcut) for
-    /// `ask_id`. Strictly inspection-only: never modifies [`Self::in_flight_resolutions`] and
-    /// never triggers an approval or denial.
-    pub fn toggle_inspect_ask(&mut self, ask_id: &str) {
-        if self.asks_hub.expanded_ask_id.as_deref() == Some(ask_id) {
-            self.asks_hub.expanded_ask_id = None;
-            return;
-        }
-        // The approve key acts on the selection, so the inspected ask becomes the selected one.
-        if self.select_ask(ask_id) {
-            self.asks_hub.expanded_ask_id = Some(ask_id.to_owned());
-        }
-    }
-
-    /// An inspected card closes when the selection moves off it.
-    fn collapse_inspect_off_selection(&mut self) {
-        if self.asks_hub.expanded_ask_id != self.asks_hub.selected_ask_id {
-            self.asks_hub.expanded_ask_id = None;
-        }
-    }
-
-    /// The approval whose card is open on screen, whose exact command may be shown. The Pending
-    /// Asks Hub covers Agent View, so its card is the open one while it is up.
-    #[must_use]
-    pub fn exact_target(&self, agent_view_expanded: Option<&str>) -> Option<ExactTarget> {
-        let expanded = if self.asks_hub.open {
-            // The selected card previews the exact command when its text hides part of it.
-            self.asks_hub.expanded_ask_id.as_deref().or_else(|| {
-                self.selected_ask()
-                    .filter(|ask| hides_text(&ask.detail))
-                    .map(|ask| ask.ask_id.as_str())
-            })
-        } else if self.surface_mode == SurfaceMode::AgentView {
-            agent_view_expanded
-        } else {
-            None
-        }?;
-        let ask = self
-            .pending_asks
-            .iter()
-            .find(|ask| ask.ask_id == expanded && is_ask_resolvable(ask))?;
-        Some(ExactTarget {
-            approval_id: ask.approval_id?,
-            digest: ask.payload_sha256?,
-            connection_generation: self.active_connection_generation?,
-        })
-    }
-
-    /// The approval whose "Applied" band is up.
-    #[must_use]
-    pub fn applied_feedback(&self) -> Option<ApprovalId> {
-        self.asks_hub
-            .last_feedback
-            .as_ref()
-            .filter(|fb| fb.kind == ResolutionFeedbackKind::Applied)
-            .map(|fb| fb.approval_id)
-    }
-
-    /// Takes that band down, `true` when it was still the one of `approval_id`.
-    pub fn expire_applied_feedback(&mut self, approval_id: ApprovalId) -> bool {
-        let expired = self.applied_feedback() == Some(approval_id);
-        if expired {
-            self.asks_hub.last_feedback = None;
-            self.bump_generation();
-        }
-        expired
-    }
-
-    /// Returns the currently selected [`PendingAskSummary`], if any.
-    #[must_use]
-    pub fn selected_ask(&self) -> Option<&PendingAskSummary> {
-        let selected_id = self.asks_hub.selected_ask_id.as_deref()?;
-        self.pending_asks
-            .iter()
-            .find(|ask| ask.ask_id == selected_id)
-    }
-
-    /// Explicitly selects `ask_id` if present in [`Self::pending_asks`], returning `true` when
-    /// found. Clears any stale deny-reason draft when switching to a different ask.
-    pub fn select_ask(&mut self, ask_id: &str) -> bool {
-        if !self.pending_asks.iter().any(|ask| ask.ask_id == ask_id) {
-            return false;
-        }
-        if self.asks_hub.selected_ask_id.as_deref() != Some(ask_id) {
-            self.asks_hub.selected_ask_id = Some(ask_id.to_owned());
-            self.asks_hub.deny_reason_draft.clear();
-        }
-        self.collapse_inspect_off_selection();
-        true
-    }
-
-    /// Moves Pending Asks Hub selection to the next ask (wrapping cleanly around the list).
-    pub fn select_next_ask(&mut self) {
-        let len = self.pending_asks.len();
-        if len == 0 {
-            self.asks_hub.selected_ask_id = None;
-            self.asks_hub.deny_reason_draft.clear();
-            return;
-        }
-        let next_idx = self
-            .asks_hub
-            .selected_ask_id
-            .as_deref()
-            .and_then(|id| self.pending_asks.iter().position(|ask| ask.ask_id == id))
-            .map_or(0, |idx| (idx + 1) % len);
-        if let Some(ask) = self.pending_asks.get(next_idx)
-            && self.asks_hub.selected_ask_id.as_deref() != Some(ask.ask_id.as_str())
-        {
-            self.asks_hub.selected_ask_id = Some(ask.ask_id.clone());
-            self.asks_hub.deny_reason_draft.clear();
-        }
-        self.collapse_inspect_off_selection();
-    }
-
-    /// Moves Pending Asks Hub selection to the previous ask (wrapping cleanly around the list).
-    pub fn select_prev_ask(&mut self) {
-        let len = self.pending_asks.len();
-        if len == 0 {
-            self.asks_hub.selected_ask_id = None;
-            self.asks_hub.deny_reason_draft.clear();
-            return;
-        }
-        let prev_idx = self
-            .asks_hub
-            .selected_ask_id
-            .as_deref()
-            .and_then(|id| self.pending_asks.iter().position(|ask| ask.ask_id == id))
-            .map_or(len - 1, |idx| (idx + len - 1) % len);
-        if let Some(ask) = self.pending_asks.get(prev_idx)
-            && self.asks_hub.selected_ask_id.as_deref() != Some(ask.ask_id.as_str())
-        {
-            self.asks_hub.selected_ask_id = Some(ask.ask_id.clone());
-            self.asks_hub.deny_reason_draft.clear();
-        }
-        self.collapse_inspect_off_selection();
-    }
-
-    /// Opens the Pending Asks Hub.
-    ///
-    /// On a fresh open (`!was_open`), resets selection to the top highest-priority ask
-    /// (`pending_asks.first()`, clearing any stale deny-reason draft when selection changes) so a
-    /// newly arrived blocking `P0`/`P1` ask is immediately focused instead of a previously
-    /// hydrated lower-priority item. While already open, preserves the current selection and
-    /// never silently auto-promotes a disappeared ask.
-    pub fn open_asks_hub(&mut self) {
-        let was_open = self.asks_hub.open;
-        self.asks_hub.open = true;
-        if !was_open {
-            let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
-            if self.asks_hub.selected_ask_id != next_selection {
-                self.asks_hub.selected_ask_id = next_selection;
-                self.asks_hub.deny_reason_draft.clear();
-            }
-        }
-        self.reconcile_selection_only();
-    }
-
-    /// Closes the Pending Asks Hub and resets transient inspect/draft state.
-    pub fn close_asks_hub(&mut self) {
-        self.asks_hub.open = false;
-        self.asks_hub.follow = None;
-        self.asks_hub.followed = false;
-        self.asks_hub.expanded_ask_id = None;
-        self.asks_hub.deny_reason_draft.clear();
-    }
-
-    /// Toggles the Pending Asks Hub open or closed.
-    pub fn toggle_asks_hub(&mut self) {
-        if self.asks_hub.open {
-            self.close_asks_hub();
-        } else {
-            self.open_asks_hub();
-        }
-    }
-
-    /// Toggles the active workspace surface between [`SurfaceMode::Terminal`] and
-    /// [`SurfaceMode::AgentView`].
-    pub fn toggle_surface_mode(&mut self) {
-        self.surface_mode = match self.surface_mode {
-            SurfaceMode::Terminal => SurfaceMode::AgentView,
-            SurfaceMode::AgentView => SurfaceMode::Terminal,
-        };
-    }
-
-    /// Sets the active workspace surface explicitly.
-    pub fn set_surface_mode(&mut self, mode: SurfaceMode) {
-        self.surface_mode = mode;
-    }
-
-    /// Opens the Settings tab if needed and shows it on `section`.
-    pub fn open_settings(&mut self, section: SettingsSection) {
-        self.settings_open = true;
-        self.settings_shown = true;
-        self.settings_section = section;
-    }
-
-    /// Goes back to what is under Settings, keeping its tab.
-    pub fn hide_settings(&mut self) {
-        self.settings_shown = false;
-    }
-
-    /// Closes the Settings tab.
-    pub fn close_settings(&mut self) {
-        self.settings_open = false;
-        self.settings_shown = false;
-    }
-
-    /// Returns `true` when any control-plane surface that benefits from the faster 5s background
-    /// refresh cadence is currently open (Agent View, Pending Asks Hub, or Settings -> Hooks).
-    #[must_use]
-    pub const fn is_control_plane_active(&self) -> bool {
-        matches!(self.surface_mode, SurfaceMode::AgentView)
-            || self.asks_hub.open
-            || self.inspector_open
-            || (self.settings_shown && matches!(self.settings_section, SettingsSection::Agents))
     }
 
     /// Returns `true` if a CAS resolution RPC is currently in flight for `approval_id`.
@@ -1439,54 +1072,6 @@ impl ControlPlaneState {
             })
             .or_insert(ResolvedTombstone { seq, applied });
     }
-
-    fn reconcile_selection_only(&mut self) {
-        let selected_still_present = self
-            .asks_hub
-            .selected_ask_id
-            .as_deref()
-            .is_some_and(|id| self.pending_asks.iter().any(|ask| ask.ask_id == id));
-        if !selected_still_present {
-            if self.asks_hub.open {
-                // CAS anti-trap invariant: while the hub is already open, never silently
-                // auto-promote another ask under the user's cursor when the selected ask
-                // disappears or while selection is empty and new asks arrive. The exception
-                // is an ask the person just decided here: the next one follows it, and the
-                // view's action guard keeps a second press off it.
-                let selected = self.asks_hub.selected_ask_id.take();
-                let follow = self
-                    .asks_hub
-                    .follow
-                    .take_if(|(decided, _)| Some(decided.as_str()) == selected.as_deref());
-                self.asks_hub.selected_ask_id = follow.and_then(|(_, next)| {
-                    next.iter()
-                        .find_map(|&id| {
-                            self.pending_asks
-                                .iter()
-                                .find(|ask| ask.approval_id == Some(id) && is_ask_resolvable(ask))
-                        })
-                        .map(|ask| ask.ask_id.clone())
-                });
-                self.asks_hub.followed = self.asks_hub.selected_ask_id.is_some();
-                self.asks_hub.deny_reason_draft.clear();
-            } else {
-                let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());
-                if self.asks_hub.selected_ask_id != next_selection {
-                    self.asks_hub.selected_ask_id = next_selection;
-                    self.asks_hub.deny_reason_draft.clear();
-                }
-            }
-        }
-
-        let expanded_still_present = self
-            .asks_hub
-            .expanded_ask_id
-            .as_deref()
-            .is_some_and(|id| self.pending_asks.iter().any(|ask| ask.ask_id == id));
-        if !expanded_still_present {
-            self.asks_hub.expanded_ask_id = None;
-        }
-    }
 }
 
 fn sort_pending_asks(asks: &mut [PendingAskSummary]) {
@@ -1528,6 +1113,137 @@ mod tests {
 
     use super::*;
 
+    /// The shared half and one window's, composed as the view composes them.
+    #[derive(Debug, Default)]
+    struct OneWindow {
+        plane: ControlPlaneState,
+        view: ControlPlaneView,
+    }
+
+    impl std::ops::Deref for OneWindow {
+        type Target = ControlPlaneState;
+
+        fn deref(&self) -> &ControlPlaneState {
+            &self.plane
+        }
+    }
+
+    impl std::ops::DerefMut for OneWindow {
+        fn deref_mut(&mut self) -> &mut ControlPlaneState {
+            &mut self.plane
+        }
+    }
+
+    impl OneWindow {
+        fn on_connected(&mut self, generation: u64) {
+            self.plane.on_connected(generation);
+            self.view.connection_reset();
+        }
+
+        fn on_disconnected(&mut self) {
+            self.plane.on_disconnected();
+            self.view.connection_reset();
+        }
+
+        fn apply_pending_asks(&mut self, asks: Vec<PendingAskSummary>, snapshot_seq: u64) {
+            self.plane.apply_pending_asks(asks, snapshot_seq);
+            self.view.asks_changed(&self.plane);
+        }
+
+        fn on_approval_request(&mut self, req: &ApprovalRequest, event_seq: u64) -> bool {
+            let taken = self.plane.on_approval_request(req, event_seq);
+            self.view.asks_changed(&self.plane);
+            taken
+        }
+
+        fn on_approval_resolved(
+            &mut self,
+            approval_id: ApprovalId,
+            applied: bool,
+            reason: Option<String>,
+            event_seq: Option<u64>,
+        ) {
+            let resolution =
+                self.plane
+                    .on_approval_resolved(approval_id, applied, reason, event_seq);
+            self.view.resolved(&self.plane, resolution);
+        }
+
+        fn on_approval_resolution_outcome(
+            &mut self,
+            approval_id: ApprovalId,
+            kind: ResolutionFeedbackKind,
+            reason: Option<String>,
+            event_seq: Option<u64>,
+        ) {
+            let resolution =
+                self.plane
+                    .on_approval_resolution_outcome(approval_id, kind, reason, event_seq);
+            self.view.resolved(&self.plane, resolution);
+        }
+
+        fn on_pane_closed(&mut self, pane_id: PaneId) -> bool {
+            self.view.pane_closed(&mut self.plane, pane_id)
+        }
+
+        fn begin_resolution(
+            &mut self,
+            ask_id: &str,
+            decision: ApprovalDecision,
+        ) -> Option<PendingResolutionRequest> {
+            self.view
+                .begin_resolution(&mut self.plane, ask_id, decision)
+        }
+
+        fn set_timeline_filter_pane(&mut self, pane_id: Option<PaneId>) -> bool {
+            self.view.set_timeline_filter_pane(&mut self.plane, pane_id)
+        }
+
+        fn apply_timeline(&mut self, pane: Option<PaneId>, events: Vec<TimelineEventSummary>) {
+            self.view.apply_timeline(&mut self.plane, pane, events);
+        }
+
+        fn select_ask(&mut self, ask_id: &str) -> bool {
+            self.view.select_ask(&self.plane, ask_id)
+        }
+
+        fn select_next_ask(&mut self) {
+            self.view.select_next_ask(&self.plane);
+        }
+
+        fn select_prev_ask(&mut self) {
+            self.view.select_prev_ask(&self.plane);
+        }
+
+        fn toggle_inspect_ask(&mut self, ask_id: &str) {
+            self.view.toggle_inspect_ask(&self.plane, ask_id);
+        }
+
+        fn open_asks_hub(&mut self) {
+            self.view.open_asks_hub(&self.plane);
+        }
+
+        fn close_asks_hub(&mut self) {
+            self.view.close_asks_hub();
+        }
+
+        fn set_surface_mode(&mut self, mode: SurfaceMode) {
+            self.view.set_surface_mode(mode);
+        }
+
+        fn open_settings(&mut self, section: SettingsSection) {
+            self.view.open_settings(section);
+        }
+
+        fn hide_settings(&mut self) {
+            self.view.hide_settings();
+        }
+
+        fn close_settings(&mut self) {
+            self.view.close_settings();
+        }
+    }
+
     fn sample_digest(byte: u8) -> [u8; 32] {
         [byte; 32]
     }
@@ -1563,7 +1279,7 @@ mod tests {
 
     #[test]
     fn stable_priority_sorting_preserves_daemon_p2_p3_order_and_selection() {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
 
         // Daemon orders P2 overdue/deadline-first (even with newer `created_at_ms`) and P3 in
         // deterministic file/line order; client sort must strictly preserve intra-tier order.
@@ -1651,7 +1367,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-99")
         );
 
@@ -1659,22 +1375,22 @@ mod tests {
         assert!(state.select_ask("mthop-overdue"));
         state.apply_pending_asks(vec![p2_overdue_newer, p0], 2);
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("mthop-overdue")
         );
         state.apply_pending_asks(vec![p3_line_10, p2_normal_older], 3);
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("decision-z-line10")
         );
         state.apply_pending_asks(Vec::new(), 4);
-        assert_eq!(state.asks_hub.selected_ask_id, None);
+        assert_eq!(state.view.asks_hub.selected_ask_id, None);
     }
 
     #[test]
     fn cas_resolution_guard_enforces_digest_terminal_outcomes_and_generation_disconnect()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         assert!(!state.accepts_generation(1));
         state.on_connected(7);
         assert!(state.accepts_generation(7));
@@ -1763,7 +1479,10 @@ mod tests {
         assert_eq!(state.snapshot_generation, gen_before_reject);
 
         // Valid CAS ask succeeds once, bumps snapshot_generation, and blocks duplicates while in flight.
-        state.asks_hub.set_deny_reason_draft("Needs manual check");
+        state
+            .view
+            .asks_hub
+            .set_deny_reason_draft("Needs manual check");
         let gen_before_begin = state.snapshot_generation;
         let req = state
             .begin_resolution("approval-41", ApprovalDecision::Deny)
@@ -1794,7 +1513,7 @@ mod tests {
                 .any(|ask| ask.approval_id == Some(ApprovalId(41)))
         );
         assert_eq!(
-            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            state.view.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Failed)
         );
 
@@ -1819,7 +1538,7 @@ mod tests {
                 .any(|ask| ask.approval_id == Some(ApprovalId(41)))
         );
         assert_eq!(
-            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            state.view.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::NotApplied)
         );
         state.apply_pending_asks(vec![valid_p1], 1);
@@ -1864,7 +1583,7 @@ mod tests {
                 .any(|ask| ask.approval_id == Some(ApprovalId(45)))
         );
         assert_eq!(
-            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            state.view.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Applied)
         );
 
@@ -1875,7 +1594,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            state.view.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Applied)
         );
         state.on_approval_resolution_outcome(
@@ -1885,14 +1604,14 @@ mod tests {
             Some(4),
         );
         assert_eq!(
-            state.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
+            state.view.asks_hub.last_feedback.as_ref().map(|fb| fb.kind),
             Some(ResolutionFeedbackKind::Applied)
         );
 
         // A resolution for a request that was never shown or answered says nothing.
-        let shown = state.asks_hub.last_feedback.clone();
+        let shown = state.view.asks_hub.last_feedback.clone();
         state.on_approval_resolved(ApprovalId(99), false, None, Some(5));
-        assert_eq!(state.asks_hub.last_feedback, shown);
+        assert_eq!(state.view.asks_hub.last_feedback, shown);
 
         // `on_disconnected` clears snapshots, feedback, connection generation, snapshot seq, and in-flight.
         state.apply_mthop_peers(vec![MthopPeerSummary {
@@ -1927,7 +1646,10 @@ mod tests {
             created_at_ms: 1,
         }]));
         state.toggle_inspect_ask("mthop-5");
-        assert_eq!(state.asks_hub.expanded_ask_id.as_deref(), Some("mthop-5"));
+        assert_eq!(
+            state.view.asks_hub.expanded_ask_id.as_deref(),
+            Some("mthop-5")
+        );
         let active_req = ApprovalRequest {
             approval_id: ApprovalId(44),
             pane_id: PaneId(4),
@@ -1947,7 +1669,7 @@ mod tests {
         assert!(state.set_timeline_filter_pane(Some(PaneId(4))));
         let gen_before = state.snapshot_generation;
         state.on_disconnected();
-        assert_eq!(state.timeline_filter_pane, None);
+        assert_eq!(state.view.timeline_filter_pane, None);
         assert!(state.pending_asks.is_empty());
         assert!(state.optimistic_approvals.is_empty());
         assert!(state.resolved_tombstones.is_empty());
@@ -1955,9 +1677,9 @@ mod tests {
         assert!(state.timeline.is_empty());
         assert!(state.hook_events.is_empty());
         assert!(state.in_flight_resolutions.is_empty());
-        assert_eq!(state.asks_hub.selected_ask_id, None);
-        assert_eq!(state.asks_hub.expanded_ask_id, None);
-        assert_eq!(state.asks_hub.last_feedback, None);
+        assert_eq!(state.view.asks_hub.selected_ask_id, None);
+        assert_eq!(state.view.asks_hub.expanded_ask_id, None);
+        assert_eq!(state.view.asks_hub.last_feedback, None);
         assert_eq!(state.last_snapshot_seq, None);
         assert_eq!(state.active_connection_generation(), None);
         assert!(!state.accepts_generation(7));
@@ -1969,7 +1691,7 @@ mod tests {
     #[test]
     fn stale_snapshot_races_preserve_optimistic_in_flight_block_resurrection_and_reject_zero_sha()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let pane_id = PaneId(12);
 
         // Zero-SHA256 ApprovalRequest is rejected without inserting, elevating attention, or bumping gen.
@@ -2118,7 +1840,7 @@ mod tests {
 
     #[test]
     fn pane_close_prunes_hook_asks_in_flight_and_timeline_filter() {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let closed_pane = PaneId(7);
         let surviving_pane = PaneId(8);
 
@@ -2180,10 +1902,10 @@ mod tests {
         let gen_before = state.snapshot_generation;
         assert!(state.on_pane_closed(closed_pane));
         assert!(state.snapshot_generation > gen_before);
-        assert_eq!(state.timeline_filter_pane, None);
+        assert_eq!(state.view.timeline_filter_pane, None);
         assert!(state.timeline.is_empty());
         assert!(!state.is_resolution_in_flight(ApprovalId(70)));
-        assert_eq!(state.asks_hub.expanded_ask_id, None);
+        assert_eq!(state.view.asks_hub.expanded_ask_id, None);
         let remaining_ids: Vec<&str> = state
             .pending_asks
             .iter()
@@ -2213,7 +1935,7 @@ mod tests {
 
     #[test]
     fn inspect_toggle_never_triggers_resolution_or_mutates_in_flight() {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let ask = make_ask(
             "approval-7",
             PendingAskPriority::P1Approval,
@@ -2227,24 +1949,24 @@ mod tests {
 
         state.toggle_inspect_ask("approval-7");
         assert_eq!(
-            state.asks_hub.expanded_ask_id.as_deref(),
+            state.view.asks_hub.expanded_ask_id.as_deref(),
             Some("approval-7")
         );
         assert!(state.in_flight_resolutions.is_empty());
 
         state.toggle_inspect_ask("approval-7");
-        assert_eq!(state.asks_hub.expanded_ask_id, None);
+        assert_eq!(state.view.asks_hub.expanded_ask_id, None);
         assert!(state.in_flight_resolutions.is_empty());
 
         state.toggle_inspect_ask("approval-7");
         state.apply_pending_asks(Vec::new(), 2);
-        assert_eq!(state.asks_hub.expanded_ask_id, None);
+        assert_eq!(state.view.asks_hub.expanded_ask_id, None);
         assert!(state.in_flight_resolutions.is_empty());
     }
 
     #[test]
     fn inspecting_an_ask_selects_it_and_moving_the_selection_closes_the_card() {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let asks = [7, 8].map(|id| {
             make_ask(
                 &format!("approval-{id}"),
@@ -2260,17 +1982,17 @@ mod tests {
 
         state.toggle_inspect_ask("approval-8");
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-8")
         );
         state.select_next_ask();
-        assert_eq!(state.asks_hub.expanded_ask_id, None);
+        assert_eq!(state.view.asks_hub.expanded_ask_id, None);
     }
 
     #[test]
     fn optimistic_approval_request_elevates_pane_attention_and_reconciles_with_snapshot_and_resolution()
      {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let pane_id = PaneId(9);
         assert_eq!(state.pane_attention_override(pane_id), None);
 
@@ -2332,7 +2054,7 @@ mod tests {
     #[test]
     fn debug_formatting_redacts_all_sensitive_payload_and_reason_fields()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let canary_ask_id = "canary-ask-id-9f2a";
         let canary_title = "canary-summary-title-4b8c";
         let canary_detail = "canary-command-detail-7e1d";
@@ -2405,15 +2127,15 @@ mod tests {
 
         state.open_asks_hub();
         state.toggle_inspect_ask(canary_ask_id);
-        state.asks_hub.set_deny_reason_draft(canary_draft);
-        state.asks_hub.last_feedback = Some(ResolutionFeedback {
+        state.view.asks_hub.set_deny_reason_draft(canary_draft);
+        state.view.asks_hub.last_feedback = Some(ResolutionFeedback {
             approval_id: ApprovalId(88),
             kind: ResolutionFeedbackKind::NotApplied,
             detail: Some(canary_feedback.to_owned()),
         });
 
         let state_debug = format!("{state:?}");
-        let hub_debug = format!("{:?}", state.asks_hub);
+        let hub_debug = format!("{:?}", state.view.asks_hub);
         let req = state
             .begin_resolution(canary_ask_id, ApprovalDecision::Deny)
             .ok_or("expected valid CAS resolution request")?;
@@ -2454,23 +2176,32 @@ mod tests {
     #[test]
     fn oversized_deny_draft_redacts_spanning_secret_and_snapshots_clamp_string_bounds()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
 
         // Normal drafts (<= 8 KiB) are stored verbatim without regex overhead.
-        state.asks_hub.set_deny_reason_draft("Needs confirmation");
-        assert_eq!(state.asks_hub.deny_reason_draft, "Needs confirmation");
+        state
+            .view
+            .asks_hub
+            .set_deny_reason_draft("Needs confirmation");
+        assert_eq!(state.view.asks_hub.deny_reason_draft, "Needs confirmation");
 
         // Oversized (> 8 KiB) paste with a secret spanning byte 8192 is redacted before truncation.
         let synthetic_key = ["AKIA", "0123456789ABCDEF"].concat();
         let prefix = format!("{} ", "x".repeat(MAX_PROTOCOL_TEXT_BYTES - 11));
         let oversized = format!("{prefix}{synthetic_key} tail");
         assert!(oversized.len() > MAX_PROTOCOL_TEXT_BYTES);
-        state.asks_hub.set_deny_reason_draft(&oversized);
+        state.view.asks_hub.set_deny_reason_draft(&oversized);
         let key_prefix = synthetic_key.get(..10).ok_or("missing synthetic prefix")?;
-        assert!(state.asks_hub.deny_reason_draft.len() <= MAX_PROTOCOL_TEXT_BYTES);
-        assert!(!state.asks_hub.deny_reason_draft.contains(&synthetic_key));
-        assert!(!state.asks_hub.deny_reason_draft.contains(key_prefix));
-        assert!(state.asks_hub.deny_reason_draft.contains("[REDACTED:"));
+        assert!(state.view.asks_hub.deny_reason_draft.len() <= MAX_PROTOCOL_TEXT_BYTES);
+        assert!(
+            !state
+                .view
+                .asks_hub
+                .deny_reason_draft
+                .contains(&synthetic_key)
+        );
+        assert!(!state.view.asks_hub.deny_reason_draft.contains(key_prefix));
+        assert!(state.view.asks_hub.deny_reason_draft.contains("[REDACTED:"));
 
         // Client-side byte bounds clamp oversized incoming snapshot strings.
         let long_tag = "t".repeat(MAX_PROTOCOL_TAG_BYTES + 32);
@@ -2557,7 +2288,7 @@ mod tests {
     #[test]
     fn open_asks_hub_blocks_silent_auto_promotion_and_approve_clears_deny_draft()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         let ask_a = make_ask(
             "approval-101",
             PendingAskPriority::P0Critical,
@@ -2590,45 +2321,45 @@ mod tests {
         state.apply_pending_asks(vec![ask_a, ask_b.clone()], 1);
         state.open_asks_hub();
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-101")
         );
 
         // When the selected ask disappears while the hub is open, selection clears to `None`
         // (no silent auto-promotion to `approval-102`) and the deny-reason draft is wiped.
-        state.asks_hub.set_deny_reason_draft("do not run");
+        state.view.asks_hub.set_deny_reason_draft("do not run");
         state.apply_pending_asks(vec![ask_b.clone()], 2);
-        assert_eq!(state.asks_hub.selected_ask_id, None);
-        assert!(state.asks_hub.deny_reason_draft.is_empty());
+        assert_eq!(state.view.asks_hub.selected_ask_id, None);
+        assert!(state.view.asks_hub.deny_reason_draft.is_empty());
 
         // New asks arriving while open with `selected_ask_id == None` must stay unselected until
         // explicit user navigation.
         state.apply_pending_asks(vec![ask_b.clone(), ask_c], 3);
-        assert_eq!(state.asks_hub.selected_ask_id, None);
+        assert_eq!(state.view.asks_hub.selected_ask_id, None);
 
         // Explicit keyboard navigation from `None` picks first (`next`) or last (`prev`).
         state.select_next_ask();
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-103")
         );
-        state.asks_hub.selected_ask_id = None;
+        state.view.asks_hub.selected_ask_id = None;
         state.select_prev_ask();
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-102")
         );
 
         // `begin_resolution(..., Approve)` unconditionally clears any leftover deny-reason draft.
-        state.asks_hub.set_deny_reason_draft("stale deny text");
+        state.view.asks_hub.set_deny_reason_draft("stale deny text");
         let req = state
             .begin_resolution("approval-102", ApprovalDecision::Approve)
             .ok_or("expected valid CAS approve request")?;
         assert_eq!(req.reason, None);
-        assert!(state.asks_hub.deny_reason_draft.is_empty());
+        assert!(state.view.asks_hub.deny_reason_draft.is_empty());
 
         // A card the person decided here hands the selection to the next one.
-        let mut decided = ControlPlaneState::default();
+        let mut decided = OneWindow::default();
         decided.apply_pending_asks(vec![first.clone(), ask_b.clone()], 1);
         decided.open_asks_hub();
         decided
@@ -2637,16 +2368,16 @@ mod tests {
         let applied = ResolutionFeedbackKind::Applied;
         decided.on_approval_resolution_outcome(ApprovalId(101), applied, None, None);
         assert_eq!(
-            decided.asks_hub.selected_ask_id.as_deref(),
+            decided.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-102")
         );
 
         // Re-opening after closing with `None` selection explicitly selects the first ask.
         state.close_asks_hub();
-        state.asks_hub.selected_ask_id = None;
+        state.view.asks_hub.selected_ask_id = None;
         state.open_asks_hub();
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-103")
         );
 
@@ -2674,40 +2405,52 @@ mod tests {
             500,
         );
         state.apply_pending_asks(vec![p2_mthop.clone()], 4);
-        assert_eq!(state.asks_hub.selected_ask_id.as_deref(), Some("mthop-201"));
-        state.asks_hub.set_deny_reason_draft("stale closed draft");
+        assert_eq!(
+            state.view.asks_hub.selected_ask_id.as_deref(),
+            Some("mthop-201")
+        );
+        state
+            .view
+            .asks_hub
+            .set_deny_reason_draft("stale closed draft");
         state.apply_pending_asks(vec![p2_mthop, p0_blocking], 5);
-        assert_eq!(state.asks_hub.selected_ask_id.as_deref(), Some("mthop-201"));
+        assert_eq!(
+            state.view.asks_hub.selected_ask_id.as_deref(),
+            Some("mthop-201")
+        );
         state.open_asks_hub();
         assert_eq!(
-            state.asks_hub.selected_ask_id.as_deref(),
+            state.view.asks_hub.selected_ask_id.as_deref(),
             Some("approval-202")
         );
-        assert!(state.asks_hub.deny_reason_draft.is_empty());
+        assert!(state.view.asks_hub.deny_reason_draft.is_empty());
 
         assert!(state.select_ask("mthop-201"));
         state.open_asks_hub();
-        assert_eq!(state.asks_hub.selected_ask_id.as_deref(), Some("mthop-201"));
-        state.asks_hub.selected_ask_id = None;
+        assert_eq!(
+            state.view.asks_hub.selected_ask_id.as_deref(),
+            Some("mthop-201")
+        );
+        state.view.asks_hub.selected_ask_id = None;
         state.open_asks_hub();
-        assert_eq!(state.asks_hub.selected_ask_id, None);
+        assert_eq!(state.view.asks_hub.selected_ask_id, None);
 
         Ok(())
     }
 
     #[test]
     fn hiding_settings_keeps_its_tab_and_closing_it_leaves_the_surface_underneath() {
-        let mut state = ControlPlaneState::default();
+        let mut state = OneWindow::default();
         state.set_surface_mode(SurfaceMode::AgentView);
         state.open_settings(SettingsSection::Keyboard);
 
         state.hide_settings();
-        assert!(state.settings_open && !state.settings_shown);
-        assert_eq!(state.settings_section, SettingsSection::Keyboard);
+        assert!(state.view.settings_open && !state.view.settings_shown);
+        assert_eq!(state.view.settings_section, SettingsSection::Keyboard);
 
-        state.open_settings(state.settings_section);
+        state.open_settings(state.view.settings_section);
         state.close_settings();
-        assert!(!state.settings_open && !state.settings_shown);
-        assert_eq!(state.surface_mode, SurfaceMode::AgentView);
+        assert!(!state.view.settings_open && !state.view.settings_shown);
+        assert_eq!(state.view.surface_mode, SurfaceMode::AgentView);
     }
 }

@@ -1,0 +1,579 @@
+//! What a daemon event asks of a window. The handler changes the shared state and lists these in
+//! order; [`WorkspaceView::apply_window_effects`] does them in the same turn, with the window.
+//! None is deferred: a later one is judged against what the earlier ones did.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use gpui::{Context, Window};
+use termoth_daemon::AttachedPane;
+use termoth_protocol::{
+    MthopResumeOutcome, PaneId, PaneSummary, TerminalSize, TimelineEventSummary,
+};
+use termoth_ui::layout::ClosePaneOutcome;
+
+use super::deny_field::DenyField;
+use super::{DaemonNotice, PendingResume, STILL_RESUMING, Selection, WorkspaceView};
+use crate::chrome::peer_actions::ForgetPlan;
+use crate::control_plane_state::{ControlPlaneView, Resolution, SurfaceMode};
+use crate::exact_view::{ExactReply, ExactTarget};
+use crate::runtime::{
+    DaemonStamp, FindReply, MthopForgetReply, ResumedPane, SpawnPurpose, same_daemon,
+};
+use crate::state_persist::UiStateSaver;
+
+pub(super) struct Connection {
+    pub(super) existing_panes: Vec<PaneSummary>,
+    pub(super) pane_tags: Vec<(PaneId, u64)>,
+    pub(super) daemon: DaemonStamp,
+    pub(super) restarted: bool,
+}
+
+pub(super) struct Spawned {
+    pub(super) pane_id: PaneId,
+    pub(super) purpose: SpawnPurpose,
+    pub(super) initial_size: TerminalSize,
+    pub(super) initial_cwd: Option<PathBuf>,
+}
+
+pub(super) struct ResumeAnswer {
+    pub(super) pending: PendingResume,
+    pub(super) outcome: Result<MthopResumeOutcome, String>,
+    pub(super) pane: ResumedPane,
+    /// Asked on the connection that is still accepted.
+    pub(super) current: bool,
+}
+
+pub(super) enum WindowEffect {
+    /// A connection began or ended: what the window held of the last one goes.
+    ConnectionChanged {
+        connected: bool,
+        /// `false` for a failed attempt of a connection that was never the active one.
+        reset: bool,
+    },
+    /// The saved layout and the live terminals become the tree.
+    Connected(Box<Connection>),
+    /// Terminals listed again, to find those that have no tab.
+    ListedPanes {
+        panes: Vec<PaneSummary>,
+        live: HashSet<PaneId>,
+    },
+    /// The answer to a spawn takes its place in the tree.
+    OpenSpawned(Box<Spawned>),
+    ReplaceGone(PaneId),
+    ShowAttached(Box<AttachedPane>),
+    /// The daemon closed this terminal.
+    DropPane(PaneId),
+    ShowOutput(PaneId),
+    /// Output of a terminal with no runtime: one that has no place either is let go.
+    DetachUnplaced(PaneId),
+    /// What a terminal's tab shows.
+    PaneMetadata(PaneId),
+    /// Which terminal runs which session.
+    SessionsChanged,
+    SpawnNextRecall,
+    FindAnswered {
+        ticket: u64,
+        reply: FindReply,
+    },
+    /// `before` is the order of the blocking asks before the change.
+    AsksChanged {
+        before: Vec<String>,
+        resolved: Option<Resolution>,
+    },
+    /// One terminal's waiting mark, or every one.
+    PaneAttention(Option<PaneId>),
+    SeeQuestions,
+    PeersRead,
+    /// The connection the quota sheet was opened on is gone.
+    QuotaReset,
+    QuotaRead,
+    ResumeSlow,
+    ResumeAnswered(Box<ResumeAnswer>),
+    /// With what the request sent.
+    ForgetFinished(Box<(ForgetPlan, MthopForgetReply)>),
+    WriteClipboard {
+        pane_id: PaneId,
+        text: String,
+    },
+    CopyText(Result<Option<(String, bool)>, ()>),
+    ShowExactCommand {
+        target: ExactTarget,
+        reply: ExactReply,
+    },
+    Timeline {
+        pane_filter: Option<PaneId>,
+        events: Vec<TimelineEventSummary>,
+    },
+    HookRows,
+    Notice(DaemonNotice),
+    Redraw,
+}
+
+impl fmt::Debug for WindowEffect {
+    /// Nothing of what it carries: some of it is a command or terminal text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowEffect").finish_non_exhaustive()
+    }
+}
+
+/// What a connection change does to a window's place in Pending Asks. The field keeps a reason
+/// typed there, for when its approval is listed again.
+fn leave_connection(view: &mut ControlPlaneView, deny: &mut DenyField, reset: bool) {
+    deny.close(&view.asks_hub.deny_reason_draft);
+    view.asks_hub.clear_deny_reason_draft();
+    if reset {
+        view.connection_reset();
+    }
+}
+
+impl WorkspaceView {
+    /// Applies and empties the list, in order.
+    pub(super) fn apply_window_effects(
+        &mut self,
+        effects: &mut Vec<WindowEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects.drain(..) {
+            self.apply_window_effect(effect, window, cx);
+        }
+    }
+
+    fn apply_window_effect(
+        &mut self,
+        effect: WindowEffect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match effect {
+            WindowEffect::ConnectionChanged { connected, reset } => {
+                // First: nothing here may read a selection of the old connection.
+                leave_connection(
+                    &mut self.win.control_plane,
+                    &mut self.win.asks_hub_deny,
+                    reset,
+                );
+                self.apply_daemon_build(window, cx);
+                if connected {
+                    self.win.notices.connected();
+                } else {
+                    // Blurred only: the draft outlives the connection.
+                    self.blur_agent_composer();
+                }
+                self.win.asks_hub_action_guard_until = None;
+                self.win.agent_view_expanded_ask_id = None;
+                self.win.expanded_timeline_events.clear();
+                self.refresh_hook_inspector_rows();
+                self.sync_all_pane_attention(cx);
+                if !connected {
+                    self.find_disconnected(cx);
+                }
+            }
+            WindowEffect::Connected(connection) => self.show_connection(*connection, window, cx),
+            WindowEffect::ListedPanes { panes, live } => {
+                self.show_listed_panes(panes, &live, window, cx);
+            }
+            WindowEffect::OpenSpawned(spawned) => {
+                let Spawned {
+                    pane_id,
+                    purpose,
+                    initial_size,
+                    initial_cwd,
+                } = *spawned;
+                self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
+            }
+            WindowEffect::ReplaceGone(pane_id) => self.replace_gone(pane_id, cx),
+            WindowEffect::ShowAttached(attached) => self.show_attached(&attached, window, cx),
+            WindowEffect::DropPane(pane_id) => self.drop_closed_pane(pane_id, window, cx),
+            WindowEffect::ShowOutput(pane_id) => {
+                self.sync_find_summary_from_active_canvas(pane_id, cx);
+            }
+            WindowEffect::DetachUnplaced(pane_id) => {
+                if !self.win.workspace.contains_pane(pane_id) {
+                    self.shared.daemon.detach_pane(pane_id);
+                }
+            }
+            WindowEffect::PaneMetadata(pane_id) => self.refresh_tab_metadata_for_pane(pane_id),
+            WindowEffect::SessionsChanged => self.show_sessions(),
+            WindowEffect::SpawnNextRecall => self.spawn_next_recall(cx),
+            WindowEffect::FindAnswered { ticket, reply } => self.find_answered(ticket, reply, cx),
+            WindowEffect::AsksChanged { before, resolved } => {
+                if let Some(resolved) = resolved {
+                    self.win
+                        .control_plane
+                        .resolved(&self.shared.control_plane, resolved);
+                    self.expire_applied_feedback(cx);
+                } else {
+                    self.win
+                        .control_plane
+                        .asks_changed(&self.shared.control_plane);
+                }
+                self.prune_agent_view_expanded_ask();
+                self.arm_asks_hub_action_guard_if_shifted(Some(&before));
+                let _ = self.sync_asks_hub_deny_reason_editing();
+            }
+            WindowEffect::PaneAttention(Some(pane_id)) => self.sync_pane_attention(pane_id, cx),
+            WindowEffect::PaneAttention(None) => self.sync_all_pane_attention(cx),
+            WindowEffect::SeeQuestions => self.observe_mthop_questions(window, cx),
+            WindowEffect::PeersRead => self.expire_peer_notice(cx),
+            WindowEffect::QuotaReset => self.reset_quota_sheet(),
+            WindowEffect::QuotaRead => self.follow_quota(),
+            WindowEffect::ResumeSlow => {
+                // Said where the account was chosen, with that sheet open.
+                if !self.win.quota.say_slow(STILL_RESUMING) {
+                    if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
+                        self.say_about_resume(STILL_RESUMING);
+                    } else {
+                        self.win.notices.resume_slow = true;
+                    }
+                }
+            }
+            WindowEffect::ResumeAnswered(answer) => self.show_resume_answer(*answer, window, cx),
+            WindowEffect::ForgetFinished(answer) => {
+                let (plan, reply) = *answer;
+                self.show_forget_report(plan, &reply, window, cx);
+            }
+            WindowEffect::WriteClipboard { pane_id, text } => {
+                self.apply_clipboard_write(pane_id, text, window, cx);
+            }
+            WindowEffect::CopyText(outcome) => self.apply_pane_text(outcome, cx),
+            WindowEffect::ShowExactCommand { target, reply } => {
+                self.win.exact_view.apply(target, reply);
+            }
+            WindowEffect::Timeline {
+                pane_filter,
+                events,
+            } => {
+                self.win.control_plane.apply_timeline(
+                    &mut self.shared.control_plane,
+                    pane_filter,
+                    events,
+                );
+                self.prune_expanded_timeline_events();
+            }
+            WindowEffect::HookRows => self.refresh_hook_inspector_rows(),
+            WindowEffect::Notice(notice) => self.win.notices.daemon_failed(notice),
+            WindowEffect::Redraw => cx.notify(),
+        }
+    }
+
+    fn show_connection(
+        &mut self,
+        connection: Connection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Connection {
+            existing_panes,
+            pane_tags,
+            daemon,
+            restarted,
+        } = connection;
+        let changed = !same_daemon(self.shared.layout_daemon, daemon, restarted);
+        let none_live = existing_panes.is_empty();
+        // A tree with live terminals on the same daemon is kept as it is, and unsaved:
+        // another window may have written a newer layout since.
+        let rebuild = changed || none_live || !self.shared.persisted_hydrated;
+        let previous = self
+            .win
+            .workspace
+            .active_project()
+            .map(|p| (p.name.clone(), p.root_path.clone()));
+        let was_bare = Selection::held(&self.win.workspace).is_some_and(|selected| selected.bare);
+        let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
+        // A failed read or a dropped layout is no reason to write: another window's file
+        // may be, or is, newer.
+        let unread = matches!(reloaded, Some(Err(_)));
+        let (saved, hold_save) = match reloaded {
+            Some(Ok(latest)) => (latest.state, latest.superseded),
+            Some(Err(err)) => {
+                tracing::warn!(
+                    kind = err.kind(),
+                    "could not read workspace-ui.json; keeping the layout in memory"
+                );
+                (None, true)
+            }
+            None => (None, false),
+        };
+        if rebuild {
+            self.shared.hold_autosave.set(hold_save);
+        }
+        self.shared.layout_daemon = daemon;
+        // Set aside while the terminals are listed: a reconcile here would judge the
+        // draft against a half-built tree.
+        let pinned = self.win.agent_composer_target.take();
+        let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
+        self.shared.resume.set_tags(pane_tags);
+        self.shared.resume.retry_failed();
+        if !rebuild {
+            self.follow_file(|pane| live.contains(&pane));
+        }
+        self.sync_existing_panes(existing_panes, window, cx);
+        if !unread && self.shared.resume.opens_tabs() {
+            // Read in this window's turn, the file is the newest there is, and it must
+            // say what is opened from now on.
+            self.shared.hold_autosave.set(false);
+        }
+        self.drop_dead_pane_status(&live, cx);
+        if rebuild {
+            let reselected =
+                previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
+            if !reselected && !changed {
+                self.select_workspace_with_tabs();
+            }
+            if was_bare && reselected {
+                self.win.keyless_pane = self.win.workspace.active_pane();
+            }
+            self.sync_focus(window, cx);
+        }
+        let prev_pane = self.win.workspace.active_pane();
+        self.carry_agent_composer_draft(pinned, !changed, &live);
+        if self.win.workspace.active_pane() != prev_pane {
+            self.sync_find_after_pane_switch(prev_pane, cx);
+            self.sync_focus(window, cx);
+        }
+        // No workspace at all: `sync_existing_panes` asked for the first terminal.
+        let mut auto_spawn = none_live && self.win.workspace.projects().is_empty();
+        // Saved tabs come back, and then no other terminal is needed.
+        self.resume_recall(cx);
+        if (changed || none_live)
+            && let Some(project) = self.win.workspace.active_project()
+            && project.tabs.is_empty()
+            && !self.shared.resume.has_recall(project.id)
+        {
+            let project_id = project.id;
+            self.spawn_tab_in_project(project_id, cx);
+            auto_spawn = true;
+        }
+        self.shared.hold_spawn_save = hold_save && auto_spawn;
+        let unsaved = self
+            .ui_state_saver
+            .as_deref()
+            .is_some_and(UiStateSaver::has_unsaved);
+        if rebuild
+            && !hold_save
+            && !self.win.workspace.projects().is_empty()
+            && (unsaved || self.layout_snapshot() != saved)
+        {
+            self.schedule_ui_state_save();
+        }
+        self.save_if_due();
+        self.shared.daemon.list_pane_pids();
+        self.sync_control_plane_active();
+        // The list above may be older than the pane a lost resume opened.
+        if std::mem::take(&mut self.shared.resume_unheard) {
+            self.find_unheard_resume();
+        }
+    }
+
+    fn show_listed_panes(
+        &mut self,
+        panes: Vec<PaneSummary>,
+        live: &HashSet<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_file(|pane| live.contains(&pane));
+        // Asked for to find panes that have no tab; the others stay as they are.
+        let missing: Vec<PaneSummary> = panes
+            .into_iter()
+            .filter(|pane| !self.win.workspace.contains_pane(pane.pane_id))
+            .collect();
+        // An empty list would ask for a first terminal.
+        if missing.is_empty() {
+            self.adopt_recorded(&HashMap::new());
+        } else {
+            self.sync_existing_panes(missing, window, cx);
+            self.shared.daemon.list_pane_pids();
+            self.autosave_layout();
+        }
+        self.save_if_due();
+        self.spawn_next_recall(cx);
+    }
+
+    fn show_attached(
+        &mut self,
+        attached: &AttachedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = attached.pane_id;
+        if !self.win.workspace.contains_pane(pane_id) {
+            tracing::debug!(
+                %pane_id,
+                "ignoring PaneAttached for pane no longer present in workspace"
+            );
+            self.shared.daemon.detach_pane(pane_id);
+            return;
+        }
+        self.shared.resume.pane_shown(pane_id);
+        let seq = attached.seq;
+        let cols = attached.frame.cols.max(1);
+        let rows = attached.frame.rows.max(1);
+        let status = attached.summary.status;
+        let (canvas_to_update, needs_kitty_resync, is_stale_seq) =
+            if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx) {
+                let canvas = entry.canvas.clone();
+                let needs_resync = canvas.read(cx).viewport().needs_kitty_resync();
+                let stale_seq = entry.last_applied_seq.is_some_and(|prev| seq <= prev);
+                if stale_seq && !needs_resync {
+                    self.find_pane_attached(pane_id, cx);
+                    if self.win.workspace.active_pane() == Some(pane_id)
+                        && !self.has_modal_or_inline_focus()
+                        && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
+                    {
+                        self.focus_active_canvas(window, cx);
+                    }
+                    return;
+                }
+                if !stale_seq {
+                    entry.status = status;
+                    entry.title = attached.summary.title.clone();
+                    if attached.summary.cwd.is_some() {
+                        entry.cwd = attached.summary.cwd.clone();
+                    }
+                    entry.last_applied_seq = Some(seq);
+                }
+                (Some(canvas), needs_resync, stale_seq)
+            } else {
+                (None, false, false)
+            };
+        let effective_status = self.effective_pane_status(pane_id);
+        if let Some(canvas) = canvas_to_update {
+            canvas.update(cx, |canvas, cx| {
+                if !is_stale_seq {
+                    if let Err(err) =
+                        canvas.apply_delta_with_modes(&attached.frame, attached.key_mode, cx)
+                    {
+                        tracing::debug!(
+                            %pane_id,
+                            error = %err,
+                            "failed to apply initial viewport snapshot"
+                        );
+                    }
+                    canvas.set_pane_status(effective_status, cx);
+                }
+                if needs_kitty_resync {
+                    canvas.apply_kitty_resync(&attached.frame.kitty, cx);
+                }
+            });
+        }
+        if let Some(cwd) = attached.summary.cwd.as_deref() {
+            self.watch_path(Path::new(cwd));
+        }
+        self.refresh_tab_metadata_for_pane(pane_id);
+        self.shared.daemon.frame_ack(pane_id, seq);
+        if !is_stale_seq
+            && let Some(&live_size) = self.shared.last_reported_sizes.get(&pane_id)
+            && (live_size != attached.summary.size
+                || live_size.cols != attached.frame.cols
+                || live_size.rows != attached.frame.rows)
+        {
+            self.shared.daemon.resize_pane(pane_id, live_size, true);
+        }
+        if self.win.workspace.active_pane() == Some(pane_id)
+            && !self.has_modal_or_inline_focus()
+            && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
+        {
+            self.focus_active_canvas(window, cx);
+        }
+        self.find_pane_attached(pane_id, cx);
+    }
+
+    fn drop_closed_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_pane = self.win.workspace.active_pane();
+        self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
+        if let Some(removed) = self.shared.panes.remove(&pane_id) {
+            removed
+                .canvas
+                .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
+        }
+        self.shared.last_reported_sizes.remove(&pane_id);
+        let close_outcome = self.win.workspace.close_pane(pane_id);
+        self.cleanup_closed_pane_control_plane(pane_id);
+        if let Ok(ClosePaneOutcome::Promoted {
+            new_active_pane, ..
+        }) = close_outcome
+        {
+            self.refresh_tab_metadata_for_pane(new_active_pane);
+        }
+        self.prune_stale_overlays();
+        self.evict_hidden_tab_images(Some(window), cx);
+        self.resync_visible_kitty_images(cx);
+        self.sync_find_after_pane_switch(prev_pane, cx);
+        self.sync_focus(window, cx);
+        self.shared.daemon.list_pane_pids();
+        self.autosave_layout();
+    }
+
+    fn show_resume_answer(
+        &mut self,
+        answer: ResumeAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ResumeAnswer {
+            pending,
+            outcome,
+            pane,
+            current,
+        } = answer;
+        self.win.notices.resume_slow = false;
+        self.win
+            .peer_notice
+            .take_if(|notice| notice.text.as_ref() == STILL_RESUMING);
+        if current {
+            match pending.slot {
+                Some(slot) => {
+                    self.finish_slot_resume(pending, slot, outcome, pane, window, cx);
+                }
+                None => {
+                    self.finish_row_resume(pending, outcome, pane, window, cx);
+                    self.resume_next(cx);
+                }
+            }
+        } else {
+            self.find_unheard_resume();
+        }
+    }
+
+    fn show_forget_report(
+        &mut self,
+        plan: ForgetPlan,
+        reply: &MthopForgetReply,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let report = plan.report(reply, |raw| self.sanitize(raw));
+        self.win.peer_forget.leaving = report
+            .leaves_by_itself()
+            .then(|| self.dismiss_peer_report_later(window, cx));
+        self.win.peer_forget.report = Some(report);
+        // Forgetting also deletes messages, which may have been open questions.
+        self.shared.daemon.list_mthop_peers_and_asks();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlPlaneView, DenyField, leave_connection};
+
+    /// The reset drops the draft, so the field takes it first.
+    #[test]
+    fn a_typed_deny_reason_survives_a_connection_change() {
+        for reset in [true, false] {
+            let mut view = ControlPlaneView::default();
+            let mut deny = DenyField::default();
+            deny.open("approval-1".to_owned(), None);
+            view.asks_hub.deny_reason_draft = "not on this branch".to_owned();
+            leave_connection(&mut view, &mut deny, reset);
+            assert_eq!(view.asks_hub.deny_reason_draft, "");
+            assert_eq!(
+                deny.open("approval-1".to_owned(), None).as_deref(),
+                Some("not on this branch")
+            );
+        }
+    }
+}

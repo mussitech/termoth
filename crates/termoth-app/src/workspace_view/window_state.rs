@@ -6,19 +6,21 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{FocusHandle, ScrollHandle, SharedString, Subscription, Task};
+use gpui::{AnyWindowHandle, FocusHandle, ScrollHandle, SharedString, Subscription, Task};
 use termoth_protocol::PaneId;
 use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
 use super::deny_field::DenyField;
 use super::held_keys::{ArrowDown, EnterRepeatGuard};
+use super::mthop_notice::MthopNotice;
 use super::new_terminals::NewTerminals;
 use super::paste::Pastes;
 use super::reduced_motion::Motion;
+use super::resume::ResumeView;
 use super::settings_screen::SettingsScreen;
 use super::terminal_font::TerminalFont;
 use super::update_flow::UpdateFlow;
-use super::{FooterNotices, LiveDragState, PeerNotice, dismiss, find, workspace_close};
+use super::{FooterNotices, LiveDragState, PeerNotice, dismiss, find, quota, workspace_close};
 use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::InlineRenameState;
 use crate::chrome::accordion::SectionMotion;
@@ -31,16 +33,22 @@ use crate::chrome::hook_inspector::HookInspectorState;
 use crate::chrome::palette::PaletteState;
 use crate::chrome::panel_resize::PanelResize;
 use crate::chrome::peer_actions::{PeerForget, SavedForgetAge};
+use crate::control_plane_state::ControlPlaneView;
 use crate::exact_view::ExactViewState;
 use crate::state_persist::SavedSwitch;
 
 /// One per window.
 pub(super) struct WindowState {
     pub(super) focus_handle: FocusHandle,
+    /// Where a click on a notification comes, once the window is drawn.
+    pub(super) handle: Option<AnyWindowHandle>,
     pub(super) workspace: WorkspaceTree,
+    pub(super) control_plane: ControlPlaneView,
     pub(super) daemon_restart_dialog: Option<DaemonRestartDialog>,
     pub(super) notices: FooterNotices,
     pub(super) hook_inspector: HookInspectorState,
+    /// Hash of the raw pane titles behind the inspector's pane labels.
+    pub(super) hook_labels_key: u64,
     pub(super) asks_hub_generation: u64,
     pub(super) asks_hub_deny: DenyField,
     pub(super) asks_hub_scroll_handle: ScrollHandle,
@@ -62,6 +70,9 @@ pub(super) struct WindowState {
     pub(super) peer_list_area: PeerListArea,
     /// The text of the open confirmation; new for each one.
     pub(super) confirmation_scroll: ScrollHandle,
+    pub(super) resume: ResumeView,
+    pub(super) mthop_notice: MthopNotice,
+    pub(super) quota: quota::QuotaSheet,
     pub(super) peer_forget: PeerForget,
     pub(super) question_dismiss: dismiss::QuestionDismiss,
     pub(super) workspace_close: Option<workspace_close::CloseDialog>,
