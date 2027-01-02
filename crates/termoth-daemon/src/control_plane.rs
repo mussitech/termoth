@@ -998,6 +998,8 @@ struct TimelineEntryParams<'a> {
 /// and connected-client event broadcaster.
 pub(crate) struct ControlPlane {
     level: LevelCell,
+    /// Wakes the connections that are told the level.
+    level_told: watch::Sender<ApprovalLevel>,
     /// Looks up the paths a reading tool names, off the async runtime.
     read_probes: Offload,
     store: StoreHandle,
@@ -1063,6 +1065,7 @@ impl ControlPlane {
             risk_classifier,
             submit_lock: Arc::new(AsyncMutex::new(())),
             level: LevelCell::default(),
+            level_told: watch::Sender::new(LevelCell::default().get()),
             read_probes: read_tools::probes(),
             stopping: watch::Sender::new(false),
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
@@ -1315,11 +1318,18 @@ impl ControlPlane {
             }
             let note = format!("content not seen, {} bytes", edit.bytes);
             // A card previews the start of the command text, so the file leads it.
-            request.redacted_command = format!(
-                "{}\n{}\n{note}",
-                request.summary.replace(['\n', '\r'], " "),
-                request.redacted_command
-            );
+            let title = request.summary.replace(['\n', '\r'], " ");
+            let mut preview = title.clone();
+            // Only what the title does not say already, so that the notice is read once.
+            for line in request.redacted_command.lines() {
+                let named =
+                    tool.map(|tool| project::file_title(line, tool, &edit.path, inside.as_deref()));
+                if !title.contains(named.as_deref().unwrap_or(line)) {
+                    preview.push('\n');
+                    preview.push_str(line);
+                }
+            }
+            request.redacted_command = format!("{preview}\n{note}");
             request.summary = format!("{} ({note})", request.summary);
         }
 
@@ -1819,6 +1829,12 @@ impl ControlPlane {
         // Under the broker's lock, so an approval is judged wholly before or after the change.
         let _broker = self.lock_broker();
         self.level.set(level);
+        self.level_told.send_replace(level);
+    }
+
+    /// The level in force, and each change of it.
+    pub(crate) fn watch_level(&self) -> watch::Receiver<ApprovalLevel> {
+        self.level_told.subscribe()
     }
 
     pub(crate) async fn list_decisions(

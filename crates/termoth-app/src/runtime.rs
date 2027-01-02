@@ -1462,10 +1462,16 @@ impl DaemonBridge {
         self.settings.approval_level()
     }
 
-    /// The level the daemon confirmed, `None` while it has confirmed none.
+    /// The level the connected daemon says it is on, `None` while it has said none.
     #[must_use]
     pub fn approval_level_in_force(&self) -> Option<ApprovalLevel> {
         self.settings.level_in_force()
+    }
+
+    /// Whether the connected daemon is too old to have levels.
+    #[must_use]
+    pub fn daemon_has_no_levels(&self) -> bool {
+        self.settings.daemon_has_no_levels()
     }
 
     /// Saves the approval level and tells the daemon, now or on the next connection. Asks already
@@ -3704,6 +3710,11 @@ fn map_daemon_event(
                 delta: Box::new(delta),
                 connection_generation,
             },
+            ControlPlaneEventTrigger::None,
+        ),
+        // Read from the connection itself; this only draws again.
+        DaemonEvent::ApprovalLevelChanged(_) => (
+            DaemonUiEvent::ApprovalLevelSent,
             ControlPlaneEventTrigger::None,
         ),
         DaemonEvent::KeyModeChanged { pane_id, key_mode } => (

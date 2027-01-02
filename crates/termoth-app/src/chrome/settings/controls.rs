@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, FontWeight, InteractiveElement, IntoElement,
+    Animation, AnimationExt, AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Stateful, StatefulInteractiveElement, Styled, div, ease_out_quint,
     px,
 };
@@ -21,6 +21,15 @@ use crate::chrome::{
 const LIST_ROW_HEIGHT: f32 = 28.0;
 /// What a list adds to its rows: the ring, the hairline and the padding, above and below.
 const LIST_CHROME: f32 = 8.0;
+
+/// A detail line reads at 4.5:1 or more, also on the tint of the chosen option.
+fn detail_color(theme: &TermothTheme, chosen: bool) -> Hsla {
+    if chosen {
+        theme.colors.texto
+    } else {
+        theme.colors.apagado
+    }
+}
 
 /// A border that is always there, so that focus moves nothing.
 fn focus_ring(theme: &TermothTheme, focused: bool) -> Div {
@@ -136,7 +145,7 @@ pub(super) fn choices(
                 div()
                     .text_size(px(12.0))
                     .line_height(px(16.0))
-                    .text_color(theme.colors.apagado)
+                    .text_color(detail_color(theme, chosen))
                     .child(detail)
             }));
         let line = div()
@@ -149,6 +158,12 @@ pub(super) fn choices(
             .items_start()
             .gap(px(8.0))
             .rounded(px(5.0))
+            .border_1()
+            .border_color(if focused && state.highlighted == Some(index) {
+                theme.colors.asa
+            } else {
+                theme.colors.asa.alpha(0.0)
+            })
             .font(body_font.clone())
             .cursor_pointer()
             .child(mark)
@@ -283,7 +298,7 @@ pub(super) fn select_list(
                     .font(cap_font.clone())
                     .text_size(cap_size)
                     .line_height(cap_lh)
-                    .text_color(theme.colors.apagado)
+                    .text_color(detail_color(theme, state.selected == Some(index)))
                     .child(detail),
             );
         }

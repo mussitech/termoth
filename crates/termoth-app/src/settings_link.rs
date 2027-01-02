@@ -3,7 +3,7 @@
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use termoth_daemon::DaemonClient;
+use termoth_daemon::{ApprovalLevelInForce, DaemonClient};
 use termoth_protocol::{ApprovalLevel, DaemonSettings};
 
 use crate::before_save::Before;
@@ -18,8 +18,10 @@ pub(crate) struct SettingsLink {
     changed: StdMutex<DaemonSettings>,
     /// Whether the daemon last told takes them; `None` before any was.
     takes: StdMutex<Option<bool>>,
-    /// The approval level the daemon last confirmed.
-    level_in_force: StdMutex<Option<ApprovalLevel>>,
+    /// What the newest connection's daemon says it is on.
+    level_in_force: StdMutex<ApprovalLevelInForce>,
+    /// Whether that daemon is too old to have levels.
+    no_levels: StdMutex<bool>,
     /// One send at a time, so the last one to arrive is the newest.
     order: tokio::sync::Mutex<()>,
     /// The newest connection: its generation, and the address of its client.
@@ -69,7 +71,11 @@ impl SettingsLink {
     }
 
     pub(crate) fn level_in_force(&self) -> Option<ApprovalLevel> {
-        *lock(&self.level_in_force)
+        lock(&self.level_in_force).get()
+    }
+
+    pub(crate) fn daemon_has_no_levels(&self) -> bool {
+        *lock(&self.no_levels)
     }
 
     /// Says which client is connected now, so that an older one no longer says what is in force.
@@ -77,6 +83,8 @@ impl SettingsLink {
         let mut newest = lock(&self.newest);
         if generation >= newest.0 {
             *newest = (generation, std::ptr::from_ref(client).addr());
+            *lock(&self.level_in_force) = client.approval_level_in_force();
+            *lock(&self.no_levels) = false;
         }
     }
 
@@ -97,7 +105,7 @@ impl SettingsLink {
         Ok(())
     }
 
-    /// Tells the daemon the saved level. Until it confirms one, it keeps what it had, and a
+    /// Tells the daemon the saved level. Until it takes one, it keeps what it had, and a
     /// daemon that was never told asks the person. `true` when the send failed and is worth
     /// trying again.
     pub(crate) async fn send_level(&self, client: &DaemonClient) -> bool {
@@ -108,25 +116,25 @@ impl SettingsLink {
             client.set_approval_level(level),
         )
         .await;
-        let (in_force, failed) = match sent {
-            Ok(Ok(true)) => (Some(level), false),
+        let (no_levels, failed) = match sent {
+            Ok(Ok(true)) => (false, false),
             // A daemon too old to have levels.
-            Ok(Ok(false)) => (None, false),
+            Ok(Ok(false)) => (true, false),
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "approval level not taken by the daemon");
-                (None, true)
+                (false, true)
             }
             Err(_) => {
                 tracing::warn!("approval level not answered in time");
-                (None, true)
+                (false, true)
             }
         };
         let (_, newest) = *lock(&self.newest);
-        // A retry of an old connection must not undo what the new one confirmed.
+        // A retry of an old connection says nothing about the new one.
         if newest != 0 && newest != std::ptr::from_ref(client).addr() {
             return false;
         }
-        *lock(&self.level_in_force) = in_force;
+        *lock(&self.no_levels) = no_levels;
         failed
     }
 

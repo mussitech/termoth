@@ -195,6 +195,7 @@ impl WorkspaceView {
             (Some(at), true) => at.checked_sub(1).and_then(|at| stops.get(at)),
         };
         self.settings.focus = next.map(|&(_, id)| id);
+        self.settings.option_cursor = None;
         // The page starts with its title.
         let item = next.map_or(0, |&(index, _)| index + 1);
         self.settings.scroll.scroll_to_item(item);
@@ -213,12 +214,22 @@ impl WorkspaceView {
                 self.run_optional(step(usize::from(state.selected != Some(1))), cx);
             }
             (
-                SettingKind::Switch | SettingKind::Segmented | SettingKind::Choices,
+                SettingKind::Switch | SettingKind::Segmented,
                 "left" | "right" | "up" | "down" | "home" | "end",
             ) => {
                 let next = next_option(key, state.selected, state.options.len());
                 if state.selected != Some(next) {
                     self.run_optional(step(next), cx);
+                }
+            }
+            // A level is not applied on the way to another one.
+            (SettingKind::Choices, "left" | "right" | "up" | "down" | "home" | "end") => {
+                let at = self.settings.option_cursor.or(state.selected);
+                self.settings.option_cursor = Some(next_option(key, at, state.options.len()));
+            }
+            (SettingKind::Choices, "space" | "enter") => {
+                if let Some(at) = self.settings.option_cursor.or(state.selected) {
+                    self.run_optional(step(at), cx);
                 }
             }
             (SettingKind::Stepper, "left" | "down" | "-") => self.run_optional(step(0), cx),

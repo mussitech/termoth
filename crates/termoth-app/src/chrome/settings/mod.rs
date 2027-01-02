@@ -86,6 +86,8 @@ impl SettingOption {
 pub struct RowState {
     pub options: Vec<SettingOption>,
     pub selected: Option<usize>,
+    /// The choice the arrows are on, where moving does not apply it.
+    pub highlighted: Option<usize>,
     /// Present while the value differs from the default.
     pub reset: Option<SettingsCommand>,
     /// A second line under the sentence.

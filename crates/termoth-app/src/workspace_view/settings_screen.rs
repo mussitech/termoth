@@ -32,6 +32,8 @@ const COMPACT_BELOW: f32 = 600.0;
 pub(super) struct SettingsScreen {
     /// The row the keyboard is on; `None` while it is on the sections and the search.
     pub(super) focus: Option<SettingId>,
+    /// The choice the arrows are on in the focused row of choices.
+    pub(super) option_cursor: Option<usize>,
     pub(super) query: String,
     /// The search result the keyboard is on.
     pub(super) cursor: usize,
@@ -217,6 +219,7 @@ impl WorkspaceView {
     ) {
         self.settings.clear_search();
         self.settings.focus = None;
+        self.settings.option_cursor = None;
         self.settings.scroll = ScrollHandle::new();
         let active_before = self.control_plane.is_control_plane_active();
         self.control_plane.settings_section = section;
@@ -263,6 +266,21 @@ impl WorkspaceView {
             // The page starts with its title.
             self.settings.scroll.scroll_to_item(index + 1);
         }
+    }
+
+    /// A click on a switch gives its row the keyboard.
+    fn focus_clicked_switch(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
+        let clicked = rows_of(self.control_plane.settings_section)
+            .filter(|setting| setting.kind == SettingKind::Switch)
+            .find(|setting| {
+                let state = self.setting_state(setting, cx);
+                state
+                    .options
+                    .iter()
+                    .any(|option| option.command.as_ref() == Some(command))
+            })
+            .map(|setting| setting.id);
+        self.settings.focus = clicked.or(self.settings.focus);
     }
 
     pub(super) fn run_settings_command(
@@ -493,6 +511,8 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |command, _, cx| {
                     let _ = view.update(cx, |this, cx| {
+                        this.settings.option_cursor = None;
+                        this.focus_clicked_switch(&command, cx);
                         this.run_settings_command(command, cx);
                     });
                 })

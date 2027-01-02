@@ -888,6 +888,8 @@ mod tests {
         assert_eq!(postcard::to_allocvec(&reply)?, [40, 0]);
         let reply = DaemonMessage::ApprovalDecisions(Vec::new());
         assert_eq!(postcard::to_allocvec(&reply)?, [41, 0]);
+        let told = DaemonMessage::ApprovalLevelChanged(ApprovalLevel::AskMe);
+        assert_eq!(postcard::to_allocvec(&told)?, [42, 0]);
         assert_eq!(APPROVAL_POLICY_MIN_MINOR, 23);
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;

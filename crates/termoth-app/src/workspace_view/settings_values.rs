@@ -422,11 +422,12 @@ impl WorkspaceView {
             Some(level) => {
                 Some(format!("Not in force yet: the daemon is at {}.", level.label()).into())
             }
-            None => Some(
-                "Not confirmed by the daemon. An older one has no levels until it is restarted, \
+            None if self.daemon.daemon_has_no_levels() => Some(
+                "Not in force: this daemon is older and has no levels until it is restarted, \
                  which closes every terminal."
                     .into(),
             ),
+            None => Some("The daemon has not said which level it is at yet.".into()),
         };
         let problem = if self.daemon.saves_settings() {
             self.daemon_unsaved.approval_level().map(|unsaved| {
@@ -450,6 +451,7 @@ impl WorkspaceView {
         RowState {
             options,
             selected: ApprovalLevel::ALL.iter().position(|&level| level == chosen),
+            highlighted: self.settings.option_cursor,
             info: differs
                 .is_none()
                 .then(|| "In force. Requests already waiting stay waiting.".into()),

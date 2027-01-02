@@ -11,10 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    AgentReport, AppPresence, ApprovalDecision, ApprovalId, ApprovalPolicyRequest, ClientMessage,
-    ClientRequest, DaemonMessage, FindOutcome, HookDetail, KeyEvent, MAX_FIND_QUERY_BYTES,
-    MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
+    APPROVAL_POLICY_MIN_MINOR, AgentReport, AppPresence, ApprovalDecision, ApprovalId,
+    ApprovalLevel, ApprovalPolicyRequest, ClientMessage, ClientRequest, DaemonMessage, FindOutcome,
+    HookDetail, KeyEvent, MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome,
+    MthopResumeRefusal, PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait,
+    SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
@@ -710,6 +711,18 @@ struct ConnectionPanes {
     declared_pane: Option<PaneId>,
     attached: HashSet<PaneId>,
     find_slots: Arc<Semaphore>,
+    /// The protocol minor of the last request.
+    peer_minor: u16,
+}
+
+/// Who resolves by a request any client may send. One older than the levels, outside every
+/// terminal, may be the app of that time as well as a command line, so it is not called either.
+fn other_resolver(state: &DaemonState, connection: &ConnectionPanes) -> Resolver {
+    let caller = match caller(state, connection) {
+        Caller::Outside if connection.peer_minor < APPROVAL_POLICY_MIN_MINOR => Caller::Unknown,
+        caller => caller,
+    };
+    Resolver::Other(caller, connection.declared_pane)
 }
 
 /// Where a connection's process stands now, among the panes as they are now.
@@ -720,6 +733,24 @@ fn caller(state: &DaemonState, connection: &ConnectionPanes) -> Caller {
         &state.list_pane_pids(),
         std::process::id(),
     )
+}
+
+/// Tells one client the level in force and each change of it. Only the newest is sent, and it is
+/// retried while the client's queue is full, so that it is never left on a stricter one.
+async fn tell_level(mut level: watch::Receiver<ApprovalLevel>, to: ClientOutbound) {
+    loop {
+        let now = *level.borrow_and_update();
+        let told = DaemonMessage::ApprovalLevelChanged(now);
+        match to.send_reply(0, told).await {
+            Ok(OutboundStatus::Full) => {}
+            Ok(OutboundStatus::Sent) => {
+                if level.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok(OutboundStatus::Closed) | Err(_) => break,
+        }
+    }
 }
 
 async fn handle_connection(
@@ -739,6 +770,7 @@ async fn handle_connection(
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let conn_submit_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_SUBMITS_PER_CONN));
     let mut pending_submits: JoinSet<()> = JoinSet::new();
+    let mut level_feed: JoinSet<()> = JoinSet::new();
     let conn_forget_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_FORGETS_PER_CONN));
     let conn_quota_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_QUOTA_PER_CONN));
     let conn_support_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_DISMISS_SUPPORT_PER_CONN));
@@ -748,6 +780,7 @@ async fn handle_connection(
         declared_pane: None,
         attached: HashSet::new(),
         find_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_FINDS_PER_CONN)),
+        peer_minor: 0,
     };
     let mut shutdown_requested_by_client = false;
 
@@ -779,6 +812,11 @@ async fn handle_connection(
         match frame_res {
             Ok(Some((_lane, env))) => {
                 let req_id = env.req_id;
+                panes.peer_minor = env.proto_minor;
+                if env.proto_minor >= APPROVAL_POLICY_MIN_MINOR && level_feed.is_empty() {
+                    let level = state.control_plane.watch_level();
+                    level_feed.spawn(tell_level(level, outbound.clone()));
+                }
                 let ClientRequest {
                     message,
                     hook_detail,
@@ -1048,6 +1086,7 @@ async fn handle_connection(
 
     // The writer ends once every sender is gone and its queue is written; the registration
     // holds one.
+    level_feed.shutdown().await;
     drop(client_guard);
     drop(outbound);
     writer_guard
@@ -1371,7 +1410,7 @@ async fn dispatch_client_message(
             expected_payload_sha256,
             decision,
         } => {
-            let resolver = Resolver::Other(caller(state, panes), panes.declared_pane);
+            let resolver = other_resolver(state, panes);
             let answer = (approval_id, expected_payload_sha256, decision, None);
             resolve_reply(state, resolver, answer).await
         }
@@ -1381,7 +1420,7 @@ async fn dispatch_client_message(
             decision,
             reason,
         } => {
-            let resolver = Resolver::Other(caller(state, panes), panes.declared_pane);
+            let resolver = other_resolver(state, panes);
             let answer = (approval_id, expected_payload_sha256, decision, reason);
             resolve_reply(state, resolver, answer).await
         }

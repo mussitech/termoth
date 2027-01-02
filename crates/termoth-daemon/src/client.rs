@@ -115,6 +115,7 @@ pub struct DaemonClient {
     daemon_minor: OnceLock<u16>,
     events: Option<DaemonEventStream>,
     lagged_events: Arc<AtomicU64>,
+    level: ApprovalLevelInForce,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
 }
@@ -126,6 +127,28 @@ impl fmt::Debug for DaemonClient {
             .field("lagged_events", &self.lagged_event_count())
             .field("events_detached", &self.events.is_none())
             .finish_non_exhaustive()
+    }
+}
+
+/// The approval level the daemon of one connection last said it is on: `None` before it says,
+/// from a daemon too old to say, and once the connection is over.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalLevelInForce(Arc<StdMutex<Option<ApprovalLevel>>>);
+
+impl ApprovalLevelInForce {
+    #[must_use]
+    pub fn get(&self) -> Option<ApprovalLevel> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, level: Option<ApprovalLevel>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = level;
     }
 }
 
@@ -153,6 +176,7 @@ impl Drop for DaemonClient {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
+        self.level.set(None);
     }
 }
 
@@ -197,6 +221,8 @@ impl DaemonClient {
 
         let reader_pending = Arc::clone(&pending);
         let reader_lagged = Arc::clone(&lagged_events);
+        let level = ApprovalLevelInForce::default();
+        let reader_level = level.clone();
         let reader_task = tokio::spawn(async move {
             while let Ok(Some((_lane, env))) = read_framed::<_, DaemonMessage>(&mut reader).await {
                 if env.req_id != 0 {
@@ -215,6 +241,10 @@ impl DaemonClient {
                         );
                     }
                     continue;
+                }
+                // Kept here too, so that a full event queue cannot lose it.
+                if let DaemonMessage::ApprovalLevelChanged(level) = env.payload {
+                    reader_level.set(Some(level));
                 }
                 if let Some(event) = daemon_message_to_event(env.payload) {
                     // Never block `reader_task` on `events_tx.send().await`; doing so would starve
@@ -237,6 +267,7 @@ impl DaemonClient {
                 }
             }
 
+            reader_level.set(None);
             // Fail all in-flight RPC callers immediately on disconnect and stop the writer task.
             {
                 let mut state = reader_pending
@@ -260,6 +291,7 @@ impl DaemonClient {
             daemon_minor: OnceLock::new(),
             events: Some(event_stream),
             lagged_events,
+            level,
             reader_task,
             writer_task,
         })
@@ -277,6 +309,12 @@ impl DaemonClient {
     /// Returns `None` if the event stream was already taken.
     pub fn take_events(&mut self) -> Option<DaemonEventStream> {
         self.events.take()
+    }
+
+    /// The level this connection's daemon says it is on, kept up to date.
+    #[must_use]
+    pub fn approval_level_in_force(&self) -> ApprovalLevelInForce {
+        self.level.clone()
     }
 
     /// Returns the total number of server-pushed events dropped due to a full client event queue.
@@ -1176,6 +1214,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::DaemonSettings(_)
         | DaemonMessage::ApprovalLevelSet(_)
         | DaemonMessage::ApprovalDecisions(_) => None,
+        DaemonMessage::ApprovalLevelChanged(level) => {
+            Some(DaemonEvent::ApprovalLevelChanged(level))
+        }
     }
 }
 
@@ -1222,6 +1263,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::FindResult { .. } => "FindResult",
         DaemonMessage::DaemonSettings(_) => "DaemonSettings",
         DaemonMessage::ApprovalLevelSet(_) => "ApprovalLevelSet",
+        DaemonMessage::ApprovalLevelChanged(_) => "ApprovalLevelChanged",
         DaemonMessage::ApprovalDecisions(_) => "ApprovalDecisions",
     };
     DaemonError::UnexpectedReply { expected, actual }

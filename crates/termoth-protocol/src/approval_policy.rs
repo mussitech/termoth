@@ -36,7 +36,7 @@ impl ApprovalLevel {
                 "Reading goes through, another agent may approve other normal requests, and anything risky or unclear waits for you."
             }
             Self::Full => {
-                "Every request is approved at once, except a question an agent asks you and a request from a hook too old to name its tool."
+                "Every request is approved at once, except a question an agent asks you and a request that does not say which tool it is for."
             }
         }
     }

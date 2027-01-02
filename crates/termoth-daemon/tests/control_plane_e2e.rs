@@ -18,11 +18,11 @@ use termoth_hook::{
     execute_hook_bytes, pane_of_daemon,
 };
 use termoth_protocol::{
-    ApprovalDecider, ApprovalDecision, ApprovalId, ApprovalLevel, ApprovalOutcome, ApprovalRequest,
-    ApprovalRiskLevel, ClientMessage, DaemonMessage, Envelope, FRAME_HEADER_LEN, HookEventCursor,
-    HookEventNotice, HookHistoryQuery, MthopPeerStatus, PackStatus, PaneId, PendingAskPriority,
-    PendingAskSource, PendingAskSummary, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize,
-    TimelineActor, encode_frame,
+    APPROVAL_POLICY_MIN_MINOR, ApprovalDecider, ApprovalDecision, ApprovalId, ApprovalLevel,
+    ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel, ClientMessage, DaemonMessage, Envelope,
+    FRAME_HEADER_LEN, HookEventCursor, HookEventNotice, HookHistoryQuery, MthopPeerStatus,
+    PackStatus, PaneId, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineActor, encode_frame,
 };
 #[cfg(unix)]
 use termoth_protocol::{KeyModifiers, MouseButton, MouseInput, MousePosition};
@@ -2442,6 +2442,28 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
     let refusal = third.await?;
     assert!(refusal.contains("Denied in Termoth by:"), "{refusal}");
 
+    // An app of before the levels answers the same way, and is not called a command line.
+    let fourth = ask("rm old.txt");
+    let req = loop {
+        let req = wait_for_approval_request(&mut events, Duration::from_secs(10)).await?;
+        if req.redacted_command.contains("old.txt") {
+            break req;
+        }
+    };
+    let mut old = connect_endpoint(&endpoint).await?;
+    let message = ClientMessage::ResolveApproval {
+        approval_id: req.approval_id,
+        expected_payload_sha256: req.payload_sha256,
+        decision: ApprovalDecision::Deny,
+    };
+    let lane = message.default_lane();
+    let mut envelope = Envelope::new(1, message);
+    envelope.proto_minor = APPROVAL_POLICY_MIN_MINOR - 1;
+    write_framed(&mut old, lane, &envelope).await?;
+    read_reply_for_req(&mut old, 1, Duration::from_secs(10)).await?;
+    let refusal = fourth.await?;
+    assert!(refusal.contains("could not identify"), "{refusal}");
+
     // Antigravity names its tool inside `toolCall`.
     assert!(client.set_approval_level(ApprovalLevel::Full).await?);
     let agy = run(
@@ -2458,5 +2480,30 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
     );
     let agy = tokio::time::timeout(Duration::from_secs(10), agy).await??;
     assert!(agy.contains("allow"), "{agy}");
+
+    // Every client is told the level, also one that never sets it.
+    let (late, mut late_events) = connect_observer(&endpoint).await?;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), late_events.recv()).await?;
+        if let Some(DaemonEvent::ApprovalLevelChanged(level)) = event {
+            assert_eq!(level, ApprovalLevel::Full);
+            break;
+        }
+    }
+    assert_eq!(
+        late.approval_level_in_force().get(),
+        Some(ApprovalLevel::Full)
+    );
+    assert!(client.set_approval_level(ApprovalLevel::AskMe).await?);
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), late_events.recv()).await?;
+        if let Some(DaemonEvent::ApprovalLevelChanged(ApprovalLevel::AskMe)) = event {
+            break;
+        }
+    }
+    assert_eq!(
+        late.approval_level_in_force().get(),
+        Some(ApprovalLevel::AskMe)
+    );
     Ok(())
 }

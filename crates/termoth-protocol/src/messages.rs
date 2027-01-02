@@ -1720,6 +1720,9 @@ pub enum DaemonMessage {
     ApprovalLevelSet(ApprovalLevel),
     /// Reply to [`crate::ApprovalPolicyRequest::ListDecisions`], newest first.
     ApprovalDecisions(Vec<ApprovalDecisionRecord>),
+    /// Unsolicited: the level in force, once a connection of at least
+    /// [`crate::APPROVAL_POLICY_MIN_MINOR`] sends its first request, and again on each change.
+    ApprovalLevelChanged(ApprovalLevel),
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1899,6 +1902,9 @@ impl fmt::Debug for DaemonMessage {
             Self::ApprovalLevelSet(level) => {
                 f.debug_tuple("ApprovalLevelSet").field(level).finish()
             }
+            Self::ApprovalLevelChanged(level) => {
+                f.debug_tuple("ApprovalLevelChanged").field(level).finish()
+            }
             Self::ApprovalDecisions(decisions) => f
                 .debug_struct("ApprovalDecisions")
                 .field("len", &decisions.len())
@@ -1968,6 +1974,7 @@ impl DaemonMessage {
             | Self::AppPresence { .. }
             | Self::DaemonSettings(_)
             | Self::ApprovalLevelSet(_)
+            | Self::ApprovalLevelChanged(_)
             | Self::ApprovalDecisions(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }

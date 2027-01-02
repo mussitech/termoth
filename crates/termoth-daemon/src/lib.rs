@@ -65,8 +65,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use termoth_protocol::{
-    ApprovalId, ApprovalOutcome, ApprovalRequest, HookEventNotice, PaneId, PaneStatusUpdate,
-    PaneSummary, ProtocolError,
+    ApprovalId, ApprovalLevel, ApprovalOutcome, ApprovalRequest, HookEventNotice, PaneId,
+    PaneStatusUpdate, PaneSummary, ProtocolError,
 };
 use termoth_pty::{DEFAULT_GRACE_PERIOD_MS, PtyError};
 use termoth_redact::RedactError;
@@ -79,7 +79,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 
-pub use client::{DaemonClient, DaemonEventStream, DaemonIdentity};
+pub use client::{ApprovalLevelInForce, DaemonClient, DaemonEventStream, DaemonIdentity};
 pub use control_plane::{
     DEFAULT_APPROVAL_TIMEOUT_MS, MAX_BROKER_APPROVAL_TIMEOUT_MS, MIN_APPROVAL_TIMEOUT_MS,
     sanitize_ipc_error_message,
@@ -421,6 +421,7 @@ pub enum DaemonEvent {
         pane_id: PaneId,
         key_mode: KeyModeState,
     },
+    ApprovalLevelChanged(ApprovalLevel),
     PaneStatusUpdate(PaneStatusUpdate),
     PaneClosed {
         pane_id: PaneId,
@@ -452,6 +453,9 @@ impl fmt::Debug for DaemonEvent {
                 .field("pane_id", pane_id)
                 .field("key_mode", key_mode)
                 .finish(),
+            Self::ApprovalLevelChanged(level) => {
+                f.debug_tuple("ApprovalLevelChanged").field(level).finish()
+            }
             Self::PaneStatusUpdate(update) => f
                 .debug_struct("PaneStatusUpdate")
                 .field("pane_id", &update.pane_id)
