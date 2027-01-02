@@ -81,7 +81,7 @@ use termoth_vt_sys::{
     GhosttyPointValue, GhosttyRenderState, GhosttyRenderStateColors, GhosttyRenderStateCursor,
     GhosttyRenderStateDirty, GhosttyRenderStateImageIterator, GhosttyRenderStateRowCells,
     GhosttyRenderStateRowId, GhosttyRenderStateRowIterator, GhosttyRow, GhosttyRowSemanticPrompt,
-    GhosttySizedStruct, GhosttyStyle, GhosttyStyleColor, GhosttyTerminal,
+    GhosttySelection, GhosttySizedStruct, GhosttyStyle, GhosttyStyleColor, GhosttyTerminal,
     GhosttyTerminalCompressionMode, GhosttyTerminalCompressionResult, GhosttyTerminalMemoryUsage,
     GhosttyTerminalModeConfig, GhosttyTerminalScreen, GhosttyTerminalScrollViewport,
     GhosttyTerminalScrollViewportValue, GhosttyTerminalScrollbar, GhosttyTerminalWriteStop,
@@ -1053,17 +1053,13 @@ impl GhosttyPane {
     /// The history and the screen as text, wrapped lines joined: at most the newest `max_bytes`,
     /// and whether older text was left out.
     pub fn all_text(&mut self, max_bytes: usize) -> Result<(String, bool), VtError> {
-        let mut text = self.format(&FormatOpts {
-            unwrap: true,
-            trim: true,
-            ..FormatOpts::default()
-        })?;
+        let (mut text, cut_rows) = self.newest_text(max_bytes)?;
         let Some(excess) = text
             .len()
             .checked_sub(max_bytes)
             .filter(|excess| *excess > 0)
         else {
-            return Ok((text, false));
+            return Ok((text, cut_rows));
         };
         let mut from = (excess..text.len())
             .find(|at| text.is_char_boundary(*at))
@@ -1073,6 +1069,169 @@ impl GhosttyPane {
             from += line + 1;
         }
         Ok((text.split_off(from), true))
+    }
+
+    /// The text of the newest rows that hold `max_bytes` or more, or of them all, and whether
+    /// rows were left out. Only those are formatted, however long the history is.
+    fn newest_text(&mut self, max_bytes: usize) -> Result<(String, bool), VtError> {
+        let opts = FormatOpts {
+            unwrap: true,
+            trim: true,
+            ..FormatOpts::default()
+        };
+        let total = self.scroll_position()?.total_rows.max(1);
+        let cols = self.grid_size.cols.max(1);
+        // Rows known to be too few, and too many to format.
+        let (mut few, mut many) = (0u32, None::<u32>);
+        let mut rows = u32::try_from(max_bytes / usize::from(cols))
+            .unwrap_or(u32::MAX)
+            .clamp(1, total);
+        loop {
+            let newest = if rows < total {
+                Some(self.newest_rows(total, rows)?)
+            } else {
+                None
+            };
+            match self.format_selected(&opts, newest.as_ref()) {
+                // More than `max_bytes`, so that the cut drops the row the first one continues.
+                Ok(text) if rows == total || text.len() > max_bytes => {
+                    return Ok((text, rows < total));
+                }
+                Ok(text) => {
+                    if many.is_some_and(|many| many - rows <= 1) {
+                        return Ok((text, true));
+                    }
+                    few = rows;
+                }
+                Err(VtError::LimitExceeded { .. }) if rows - few > 1 => many = Some(rows),
+                Err(err) => return Err(err),
+            }
+            rows = match many {
+                Some(many) => few + (many - few) / 2,
+                None => rows.saturating_mul(2).min(total),
+            };
+        }
+    }
+
+    /// The last `rows` of the `total` screen rows, as a selection.
+    fn newest_rows(&self, total: u32, rows: u32) -> Result<GhosttySelection, VtError> {
+        let at = |x: u16, y: u32| {
+            let point = GhosttyPoint {
+                tag: GHOSTTY_POINT_TAG_SCREEN,
+                value: GhosttyPointValue {
+                    coordinate: GhosttyPointCoordinate { x, y },
+                },
+            };
+            let mut grid_ref = GhosttyGridRef::default();
+            // SAFETY: `self.terminal.0` is live and `grid_ref` is a sized output.
+            let res =
+                unsafe { ghostty_terminal_grid_ref(self.terminal.0, point, &raw mut grid_ref) };
+            check_result(res, "terminal_grid_ref").map(|()| grid_ref)
+        };
+        Ok(GhosttySelection {
+            start: at(0, total - rows)?,
+            end: at(self.grid_size.cols.saturating_sub(1), total - 1)?,
+            rectangle: false,
+        })
+    }
+
+    /// Formats the selection, or with none the whole screen and its history.
+    fn format_selected(
+        &mut self,
+        opts: &FormatOpts,
+        selection: Option<&GhosttySelection>,
+    ) -> Result<String, VtError> {
+        let emit: GhosttyFormatterFormat = match opts.format {
+            FormatKind::Plain => GHOSTTY_FORMATTER_FORMAT_PLAIN,
+            FormatKind::Vt => GHOSTTY_FORMATTER_FORMAT_VT,
+            FormatKind::Html => GHOSTTY_FORMATTER_FORMAT_HTML,
+        };
+        let unwrap = opts.unwrap;
+        let trim = opts.trim;
+        let extras: GhosttyFormatterExtras = opts.extras;
+
+        // SAFETY: `self.formatter.0` is live; each option pointer matches `GhosttyFormatterOption`.
+        unsafe {
+            check_result(
+                ghostty_formatter_set(
+                    self.formatter.0,
+                    GHOSTTY_FORMATTER_OPT_SELECTION,
+                    selection.map_or(ptr::null(), |selection| {
+                        ptr::from_ref(selection).cast::<c_void>()
+                    }),
+                ),
+                "formatter_set(SELECTION)",
+            )?;
+            check_result(
+                ghostty_formatter_set(
+                    self.formatter.0,
+                    GHOSTTY_FORMATTER_OPT_EMIT,
+                    (&raw const emit).cast::<c_void>(),
+                ),
+                "formatter_set(EMIT)",
+            )?;
+            check_result(
+                ghostty_formatter_set(
+                    self.formatter.0,
+                    GHOSTTY_FORMATTER_OPT_UNWRAP,
+                    (&raw const unwrap).cast::<c_void>(),
+                ),
+                "formatter_set(UNWRAP)",
+            )?;
+            check_result(
+                ghostty_formatter_set(
+                    self.formatter.0,
+                    GHOSTTY_FORMATTER_OPT_TRIM,
+                    (&raw const trim).cast::<c_void>(),
+                ),
+                "formatter_set(TRIM)",
+            )?;
+            check_result(
+                ghostty_formatter_set(
+                    self.formatter.0,
+                    GHOSTTY_FORMATTER_OPT_EXTRAS,
+                    (&raw const extras).cast::<c_void>(),
+                ),
+                "formatter_set(EXTRAS)",
+            )?;
+        }
+
+        let mut needed: usize = 0;
+        // SAFETY: NULL buffer with 0 length queries required output size.
+        let size_res = unsafe {
+            ghostty_formatter_format_buf(self.formatter.0, ptr::null_mut(), 0, &raw mut needed)
+        };
+        if size_res == GHOSTTY_SUCCESS && needed == 0 {
+            return Ok(String::new());
+        }
+        if size_res != GHOSTTY_OUT_OF_SPACE {
+            check_result(size_res, "formatter_format_buf(size)")?;
+        }
+        if needed > self.config.format_max_bytes {
+            return Err(VtError::LimitExceeded {
+                context: "formatter_format_buf",
+            });
+        }
+
+        let mut buf = vec![0u8; needed];
+        let mut written: usize = 0;
+        // SAFETY: `buf` has exact writable capacity `needed`.
+        check_result(
+            unsafe {
+                ghostty_formatter_format_buf(
+                    self.formatter.0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &raw mut written,
+                )
+            },
+            "formatter_format_buf",
+        )?;
+        buf.truncate(written.min(buf.len()));
+        String::from_utf8(buf).map_err(|source| VtError::Utf8 {
+            context: "formatter_format_buf",
+            source,
+        })
     }
 
     fn query_u16_data(
@@ -1518,95 +1677,7 @@ impl VtEngine for GhosttyPane {
     }
 
     fn format(&mut self, opts: &FormatOpts) -> Result<String, VtError> {
-        let emit: GhosttyFormatterFormat = match opts.format {
-            FormatKind::Plain => GHOSTTY_FORMATTER_FORMAT_PLAIN,
-            FormatKind::Vt => GHOSTTY_FORMATTER_FORMAT_VT,
-            FormatKind::Html => GHOSTTY_FORMATTER_FORMAT_HTML,
-        };
-        let unwrap = opts.unwrap;
-        let trim = opts.trim;
-        let extras: GhosttyFormatterExtras = opts.extras;
-
-        // SAFETY: `self.formatter.0` is live; each option pointer matches `GhosttyFormatterOption`.
-        unsafe {
-            check_result(
-                ghostty_formatter_set(
-                    self.formatter.0,
-                    GHOSTTY_FORMATTER_OPT_SELECTION,
-                    ptr::null(),
-                ),
-                "formatter_set(SELECTION=NULL)",
-            )?;
-            check_result(
-                ghostty_formatter_set(
-                    self.formatter.0,
-                    GHOSTTY_FORMATTER_OPT_EMIT,
-                    (&raw const emit).cast::<c_void>(),
-                ),
-                "formatter_set(EMIT)",
-            )?;
-            check_result(
-                ghostty_formatter_set(
-                    self.formatter.0,
-                    GHOSTTY_FORMATTER_OPT_UNWRAP,
-                    (&raw const unwrap).cast::<c_void>(),
-                ),
-                "formatter_set(UNWRAP)",
-            )?;
-            check_result(
-                ghostty_formatter_set(
-                    self.formatter.0,
-                    GHOSTTY_FORMATTER_OPT_TRIM,
-                    (&raw const trim).cast::<c_void>(),
-                ),
-                "formatter_set(TRIM)",
-            )?;
-            check_result(
-                ghostty_formatter_set(
-                    self.formatter.0,
-                    GHOSTTY_FORMATTER_OPT_EXTRAS,
-                    (&raw const extras).cast::<c_void>(),
-                ),
-                "formatter_set(EXTRAS)",
-            )?;
-        }
-
-        let mut needed: usize = 0;
-        // SAFETY: NULL buffer with 0 length queries required output size.
-        let size_res = unsafe {
-            ghostty_formatter_format_buf(self.formatter.0, ptr::null_mut(), 0, &raw mut needed)
-        };
-        if size_res == GHOSTTY_SUCCESS && needed == 0 {
-            return Ok(String::new());
-        }
-        if size_res != GHOSTTY_OUT_OF_SPACE {
-            check_result(size_res, "formatter_format_buf(size)")?;
-        }
-        if needed > self.config.format_max_bytes {
-            return Err(VtError::LimitExceeded {
-                context: "formatter_format_buf",
-            });
-        }
-
-        let mut buf = vec![0u8; needed];
-        let mut written: usize = 0;
-        // SAFETY: `buf` has exact writable capacity `needed`.
-        check_result(
-            unsafe {
-                ghostty_formatter_format_buf(
-                    self.formatter.0,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &raw mut written,
-                )
-            },
-            "formatter_format_buf",
-        )?;
-        buf.truncate(written.min(buf.len()));
-        String::from_utf8(buf).map_err(|source| VtError::Utf8 {
-            context: "formatter_format_buf",
-            source,
-        })
+        self.format_selected(opts, None)
     }
 
     fn semantic_zones(&self) -> &[SemanticZone] {

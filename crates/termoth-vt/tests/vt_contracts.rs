@@ -870,3 +870,24 @@ fn clear_keeps_the_cursor_line_and_leaves_a_full_screen_program_alone() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn all_text_over_its_limit_is_the_newest_whole_lines_of_all_of_it() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+    // Each line wraps among multi-byte characters and spaces.
+    let filler = "\u{e9} \u{65e5}  ".repeat(25);
+    for line in 0..400 {
+        pane.feed(format!("{line:04} {filler}end\r\n").as_bytes())?;
+    }
+
+    let (all, cut) = pane.all_text(usize::MAX)?;
+    assert!(!cut);
+    assert!(all.starts_with("0000 "));
+
+    let (newest, cut) = pane.all_text(3000)?;
+    assert!(cut);
+    assert!(newest.len() <= 3000 && newest.len() > 2000);
+    assert!(all.ends_with(&newest));
+    assert!(newest.starts_with(|first: char| first.is_ascii_digit()));
+    Ok(())
+}
