@@ -327,7 +327,8 @@ fn is_harmless_assignment(input: &str, value_start: usize, value: &str) -> bool 
             .unwrap_or(value)
             .strip_prefix("tokenizer.");
         SPECIAL_TOKENS.contains(&value) || referenced.is_some_and(|r| TOKENIZER_NAMES.contains(&r))
-    } else if is_one_of(TOKEN_LIMIT_NAMES) {
+    } else if TOKEN_LIMIT_NAMES.contains(&name.as_str()) {
+        // No prefix: `SMS_MAX_TOKEN` or the like may well be a code.
         value.len() <= 7 && value.bytes().all(|b| b.is_ascii_digit())
     } else {
         is_one_of(PASSWORD_SWITCH_NAMES)
@@ -2231,6 +2232,7 @@ mod tests {
             "pad_token=fakefakefake",
             "pad_token=<fakefakefake>",
             "max_token=fake1234",
+            "SMS_MAX_TOKEN=482913",
             "PASSWORD=true",
             "MONGO_PASSWORD=false",
             "ALLOW_EMPTY_PASSWORD=fakefakefake",
