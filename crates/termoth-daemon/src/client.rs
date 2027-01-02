@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use termoth_protocol::{
-    AGENT_REPORTS_MIN_MINOR, AgentReport, ApprovalDecision, ApprovalId, ClientMessage,
-    DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
-    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome, FindStep,
-    HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory, HookHistoryQuery,
-    LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR,
-    MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR,
-    MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState,
-    MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
+    AGENT_REPORTS_MIN_MINOR, APP_PRESENCE_MIN_MINOR, AgentReport, AppPresence, ApprovalDecision,
+    ApprovalId, ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage,
+    DaemonSettings, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FindOutcome,
+    FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory,
+    HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
+    MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
+    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput,
+    MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR,
     PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary, PaneWait,
@@ -560,6 +560,21 @@ impl DaemonClient {
         }
     }
 
+    /// Says something about this app. `None` from a daemon too old to count apps; else the
+    /// other apps connected now and whether it shuts down.
+    pub async fn app_presence(&self, ask: AppPresence) -> Result<Option<(u32, bool)>, DaemonError> {
+        if self.daemon_minor().await? < APP_PRESENCE_MIN_MINOR {
+            return Ok(None);
+        }
+        match self.request(ClientMessage::AppPresence(ask)).await? {
+            DaemonMessage::AppPresence {
+                others,
+                shutting_down,
+            } => Ok(Some((others, shutting_down))),
+            other => Err(unexpected_reply("AppPresence", &other)),
+        }
+    }
+
     /// What each pane's program says it is doing, and since when each pane that waits has.
     /// `None` from a daemon too old to say either, no waits from one too old to say those.
     pub async fn agent_states(
@@ -1085,6 +1100,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::PaneTags { .. }
         | DaemonMessage::AgentReports { .. }
         | DaemonMessage::AgentStates { .. }
+        | DaemonMessage::AppPresence { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
         | DaemonMessage::DaemonSettings(_) => None,
@@ -1109,6 +1125,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::Ack => "Ack",
         DaemonMessage::KeyModeChanged { .. } => "KeyModeChanged",
         DaemonMessage::ShutdownAck => "ShutdownAck",
+        DaemonMessage::AppPresence { .. } => "AppPresence",
         DaemonMessage::ApprovalSubmissionOutcome { .. } => "ApprovalSubmissionOutcome",
         DaemonMessage::PendingAsksList { .. } => "PendingAsksList",
         DaemonMessage::MthopPeersList { .. } => "MthopPeersList",

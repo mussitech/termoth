@@ -19,6 +19,7 @@
 //!   blocks, OSC 9/777 notifications, and hook notices pass through `termoth-redact` before
 //!   persistence or broadcast.
 
+mod apps;
 mod client;
 mod control_plane;
 mod cwd_probe;

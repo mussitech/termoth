@@ -10,15 +10,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::tokio::prelude::*;
 use termoth_protocol::{
-    AgentReport, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail, KeyEvent,
-    MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
+    AgentReport, AppPresence, ClientMessage, ClientRequest, DaemonMessage, FindOutcome, HookDetail,
+    KeyEvent, MAX_FIND_QUERY_BYTES, MAX_MTHOP_PEERS, MthopResumeOutcome, MthopResumeRefusal,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PaneId, PanePidInfo, PaneStatus, PaneWait, SpawnPaneRequest,
 };
 use termoth_redact::Redactor;
 use termoth_timeline::MAX_PENDING_APPROVALS;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::apps::Apps;
 use crate::control_plane::{
     ControlPlane, MthopWatcherHandle, refused_at_shutdown, sanitize_ipc_error_message,
 };
@@ -87,6 +88,7 @@ struct DaemonState {
     mthop_quota: MthopQuotaReader,
     mthop_dismisser: Arc<MthopDismisser>,
     connection_slots: Arc<Semaphore>,
+    apps: Apps,
     next_pane_id: AtomicU64,
     instance_id: u64,
     next_client_id: AtomicU64,
@@ -405,6 +407,7 @@ impl DaemonServer {
             mthop_quota,
             mthop_dismisser,
             connection_slots,
+            apps: Apps::default(),
             next_pane_id: AtomicU64::new(1),
             next_client_id: AtomicU64::new(1),
             instance_id,
@@ -745,6 +748,22 @@ async fn handle_connection(
                         shutdown_requested_by_client = true;
                         break;
                     }
+                    ClientMessage::AppPresence(ask) => {
+                        let (others, shutting_down) = state.apps.answer(client_id, ask);
+                        let reply = DaemonMessage::AppPresence {
+                            others,
+                            shutting_down,
+                        };
+                        let sent = outbound.send_reply(req_id, reply).await;
+                        // As for `Shutdown`: the reply is written before the daemon drains.
+                        if shutting_down && ask == AppPresence::ShutdownIfLast {
+                            shutdown_requested_by_client = true;
+                            break;
+                        }
+                        if !matches!(sent, Ok(OutboundStatus::Sent)) {
+                            break;
+                        }
+                    }
                     ClientMessage::SubmitApproval(mut request) => {
                         // Zero stays, to be refused as invalid.
                         request.pane_id = request
@@ -949,6 +968,8 @@ async fn handle_connection(
         }
     }
 
+    state.apps.leave(client_id);
+
     // On client disconnect (as opposed to graceful daemon shutdown where `refuse_all_pending`
     // has already refused approvals), signal in-flight `SubmitApproval` tasks to expire
     // cleanly and commit `TimedOut` to SQLite before tearing down the connection.
@@ -1103,6 +1124,7 @@ async fn dispatch_client_message(
             {
                 Ok(()) => {
                     panes.attached.insert(pane_id);
+                    state.apps.join(client_id);
                     // `PaneActor::handle_attach` already enqueued `PaneAttached` onto `outbound`
                     // strictly ahead of any subsequent `RenderDelta`.
                     DispatchOutcome::Handled
@@ -1420,7 +1442,7 @@ async fn dispatch_client_message(
         ClientMessage::GetDaemonSettings => {
             DispatchOutcome::Reply(DaemonMessage::DaemonSettings(state.settings.get()))
         }
-        ClientMessage::Shutdown => DispatchOutcome::Handled,
+        ClientMessage::Shutdown | ClientMessage::AppPresence(_) => DispatchOutcome::Handled,
     }
 }
 
