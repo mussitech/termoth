@@ -18,6 +18,7 @@ use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
+use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
@@ -267,6 +268,13 @@ pub struct PersistedUiState {
         skip_serializing_if = "Option::is_none"
     )]
     pub reduced_motion: Option<MotionChoice>,
+    /// When closing and quitting ask, as the person chose it; absent until they do.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ask_before_closing: Option<AskBeforeClosing>,
     /// The terminal's font and text size, as the person chose them.
     #[serde(flatten)]
     pub terminal_font: TerminalFontChoice,
@@ -321,6 +329,7 @@ impl Default for PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            ask_before_closing: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
         }
@@ -406,6 +415,7 @@ impl PersistedUiState {
             panels: PanelWidths::default(),
             forget_age: ForgetAge::default(),
             reduced_motion: None,
+            ask_before_closing: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
         }
@@ -416,6 +426,7 @@ impl PersistedUiState {
         self.panels = other.panels;
         self.forget_age = other.forget_age;
         self.reduced_motion = other.reduced_motion;
+        self.ask_before_closing = other.ask_before_closing;
         self.terminal_font.clone_from(&other.terminal_font);
         self.new_terminals.clone_from(&other.new_terminals);
     }
@@ -551,10 +562,11 @@ pub enum Choice {
     FontFamily,
     TerminalShell,
     StartFolder,
+    AskBeforeClosing,
 }
 
 impl Choice {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::SidebarWidth,
         Self::AgentRosterWidth,
         Self::ForgetAge,
@@ -563,6 +575,7 @@ impl Choice {
         Self::FontFamily,
         Self::TerminalShell,
         Self::StartFolder,
+        Self::AskBeforeClosing,
     ];
 
     /// Its field in the layout file.
@@ -576,6 +589,7 @@ impl Choice {
             Self::FontFamily => "font_family",
             Self::TerminalShell => "terminal_shell",
             Self::StartFolder => "start_folder",
+            Self::AskBeforeClosing => "ask_before_closing",
         }
     }
 

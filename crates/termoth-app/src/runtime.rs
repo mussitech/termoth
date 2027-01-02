@@ -1,8 +1,10 @@
 mod dismiss;
 mod find;
+mod presence;
 
 pub use dismiss::{DismissRun, DismissStop, DismissSupportAnswer};
 pub use find::{FindReply, FindRequest};
+pub use presence::Apps;
 
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -3928,6 +3930,8 @@ struct Session {
 struct ConnectFailure {
     message: String,
     retry: bool,
+    /// The daemon is shutting down because its last app quit.
+    leaving: bool,
 }
 
 impl ConnectFailure {
@@ -3943,15 +3947,25 @@ impl ConnectFailure {
                         | DaemonError::DatabaseInUse(_)
                         | DaemonError::Disconnected
                 ),
+            leaving: false,
         }
     }
 }
 
 async fn start_session(rt: &TokioHandle) -> Result<Session, ConnectFailure> {
-    let connected = connect_or_start_daemon(rt)
-        .await
-        .map_err(|err| ConnectFailure::from_error(&err))?;
-    open_session(connected).await
+    let deadline = tokio::time::Instant::now() + OWNER_WAIT_TIMEOUT;
+    loop {
+        let connected = connect_or_start_daemon(rt)
+            .await
+            .map_err(|err| ConnectFailure::from_error(&err))?;
+        match open_session(connected).await {
+            // The app before this one is still ending its daemon: start a new one after it.
+            Err(failure) if failure.leaving && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(OWNER_RETRY_DELAY).await;
+            }
+            opened => return opened,
+        }
+    }
 }
 
 /// Looks for a daemon until one answers. Never starts one.
@@ -4010,6 +4024,13 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
     } = connected;
     let event_stream = client.take_events();
     let client = Arc::new(client);
+    if presence::join(&client).await {
+        return Err(ConnectFailure {
+            message: DAEMON_STATE_UNREADABLE.to_owned(),
+            retry: true,
+            leaving: true,
+        });
+    }
     match read_daemon_state(&client).await {
         Ok((identity, daemon, (existing_panes, pane_tags))) => Ok(Session {
             client,
@@ -4031,6 +4052,7 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
             Err(ConnectFailure {
                 message: DAEMON_STATE_UNREADABLE.to_owned(),
                 retry: true,
+                leaving: false,
             })
         }
     }

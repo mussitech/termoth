@@ -1,6 +1,6 @@
 # Termoth
 
-Termoth is a terminal app written in Rust, with a GPUI desktop window and `libghostty-vt` for terminal emulation. A background daemon (`termothd`) owns the shells, so they can outlive the window. It is pre-1.0, Apache-2.0 and has no telemetry. The app asks GitHub for the latest release, without any identifier, shortly after launch and every 6 hours; GitHub sees your IP address, as with any request; `Check for updates` in Settings turns that off.
+Termoth is a terminal app written in Rust, with a GPUI desktop window and `libghostty-vt` for terminal emulation. A background daemon (`termothd`) owns the shells, apart from the window. It is pre-1.0, Apache-2.0 and has no telemetry. The app asks GitHub for the latest release, without any identifier, shortly after launch and every 6 hours; GitHub sees your IP address, as with any request; `Check for updates` in Settings turns that off.
 
 There are **no published downloads yet**: you build it from source.
 
@@ -14,7 +14,9 @@ On Windows, Termoth cannot resume or forget [mthop](https://www.npmjs.com/packag
 - **Scroll history.** The wheel, the trackpad and `Shift+PageUp`, `PageDown`, `Home` or `End` move through a terminal's past output. The daemon holds the history in memory, up to 32 MiB per terminal. In a full-screen program the wheel sends arrow keys instead.
 - **Links.** Hold `⌘` (macOS) or `Ctrl` (Linux, Windows) and click an `http`, `https` or `mailto` link to open it. Hovering shows where it leads.
 - **Mouse in programs.** A program that asks for the mouse gets clicks, drags, motion and the wheel. Hold `Shift` to select text instead; outside a full-screen program, `Shift` and the wheel scroll the history.
-- **Persistent terminals.** Quitting the app or closing its window leaves `termothd` and its shells running, and the app reconnects on the next start. This needs `termothd` next to the app binary (or already running).
+- **Closing ends it.** Quitting the app or closing its window ends every terminal, what runs in it and `termothd`. Closing a pane, a tab or a workspace, restarting a shell and quitting first ask when something is running or an approval is waiting; a held approval is denied. Your workspaces, tabs and agent sessions come back at the next start, with new shells. Command line, hook and daemon requests are never asked.
+  - Terminals outlive the app only when nobody quit it: after a crash or a kill, while it restarts itself for an update, when the system ends your session, or with the Dock's **Quit** on macOS. The next start reconnects to them. This needs `termothd` next to the app binary (or already running).
+  - Another app connected to the same daemon keeps its terminals, and a daemon from an older version is left running. A terminal opened with `termoth ctl spawn` while no app is open stays until something ends it.
   - A daemon that is already running does not pick up a rebuild. To load the new build, run `termoth ctl shutdown`, which closes every terminal, and start the app again. On Windows, close the app and shut the daemon down before you rebuild, because running programs cannot be replaced.
   - On macOS and Linux the app starts the daemon in its own process group, so `Ctrl+C` in, or closing, the shell that launched the app does not stop it. On Windows it starts the daemon without a console window; no automated test there covers the daemon surviving the shell that launched the app. A daemon you run yourself in a terminal stops with that terminal.
   - If no daemon is running and the app cannot start one, it runs one inside its own process, and those terminals end with the app. If connecting fails for another reason, such as unsafe permissions on the socket, the app reports an error instead.
