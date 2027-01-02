@@ -887,17 +887,43 @@ pub(crate) mod linux_writer {
 pub(crate) mod win {
     use std::fmt;
     use std::io;
-    use std::os::windows::io::RawHandle;
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle, RawHandle};
     use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
     fn is_valid_handle(handle: HANDLE) -> bool {
         !handle.is_null() && handle != INVALID_HANDLE_VALUE
+    }
+
+    /// Own handle of a process, to wait for its end without holding its `portable_pty::Child`.
+    #[derive(Debug)]
+    pub(crate) struct ProcessExit(OwnedHandle);
+
+    impl ProcessExit {
+        /// Duplicates the handle of `child`.
+        pub(crate) fn of(child: &dyn portable_pty::Child) -> io::Result<Self> {
+            let handle = child
+                .as_raw_handle()
+                .filter(|handle| is_valid_handle(*handle))
+                .ok_or_else(|| io::Error::other("child has no process handle"))?;
+            // SAFETY: `handle` is valid and owned by `child`, which is borrowed past this use.
+            let handle = unsafe { BorrowedHandle::borrow_raw(handle) };
+            handle.try_clone_to_owned().map(Self)
+        }
+
+        /// Blocks until the process ends. `false` if that cannot be told.
+        pub(crate) fn wait(&self) -> bool {
+            // SAFETY: the handle is owned by `self`, so it stays open during the wait.
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) == WAIT_OBJECT_0 }
+        }
     }
 
     /// Owned Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so

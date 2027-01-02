@@ -11,6 +11,7 @@ mod allocator;
 mod capabilities;
 mod effects;
 mod error;
+mod find;
 mod key_encoder;
 mod kitty;
 mod mouse_encoder;
@@ -21,6 +22,7 @@ mod types;
 pub use capabilities::query_capabilities;
 pub use effects::callback_panic_count;
 pub use error::VtError;
+pub use find::{FindLine, find_fold};
 pub use key_encoder::{
     KeyAction, KeyCode, KeyEncoder, KeyEventInput, KeyMods, OptionAsAlt, kitty_key_flags,
 };
