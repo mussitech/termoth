@@ -16,18 +16,19 @@ pub(crate) fn ask_context(raw_stdin: &[u8]) -> Option<AskContext> {
     }
     let root: Map<String, Value> = serde_json::from_slice(raw_stdin).ok()?;
     let inputs: Vec<&Value> = INPUT_KEYS.iter().filter_map(|key| root.get(*key)).collect();
-    let (tool, input, folder) = match root.get("toolCall") {
+    let (tool, input, folders) = match root.get("toolCall") {
         Some(call) => {
             if !inputs.is_empty() {
                 return None;
             }
-            // With more than one workspace, which one the ask belongs to is not known.
-            let folder = match root.get("workspacePaths")?.as_array()?.as_slice() {
-                [folder] => folder,
-                _ => return None,
-            };
+            let folders = root
+                .get("workspacePaths")?
+                .as_array()?
+                .iter()
+                .map(path_text)
+                .collect::<Option<Vec<_>>>()?;
             let call = call.as_object()?;
-            (call.get("name"), call.get("args"), path_text(folder)?)
+            (call.get("name"), call.get("args"), folders)
         }
         None => {
             let input = match inputs.as_slice() {
@@ -35,7 +36,8 @@ pub(crate) fn ask_context(raw_stdin: &[u8]) -> Option<AskContext> {
                 [] => None,
                 _ => return None,
             };
-            (root.get("tool_name"), input, path_text(root.get("cwd")?)?)
+            let cwd = path_text(root.get("cwd")?)?;
+            (root.get("tool_name"), input, vec![cwd])
         }
     };
     let input = input.and_then(Value::as_object);
@@ -49,7 +51,7 @@ pub(crate) fn ask_context(raw_stdin: &[u8]) -> Option<AskContext> {
     }
     if run_in.is_empty()
         && let Some(cwd) = root.get("cwd").and_then(path_text)
-        && cwd != folder
+        && !folders.contains(&cwd)
     {
         run_in.push(cwd);
     }
@@ -59,7 +61,7 @@ pub(crate) fn ask_context(raw_stdin: &[u8]) -> Option<AskContext> {
         .zip(input)
         .and_then(|(tool, input)| file_edit(tool, input));
     Some(AskContext {
-        folder: Some(folder),
+        folders,
         run_in,
         edit,
     })
@@ -73,10 +75,28 @@ fn path_text(value: &Value) -> Option<String> {
 /// The one file a call of a file tool writes. `None` for another tool, or a field not known to
 /// only shape that write.
 fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
+    // Antigravity's description of one replacement.
+    const REPLACE: &[&str] = &[
+        "StartLine",
+        "EndLine",
+        "AllowMultiple",
+        "Instruction",
+        "Description",
+        "CodeMarkupLanguage",
+        "TargetLintErrorIds",
+        "Complexity",
+        "toolAction",
+        "toolSummary",
+    ];
     let (path, written, also): (&str, &[&str], &[&str]) = match tool {
         "Write" => ("file_path", &["content"], &[]),
         "Edit" => ("file_path", &["new_string", "old_string"], &["replace_all"]),
         "MultiEdit" => ("file_path", &["edits"], &[]),
+        "NotebookEdit" => (
+            "notebook_path",
+            &["new_source"],
+            &["cell_id", "cell_type", "edit_mode"],
+        ),
         "write_file" => (
             "Path",
             &["Content"],
@@ -87,6 +107,26 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
             &["Replacement", "Target"],
             &["toolAction", "toolSummary"],
         ),
+        "write_to_file" => (
+            "TargetFile",
+            &["CodeContent"],
+            &[
+                "Overwrite",
+                "EmptyFile",
+                "Description",
+                "IsArtifact",
+                "ArtifactMetadata",
+                "Complexity",
+                "toolAction",
+                "toolSummary",
+            ],
+        ),
+        "replace_file_content" => (
+            "TargetFile",
+            &["ReplacementContent", "TargetContent"],
+            REPLACE,
+        ),
+        "multi_replace_file_content" => ("TargetFile", &["ReplacementChunks"], REPLACE),
         _ => return None,
     };
     let known = |key: &str| key == path || written.contains(&key) || also.contains(&key);
@@ -97,23 +137,42 @@ fn file_edit(tool: &str, input: &Map<String, Value>) -> Option<FileEdit> {
     // The first of `written` is what ends up in the file.
     let new = input.get(*written.first()?)?;
     let bytes = match new {
-        Value::Array(edits) if tool == "MultiEdit" => edits
-            .iter()
-            .map(|edit| {
-                let edit = edit.as_object()?;
-                let known = ["old_string", "new_string", "replace_all"];
-                if !edit.keys().all(|key| known.contains(&key.as_str())) {
-                    return None;
-                }
-                size(edit.get("new_string")?)
-            })
-            .sum::<Option<usize>>()?,
+        Value::Array(edits) if tool == "MultiEdit" => chunk_bytes(
+            edits,
+            "new_string",
+            &["old_string", "new_string", "replace_all"],
+        )?,
+        Value::Array(chunks) if tool == "multi_replace_file_content" => chunk_bytes(
+            chunks,
+            "ReplacementContent",
+            &[
+                "ReplacementContent",
+                "TargetContent",
+                "StartLine",
+                "EndLine",
+                "AllowMultiple",
+            ],
+        )?,
         _ => size(new)?,
     };
     Some(FileEdit {
         path: path_text(input.get(path)?)?,
         bytes: u64::try_from(bytes).ok()?,
     })
+}
+
+/// The bytes the replacements of one call write, `None` for a field not among `known`.
+fn chunk_bytes(chunks: &[Value], written: &str, known: &[&str]) -> Option<usize> {
+    chunks
+        .iter()
+        .map(|chunk| {
+            let chunk = chunk.as_object()?;
+            if !chunk.keys().all(|key| known.contains(&key.as_str())) {
+                return None;
+            }
+            chunk.get(written)?.as_str().map(str::len)
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -124,12 +183,20 @@ mod tests {
     fn an_edit_is_described_only_when_every_field_is_known() {
         let write = br#"{"cwd":"/repo","tool_name":"Write","tool_input":{"file_path":"a","content":"12345"}}"#;
         let context = ask_context(write).unwrap_or_default();
-        assert_eq!(context.folder.as_deref(), Some("/repo"));
+        assert_eq!(context.folders, ["/repo"]);
         assert_eq!(context.edit.map(|edit| edit.bytes), Some(5));
         let more = br#"{"cwd":"/repo","tool_name":"Write","tool_input":{"file_path":"a","content":"x","mode":"755"}}"#;
         assert_eq!(ask_context(more).and_then(|context| context.edit), None);
         let shell = br#"{"workspacePaths":["/repo"],"toolCall":{"name":"run_command","args":{"CommandLine":"ls","Cwd":"/away"}}}"#;
         let context = ask_context(shell).unwrap_or_default();
         assert_eq!(context.run_in, ["/away"]);
+        // Each workspace is a project folder, and each writer of Antigravity is an edit.
+        let writes = br#"{"workspacePaths":["/a","/b"],"toolCall":{"name":"multi_replace_file_content","args":{"TargetFile":"/b/x","ReplacementChunks":[{"TargetContent":"o","ReplacementContent":"123"}]}}}"#;
+        let context = ask_context(writes).unwrap_or_default();
+        assert_eq!(context.folders, ["/a", "/b"]);
+        assert_eq!(context.edit.map(|edit| edit.bytes), Some(3));
+        let notebook = br#"{"cwd":"/repo","tool_name":"NotebookEdit","tool_input":{"notebook_path":"/repo/n.ipynb","new_source":"12"}}"#;
+        let edit = ask_context(notebook).and_then(|context| context.edit);
+        assert_eq!(edit.map(|edit| edit.bytes), Some(2));
     }
 }

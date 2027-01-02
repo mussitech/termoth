@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use crate::approval_policy::{
-    AskOrigin, Caller, LevelCell, Resolver, authorize, fully_known, is_question, rule_for,
+    AskOrigin, Caller, LevelCell, Resolver, authorize, is_question, judgeable, rule_for,
 };
 use crate::offload::Offload;
 use crate::project;
@@ -1332,8 +1332,7 @@ impl ControlPlane {
         )
         .await;
         let question = is_question(Some(&hook_detail));
-        let judgeable = checked.runs_inside && fully_known(Some(&hook_detail), exact.as_ref())
-            || checked.edits_inside;
+        let judgeable = judgeable(Some(&hook_detail), exact.as_ref(), checked);
         let rule = rule_for(
             level,
             prepared.risk_level(),

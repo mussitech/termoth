@@ -5,6 +5,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::project::Checked;
+
 use termoth_protocol::{
     ApprovalDecider, ApprovalDecision, ApprovalLevel, ApprovalRiskLevel, ExactCommand, HookDetail,
     PaneId,
@@ -47,8 +49,7 @@ pub(crate) struct AskOrigin {
     pub(crate) pane: Option<PaneId>,
     /// Whether it is a question to the person, or may be one.
     pub(crate) question: bool,
-    /// Whether another agent may judge it: the daemon saw all of what would run, or it writes a
-    /// file inside the project folder.
+    /// Whether another agent may judge it: see [`judgeable`].
     pub(crate) judgeable: bool,
 }
 
@@ -78,8 +79,56 @@ impl LevelCell {
 }
 
 /// Whether the daemon saw all of what would run.
-pub(crate) fn fully_known(hook: Option<&HookDetail>, exact: Option<&ExactCommand>) -> bool {
+fn fully_known(hook: Option<&HookDetail>, exact: Option<&ExactCommand>) -> bool {
     hook.is_some_and(|hook| hook.tool.is_some()) && exact.is_some_and(ExactCommand::is_complete)
+}
+
+/// Tools that hand a command to a shell.
+const SHELL_TOOLS: [&str; 8] = [
+    "Bash",
+    "PowerShell",
+    "Monitor",
+    "shell",
+    "local_shell",
+    "shell_command",
+    "exec_command",
+    "run_command",
+];
+/// The agents' own reading tools.
+const READING_TOOLS: [&str; 9] = [
+    "Read",
+    "LS",
+    "Glob",
+    "Grep",
+    "view_file",
+    "read_file",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+];
+/// Claude Code's tools that reach the web or start a subagent, whose own calls ask by themselves.
+const REACHING_TOOLS: [&str; 4] = ["WebFetch", "WebSearch", "Task", "Agent"];
+
+/// Whether another agent may judge the ask. Only a kind of tool known here: anything else, such
+/// as an MCP tool, is unclear and the person's alone.
+pub(crate) fn judgeable(
+    hook: Option<&HookDetail>,
+    exact: Option<&ExactCommand>,
+    checked: Checked,
+) -> bool {
+    let Some(tool) = hook.and_then(|hook| hook.tool.as_deref()) else {
+        return false;
+    };
+    let known = fully_known(hook, exact);
+    match checked.patch_inside {
+        Some(inside) => inside && checked.runs_inside && known,
+        None if SHELL_TOOLS.contains(&tool) || READING_TOOLS.contains(&tool) => {
+            checked.runs_inside && known
+        }
+        None if REACHING_TOOLS.contains(&tool) => known,
+        // A file tool, whose content Termoth does not see.
+        None => checked.edits_inside,
+    }
 }
 
 /// Whether the ask is a question to the person. One from a hook too old to name its tool may be.
@@ -155,20 +204,17 @@ pub(crate) fn authorize(
                 "this request is rated risky, or Termoth could not see all of it: only you can approve it, in the Termoth app (denying is allowed)",
             );
         }
-        if declared.is_some_and(|pane| origin.is_own(pane))
-            || matches!(caller, Caller::InPane(pane) if origin.is_own(pane))
-        {
+        const UNTOLD: &str = "only an agent in another terminal or you, in the Termoth app, can approve this (denying is allowed)";
+        // Outside every terminal, as through a `tmux` of another terminal, an agent reaches its
+        // own ask. So an approver proves itself by running in a terminal.
+        let Caller::InPane(approver) = caller else {
+            return Err(UNTOLD);
+        };
+        if origin.is_own(approver) || declared.is_some_and(|pane| origin.is_own(pane)) {
             return Err("an agent cannot approve a request from its own terminal");
         }
-        // Outside every terminal, asker and approver cannot be told apart.
-        match (origin.asker, caller) {
-            (Caller::InPane(_), Caller::InPane(_) | Caller::Outside)
-            | (Caller::Outside, Caller::InPane(_)) => {}
-            _ => {
-                return Err(
-                    "Termoth cannot tell that this is not the agent that asked: approve it in the Termoth app (denying is allowed)",
-                );
-            }
+        if origin.asker == Caller::Unknown {
+            return Err(UNTOLD);
         }
     }
     Ok(match caller {
@@ -215,11 +261,14 @@ mod tests {
         for caller in [Caller::InPane(OTHER), Caller::Unknown] {
             assert!(!approves(Resolver::App(caller), Full, ask(Full)));
         }
-        for caller in [Caller::Outside, Caller::InPane(OTHER)] {
-            assert!(!approves(other(caller), AskMe, ask(AskMe)));
-            assert!(!approves(other(caller), AskMe, ask(Full)));
-            assert!(!approves(other(caller), Full, ask(AskMe)));
-            assert!(approves(other(caller), RiskyOnly, ask(RiskyOnly)));
+        let agent = other(Caller::InPane(OTHER));
+        assert!(!approves(agent, AskMe, ask(AskMe)));
+        assert!(!approves(agent, AskMe, ask(Full)));
+        assert!(!approves(agent, Full, ask(AskMe)));
+        assert!(approves(agent, RiskyOnly, ask(RiskyOnly)));
+        // `tmux new -d 'termoth asks approve'` on another terminal's server is outside them all.
+        for level in [RiskyOnly, Full] {
+            assert!(!approves(other(Caller::Outside), level, ask(level)));
         }
         for level in ApprovalLevel::ALL {
             let own = other(Caller::InPane(OWN));
@@ -244,11 +293,14 @@ mod tests {
             pane,
             ..ask(RiskyOnly)
         };
-        // An agent in tmux is outside every terminal, asking and approving.
+        // An agent in tmux is outside every terminal: another in a pane can be told apart.
         for pane in [None, Some(OWN)] {
             let tmux = asked_from(Caller::Outside, pane);
             assert!(!approves(other(Caller::Outside), RiskyOnly, tmux));
+            assert!(approves(other(Caller::InPane(OTHER)), RiskyOnly, tmux));
         }
+        let named = asked_from(Caller::Outside, Some(OWN));
+        assert!(!approves(other(Caller::InPane(OWN)), RiskyOnly, named));
         let unknown = asked_from(Caller::Unknown, None);
         assert!(!approves(other(Caller::InPane(OTHER)), RiskyOnly, unknown));
         let pane = ask(RiskyOnly);
@@ -276,6 +328,49 @@ mod tests {
         assert!(!resolves(middle, false, Normal));
         assert!(resolves(middle, true, Normal));
         assert!(resolves(ApprovalLevel::Full, false, Critical));
+    }
+
+    #[test]
+    fn another_agent_judges_only_the_kinds_of_ask_known_here() {
+        let exact = ExactCommand {
+            parts: Vec::new(),
+            missing_bytes: 0,
+            missing_words: 0,
+        };
+        let judged = |tool: &str, exact: Option<&ExactCommand>, checked: Checked| {
+            let hook = HookDetail {
+                kind: HookDetailKind::default(),
+                tool: Some(tool.to_owned()),
+            };
+            judgeable(Some(&hook), exact, checked)
+        };
+        let inside = Checked {
+            runs_inside: true,
+            ..Checked::default()
+        };
+        let patch = |inside_too| Checked {
+            patch_inside: Some(inside_too),
+            ..inside
+        };
+        let edit = Checked {
+            edits_inside: true,
+            ..Checked::default()
+        };
+        let outside = Checked::default();
+        for (tool, checked, expected) in [
+            ("Bash", inside, true),
+            ("Bash", outside, false),
+            ("WebFetch", outside, true),
+            ("Task", outside, true),
+            ("mcp__db__query", inside, false),
+            ("apply_patch", patch(true), true),
+            ("apply_patch", patch(false), false),
+        ] {
+            assert_eq!(judged(tool, Some(&exact), checked), expected, "{tool}");
+        }
+        assert!(!judged("Task", None, inside));
+        assert!(judged("Write", None, edit));
+        assert!(!judged("Write", None, inside));
     }
 
     #[test]

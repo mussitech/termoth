@@ -1,6 +1,7 @@
-//! The input of an agent's own reading tool: what it reads, and the folder it runs in. The daemon
-//! approves such a call without a person only when it can check every path, so this is given only
-//! when each field of the call is a known one. Anything else gives nothing, and the ask waits.
+//! The input of an agent's own tool that runs no command: what a reading tool reads, what a web
+//! tool or a subagent is asked, and the folder it runs in. The daemon judges such a call only on
+//! all of it, so this is given only when each field of the call is a known one. Anything else
+//! gives nothing, and the ask waits.
 
 use serde_json::{Map, Value};
 use termoth_protocol::{ExactCommand, ExactPart, ExactText};
@@ -11,7 +12,7 @@ use crate::payload::{ENVELOPE_KEYS, RepeatedKeys};
 /// The field of the returned input that holds the folder the ask runs in.
 const FOLDER: &str = "folder";
 
-/// A reading tool: the fields that say what is read, and those that only shape the answer.
+/// A tool: the fields that say what is read or asked, and those that only shape the answer.
 struct Reader {
     name: &'static str,
     reads: &'static [&'static str],
@@ -31,7 +32,24 @@ const fn reader(
 }
 
 /// Claude Code's.
-const CLAUDE: [Reader; 4] = [
+const CLAUDE: [Reader; 8] = [
+    reader("WebFetch", &["url", "prompt"], &[]),
+    reader(
+        "WebSearch",
+        &["query", "allowed_domains", "blocked_domains"],
+        &[],
+    ),
+    // No `mode`: it can give a subagent rights that the session asking does not have.
+    reader(
+        "Task",
+        &["prompt", "description", "subagent_type", "isolation"],
+        &["run_in_background", "model", "name"],
+    ),
+    reader(
+        "Agent",
+        &["prompt", "description", "subagent_type", "isolation"],
+        &["run_in_background", "model", "name"],
+    ),
     reader(
         "Read",
         &["file_path"],
@@ -59,7 +77,12 @@ const CLAUDE: [Reader; 4] = [
 ];
 
 /// Antigravity's.
-const AGY: [Reader; 4] = [
+const AGY: [Reader; 5] = [
+    reader(
+        "read_file",
+        &["AbsolutePath", "Path"],
+        &["StartLine", "EndLine", "toolAction", "toolSummary"],
+    ),
     reader(
         "view_file",
         &["AbsolutePath"],
@@ -106,9 +129,10 @@ pub(crate) fn read_input(raw_stdin: &[u8]) -> Option<ExactCommand> {
             return None;
         }
         let name = call.get("name")?.as_str()?;
-        // With more than one workspace, which one the ask runs in is not known.
-        let [folder] = root.get("workspacePaths")?.as_array()?.as_slice() else {
-            return None;
+        // One workspace, or a list of them.
+        let folder = match root.get("workspacePaths")? {
+            Value::Array(folders) if folders.len() == 1 => folders.first()?,
+            folders => folders,
         };
         let reader = AGY.iter().find(|reader| reader.name == name)?;
         (reader, call.get("args")?.as_object()?, folder)
@@ -124,6 +148,10 @@ pub(crate) fn read_input(raw_stdin: &[u8]) -> Option<ExactCommand> {
 
     let mut parts = vec![part(FOLDER, folder)?];
     for (key, value) in input {
+        // A list that names nothing, as no blocked domain.
+        if value.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
         if reader.reads.contains(&key.as_str()) {
             parts.push(part(key, value)?);
         } else if !reader.shapes.contains(&key.as_str()) || value.is_object() {
@@ -175,5 +203,22 @@ mod tests {
             None
         );
         assert_eq!(given(r#"{"file_path":"a","file_path":"b"}"#), None);
+
+        let parts = |tool: &str, input: &str| {
+            let payload = format!(r#"{{"cwd":"/repo","tool_name":"{tool}","tool_input":{input}}}"#);
+            read_input(payload.as_bytes()).map(|exact| exact.parts.len())
+        };
+        let task = r#"{"prompt":"p","description":"d","subagent_type":"x"}"#;
+        assert_eq!(parts("Task", task), Some(4));
+        assert_eq!(
+            parts("Agent", r#"{"prompt":"p","mode":"bypassPermissions"}"#),
+            None
+        );
+        assert_eq!(parts("WebFetch", r#"{"url":"u","prompt":"p"}"#), Some(3));
+        assert_eq!(
+            parts("WebSearch", r#"{"query":"q","blocked_domains":[]}"#),
+            Some(2)
+        );
+        assert_eq!(parts("mcp__x__fetch", r#"{"url":"u"}"#), None);
     }
 }

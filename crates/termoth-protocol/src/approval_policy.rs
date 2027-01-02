@@ -16,7 +16,7 @@ pub enum ApprovalLevel {
     /// Only the person approves, in the app.
     AskMe,
     /// What the daemon knows to be harmless is approved at once. The rest waits for the person,
-    /// or for a caller outside the terminal that asked.
+    /// or for an agent in another terminal.
     #[default]
     RiskyOnly,
     /// Termoth approves everything at once.
@@ -103,8 +103,9 @@ pub enum ApprovalPolicyRequest {
 /// [`crate::ClientMessage::SubmitApproval`]. Held in memory only, like the exact command.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskContext {
-    /// The project folder the ask runs in, `None` when the payload names none or several.
-    pub folder: Option<String>,
+    /// The folders whose projects the ask may work in: the folder it runs in, or each workspace
+    /// of an agent that has several.
+    pub folders: Vec<String>,
     /// Every other folder the call says it runs in.
     pub run_in: Vec<String>,
     /// For a call that only writes one file with a file tool.
@@ -130,7 +131,7 @@ impl fmt::Debug for FileEdit {
 impl fmt::Debug for AskContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AskContext")
-            .field("folder", &self.folder.is_some())
+            .field("folders", &self.folders.len())
             .field("run_in", &self.run_in.len())
             .field("edit_bytes", &self.edit.as_ref().map(|edit| edit.bytes))
             .finish()

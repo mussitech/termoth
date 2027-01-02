@@ -1,4 +1,4 @@
-//! Whether an agent's own reading tool reads only open paths of the folder the ask runs in, with
+//! Whether an agent's own reading tool reads only open paths of the project the ask runs in, with
 //! `..` and links resolved. Anything else, and anything that cannot be checked, waits.
 
 use std::fs;
@@ -9,6 +9,7 @@ use termoth_protocol::{ExactCommand, ExactPart};
 use termoth_redact::RiskClassifier;
 
 use crate::offload::Offload;
+use crate::project_root::{project_root, relative};
 use crate::read_only::{is_open_name, is_open_path, is_rooted};
 
 /// A lookup on a stalled network mount may never return.
@@ -27,7 +28,8 @@ enum Target {
 
 /// What one call reads, before the disk is looked at.
 struct Plan {
-    folder: PathBuf,
+    /// One, or each workspace of an agent that has several.
+    folders: Vec<PathBuf>,
     /// `None` when the call names none: the folder itself.
     path: Option<String>,
     target: Target,
@@ -45,7 +47,8 @@ pub(crate) async fn reads_open_paths(
     else {
         return false;
     };
-    let key = (plan.folder.clone(), String::new());
+    let first = plan.folders.first().cloned().unwrap_or_default();
+    let key = (first, String::new());
     let found = probes.run(key, move |_slot| resolve(&plan)).await;
     let Ok(Some(inside)) = found else {
         return false;
@@ -65,17 +68,25 @@ fn plan(tool: &str, exact: &ExactCommand, classifier: &RiskClassifier) -> Option
         "Glob" => ("path", Target::Folder, Some("pattern")),
         "Grep" => ("path", Target::Either, Some("glob")),
         "view_file" => ("AbsolutePath", Target::File, None),
+        "read_file" if exact.parts.iter().any(|part| part.field == "Path") => {
+            ("Path", Target::File, None)
+        }
+        "read_file" => ("AbsolutePath", Target::File, None),
         "list_dir" => ("DirectoryPath", Target::Folder, None),
         "find_by_name" => ("SearchDirectory", Target::Folder, Some("Pattern")),
         // Gives the matching lines back.
         "grep_search" => ("SearchPath", Target::File, Some("Includes")),
         _ => return None,
     };
-    let (mut folder, mut path, mut content) = (None, None, false);
+    let (mut folders, mut path, mut content) = (Vec::new(), None, false);
     for part in &exact.parts {
         let field = part.field.as_str();
         if field == "folder" {
-            folder = Some(PathBuf::from(only(part)?));
+            folders = part
+                .words
+                .iter()
+                .map(|word| PathBuf::from(word.expose()))
+                .collect();
         } else if field == path_field {
             path = Some(only(part)?.to_owned());
         } else if selector == Some(field) {
@@ -95,13 +106,15 @@ fn plan(tool: &str, exact: &ExactCommand, classifier: &RiskClassifier) -> Option
             return None;
         }
     }
-    let folder = folder.filter(|folder| folder.is_absolute() && folder.parent().is_some())?;
+    if folders.is_empty() || !folders.iter().all(|folder| folder.is_absolute()) {
+        return None;
+    }
     let target = match target {
         Target::Either if content => Target::File,
         target => target,
     };
     Some(Plan {
-        folder,
+        folders,
         path,
         target,
     })
@@ -122,15 +135,24 @@ fn is_open_pattern(pattern: &str, classifier: &RiskClassifier) -> bool {
         && classifier.classify_path_write(pattern).is_safe()
 }
 
-/// Where the path leads, from the folder: as the disk reads it and as a tool that removes `..`
+/// Where the path leads, from its project: as the disk reads it and as a tool that removes `..`
 /// from the text first would. `None` unless both stay inside and exist as what the tool takes.
 fn resolve(plan: &Plan) -> Option<Vec<String>> {
-    let folder = fs::canonicalize(&plan.folder).ok()?;
-    folder.parent()?;
+    let roots: Vec<PathBuf> = plan
+        .folders
+        .iter()
+        .filter_map(|folder| project_root(folder))
+        .collect();
+    // Which of several folders a relative path starts at is not known.
+    let single = match plan.folders.as_slice() {
+        [folder] => Some(folder),
+        _ => None,
+    };
     let named = match plan.path.as_deref() {
         Some(path) if path.starts_with('~') => return None,
-        Some(path) => plan.folder.join(path),
-        None => plan.folder.clone(),
+        Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
+        Some(path) => single?.join(path),
+        None => single?.clone(),
     };
     let mut inside = Vec::new();
     for reading in [named.clone(), without_dots(&named)] {
@@ -144,7 +166,7 @@ fn resolve(plan: &Plan) -> Option<Vec<String>> {
         if !fits {
             return None;
         }
-        inside.push(real.strip_prefix(&folder).ok()?.to_str()?.to_owned());
+        inside.push(relative(&roots, &real)?);
     }
     Some(inside)
 }
@@ -193,6 +215,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("termoth-reads-{}", std::process::id()));
         let repo = dir.join("repo");
         fs::create_dir_all(repo.join("src"))?;
+        fs::create_dir_all(repo.join(".git"))?;
+        fs::write(repo.join(".git/config"), "x")?;
         for file in ["repo/src/a.rs", "repo/.env", "outside"] {
             fs::write(dir.join(file), "x")?;
         }
@@ -222,6 +246,10 @@ mod tests {
         let content = [("pattern", "x"), ("output_mode", "content")];
         assert!(!passes("Grep", &content).await);
         assert!(!passes("Write", &[("file_path", "src/a.rs")]).await);
+        assert!(passes("read_file", &[("Path", "src/a.rs")]).await);
+        // A call from a settings folder reads nothing freely.
+        let exact = call(&repo.join(".git"), &[("file_path", "config")]);
+        assert!(!reads_open_paths(&probes, Some("Read"), Some(&exact), &classifier).await);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

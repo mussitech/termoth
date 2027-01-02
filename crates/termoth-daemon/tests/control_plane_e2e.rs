@@ -2326,7 +2326,10 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
     let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
     let (client, mut events) = connect_observer(&endpoint).await?;
 
-    let project = tmp.path().join("r").to_string_lossy().into_owned();
+    // A folder of its own: only the Unix daemon creates the one of the socket.
+    let project = tmp.path().join("work");
+    fs::create_dir_all(&project)?;
+    let project = project.to_string_lossy().into_owned();
     let run = |agent: HookAgent, payload: serde_json::Value| {
         let stdin = payload.to_string().into_bytes();
         let mut opts = HookRunOptions::new(agent);
@@ -2382,7 +2385,7 @@ async fn the_approval_level_decides_who_may_approve_and_keeps_who_did() -> Resul
             break req;
         }
     };
-    // Asked from this very process, outside every terminal: it may be the approver.
+    // From this very process, outside every terminal: no proof it is another agent.
     let own = client
         .resolve_approval(
             req.approval_id,

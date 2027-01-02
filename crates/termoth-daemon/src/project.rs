@@ -9,6 +9,8 @@ use termoth_protocol::{AskContext, ExactCommand};
 use termoth_redact::RiskClassifier;
 
 use crate::offload::Offload;
+use crate::patch_paths::{Patch, patch_of};
+use crate::project_root::{inside, project_root, relative};
 use crate::read_only::{ShellReads, is_open_path, read_only};
 use crate::read_tools::reads_open_paths;
 
@@ -17,20 +19,24 @@ const MAX_RUN_FOLDERS: usize = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Checked {
-    /// Every folder the call says it runs in is inside the project folder.
+    /// Every folder the call runs in is inside a project folder. Not so when none is known.
     pub(crate) runs_inside: bool,
     /// The call only reads, and only open paths.
     pub(crate) reads_open: bool,
     /// The call writes one file, an open one inside the project folder.
     pub(crate) edits_inside: bool,
+    /// For a patch: every file it writes is such a file.
+    pub(crate) patch_inside: Option<bool>,
 }
 
-/// The paths found, each from the project folder.
+/// The paths found, each from its project folder.
 #[derive(Default)]
 struct Found {
-    runs_inside: bool,
+    /// Where each folder the call runs in leads.
+    runs: Option<Vec<String>>,
     shell: Option<Vec<String>>,
     edit: Option<String>,
+    patch: Option<Vec<String>>,
 }
 
 pub(crate) async fn check(
@@ -41,71 +47,92 @@ pub(crate) async fn check(
     classifier: &RiskClassifier,
 ) -> Checked {
     let open = |path: &String| path.is_empty() || is_open_path(path, classifier);
+    let written = |path: &String| !path.is_empty() && is_open_path(path, classifier);
     let tool_reads = reads_open_paths(probes, tool, exact, classifier).await;
     let reads: Option<ShellReads> = tool
         .zip(exact)
         .and_then(|(tool, exact)| read_only(tool, exact, classifier));
+    let patch = tool
+        .zip(exact)
+        .and_then(|(tool, exact)| patch_of(tool, exact));
     let mut checked = Checked {
-        // Nothing to look up when the call names no folder of its own.
-        runs_inside: context.is_none_or(|context| context.run_in.is_empty()),
         reads_open: tool_reads,
-        edits_inside: false,
+        patch_inside: patch.as_ref().map(|_| false),
+        ..Checked::default()
     };
-    let Some(context) = context else {
+    let Some(context) = context.cloned() else {
         return checked;
     };
-    let Some(folder) = context.folder.as_deref().map(PathBuf::from) else {
-        return checked;
-    };
-    if reads.is_none() && context.edit.is_none() && context.run_in.is_empty() {
-        return checked;
-    }
-    let context = context.clone();
-    let key = (folder.clone(), "project".to_owned());
+    let key = (
+        context
+            .folders
+            .first()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        "project".to_owned(),
+    );
     let found = probes
-        .run(key, move |_slot| look(&folder, &context, reads.as_ref()))
+        .run(key, move |_slot| {
+            look(&context, reads.as_ref(), patch.as_ref())
+        })
         .await;
-    let Ok(Some(found)) = found else {
+    let Ok(found) = found else {
         return checked;
     };
-    checked.runs_inside = found.runs_inside;
+    checked.runs_inside = found.runs.is_some_and(|runs| runs.iter().all(open));
     checked.reads_open |=
-        found.runs_inside && found.shell.is_some_and(|paths| paths.iter().all(open));
-    checked.edits_inside = found
-        .edit
-        .is_some_and(|path| !path.is_empty() && is_open_path(&path, classifier));
+        checked.runs_inside && found.shell.is_some_and(|paths| paths.iter().all(open));
+    checked.edits_inside = found.edit.as_ref().is_some_and(written);
+    checked.patch_inside = checked
+        .patch_inside
+        .map(|_| found.patch.is_some_and(|paths| paths.iter().all(written)));
     checked
 }
 
-fn look(folder: &Path, context: &AskContext, reads: Option<&ShellReads>) -> Option<Found> {
-    if !folder.is_absolute() {
-        return None;
+fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>) -> Found {
+    let folders: Vec<&Path> = context.folders.iter().map(Path::new).collect();
+    if folders.is_empty() || folders.len() > MAX_RUN_FOLDERS {
+        return Found::default();
     }
-    let root = fs::canonicalize(folder).ok()?;
-    // The whole disk is no project.
-    root.parent()?;
-    let inside = |path: &Path| {
-        let real = fs::canonicalize(path).ok()?;
-        Some(real.strip_prefix(&root).ok()?.to_str()?.to_owned())
-    };
-    let runs_inside = context.run_in.len() <= MAX_RUN_FOLDERS
-        && context.run_in.iter().all(|run| {
-            let run = folder.join(run);
-            run.is_dir() && inside(&run).is_some()
-        });
-    // With several folders, which one the command runs in is not known.
-    let base = match context.run_in.as_slice() {
-        [] => Some(folder.to_path_buf()),
-        [first, rest @ ..] if rest.iter().all(|run| run == first) => Some(folder.join(first)),
+    let roots: Vec<PathBuf> = folders.iter().filter_map(|dir| project_root(dir)).collect();
+    // A relative path says nothing when which of several folders it starts at is not known.
+    let single = match folders.as_slice() {
+        [folder] => Some(*folder),
         _ => None,
     };
+    let from = |path: &str| {
+        let path = Path::new(path);
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            single.map(|folder| folder.join(path))
+        }
+    };
+    let run_in: Option<Vec<PathBuf>> = if context.run_in.is_empty() {
+        Some(folders.iter().map(|dir| dir.to_path_buf()).collect())
+    } else if context.run_in.len() <= MAX_RUN_FOLDERS {
+        context.run_in.iter().map(|run| from(run)).collect()
+    } else {
+        None
+    };
+    let runs = run_in.as_ref().and_then(|run_in| {
+        run_in
+            .iter()
+            .map(|run| run.is_dir().then(|| inside(&roots, run)).flatten())
+            .collect()
+    });
+    // With several folders, which one the command runs in is not known.
+    let base = run_in.as_deref().and_then(|run_in| match run_in {
+        [first, rest @ ..] if rest.iter().all(|run| run == first) => Some(first),
+        _ => None,
+    });
     let shell = reads.zip(base).and_then(|(reads, base)| {
         let mut found = Vec::new();
         for path in &reads.paths {
             let path = base.join(path);
             // A word that names nothing on disk is a revision, or reads nothing.
             if path.symlink_metadata().is_ok() {
-                found.push(inside(&path)?);
+                found.push(inside(&roots, &path)?);
             }
         }
         for file in &reads.files {
@@ -113,44 +140,65 @@ fn look(folder: &Path, context: &AskContext, reads: Option<&ShellReads>) -> Opti
             if !file.is_file() {
                 return None;
             }
-            found.push(inside(&file)?);
+            found.push(inside(&roots, &file)?);
         }
         Some(found)
     });
     let edit = context
         .edit
         .as_ref()
-        .and_then(|edit| edited(folder, &root, &edit.path));
-    Some(Found {
-        runs_inside,
+        .and_then(|edit| written_to(&roots, &from(&edit.path)?));
+    let patch = match patch {
+        Some(Patch::Writes(paths)) => base.and_then(|base| {
+            paths
+                .iter()
+                .map(|path| written_to(&roots, &base.join(path)))
+                .collect()
+        }),
+        _ => None,
+    };
+    Found {
+        runs,
         shell,
         edit,
-    })
+        patch,
+    }
 }
 
-/// Where the edit writes, from the project folder: a file that is there, or a new one in a folder
-/// that is. `None` when any part of the way is a link, or the file has another name elsewhere.
-fn edited(folder: &Path, root: &Path, path: &str) -> Option<String> {
-    let named = folder.join(path);
+/// Where a write to `named` lands, from its project folder: a file that is there, or one to be
+/// made, with its folders, below a folder that is. `None` when the way from the project holds a
+/// link, or the file has another name elsewhere.
+fn written_to(roots: &[PathBuf], named: &Path) -> Option<String> {
     if named.components().any(|part| part == Component::ParentDir) {
         return None;
     }
-    let written = named.strip_prefix(folder).ok()?;
-    match named.symlink_metadata() {
-        Ok(found) => {
-            if !found.is_file() || has_other_names(&found) {
-                return None;
-            }
-            let real = fs::canonicalize(&named).ok()?;
-            (real.strip_prefix(root).ok()? == written).then_some(())?;
+    let mut existing = named;
+    let found = loop {
+        match existing.symlink_metadata() {
+            Ok(found) => break found,
+            Err(err) if err.kind() == ErrorKind::NotFound => existing = existing.parent()?,
+            Err(_) => return None,
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let real = fs::canonicalize(named.parent()?).ok()?;
-            (real.strip_prefix(root).ok()? == written.parent()?).then_some(())?;
+    };
+    if existing == named {
+        if !found.is_file() || has_other_names(&found) {
+            return None;
         }
-        Err(_) => return None,
+    } else if !existing.is_dir() {
+        return None;
     }
-    written.to_str().map(str::to_owned)
+    // Links above the project, as `/tmp`, are the same place; one inside it may lead anywhere.
+    for dir in existing.ancestors() {
+        if roots.contains(&fs::canonicalize(dir).ok()?) {
+            let mut real = fs::canonicalize(existing).ok()?;
+            real.extend(named.strip_prefix(existing).ok()?.components());
+            return relative(roots, &real);
+        }
+        if dir.symlink_metadata().ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -178,18 +226,28 @@ mod tests {
         let repo = dir.join("repo");
         fs::create_dir_all(repo.join("src"))?;
         fs::create_dir_all(repo.join(".github"))?;
+        fs::create_dir_all(repo.join(".git/hooks"))?;
+        fs::create_dir_all(repo.join(".claude"))?;
         fs::create_dir_all(dir.join("away"))?;
-        for file in ["repo/src/a.rs", "repo/.env", "away/b", "outside"] {
+        for file in [
+            "repo/src/a.rs",
+            "repo/.env",
+            "repo/.gitignore",
+            "repo/.git/config",
+            "away/b",
+            "outside",
+        ] {
             fs::write(dir.join(file), "x")?;
         }
         std::os::unix::fs::symlink(dir.join("outside"), repo.join("src/link"))?;
         std::os::unix::fs::symlink(dir.join("away"), repo.join("away"))?;
+        std::os::unix::fs::symlink(&repo, dir.join("alias"))?;
         let (probes, classifier) = (probes(), RiskClassifier::new()?);
-        let folder = Some(repo.to_string_lossy().into_owned());
+        let folder = repo.to_string_lossy().into_owned();
 
-        let edits = async |path: &str| {
+        let edits = async |cwd: &str, path: &str| {
             let context = AskContext {
-                folder: folder.clone(),
+                folders: vec![dir.join(cwd).to_string_lossy().into_owned()],
                 run_in: Vec::new(),
                 edit: Some(FileEdit {
                     path: path.to_owned(),
@@ -200,20 +258,32 @@ mod tests {
                 .await
                 .edits_inside
         };
-        assert!(edits("src/a.rs").await);
-        assert!(edits(&repo.join("src/new.rs").to_string_lossy()).await);
-        for path in [
-            ".env",
-            ".github/ci.yml",
-            "src/link",
-            "away/b",
-            "away/new",
-            "../outside",
-            "gone/new",
-            "src/secrets.json",
-            "src",
+        for (cwd, path) in [
+            ("repo", "src/a.rs"),
+            ("repo", "gone/deeper/new.rs"),
+            ("repo", ".gitignore"),
+            ("repo/src", "a.rs"),
+            ("repo/src", "new.rs"),
+            ("alias", "src/new.rs"),
         ] {
-            assert!(!edits(path).await, "{path}");
+            assert!(edits(cwd, path).await, "{cwd} {path}");
+        }
+        assert!(edits("repo", &dir.join("alias/src/a.rs").to_string_lossy()).await);
+        for (cwd, path) in [
+            ("repo", ".env"),
+            ("repo", ".github/ci.yml"),
+            ("repo", "src/link"),
+            ("repo", "away/b"),
+            ("repo", "away/new"),
+            ("repo", "../outside"),
+            ("repo", "src/secrets.json"),
+            ("repo", "src"),
+            ("repo", "src/a.rs/new"),
+            ("repo/.git", "config"),
+            ("repo/.git/hooks", "pre-commit"),
+            ("repo/.claude", "settings.json"),
+        ] {
+            assert!(!edits(cwd, path).await, "{cwd} {path}");
         }
 
         let reads = async |line: &str, run_in: &[&str]| {
@@ -227,7 +297,7 @@ mod tests {
                 missing_words: 0,
             };
             let context = AskContext {
-                folder: folder.clone(),
+                folders: vec![folder.clone()],
                 run_in: run_in.iter().map(|run| (*run).to_owned()).collect(),
                 edit: None,
             };
@@ -243,11 +313,44 @@ mod tests {
         };
         assert!(reads("cat a.rs", &["src"]).await);
         assert!(reads("git diff -- src/a.rs", &[]).await);
+        assert!(!reads("cat config", &[".git"]).await);
         assert!(!reads("cat src/link", &[]).await);
         assert!(!reads("git diff -- src", &[]).await);
         let away = dir.join("away").to_string_lossy().into_owned();
         assert!(!reads("cat b", &[&away]).await);
         assert!(!reads("ls", &["away"]).await);
+
+        // No context, or no project folder, is outside.
+        for folders in [None, Some(Vec::new()), Some(vec!["relative".to_owned()])] {
+            let context = folders.map(|folders| AskContext {
+                folders,
+                run_in: Vec::new(),
+                edit: None,
+            });
+            let checked = check(&probes, Some("Bash"), None, context.as_ref(), &classifier);
+            assert!(!checked.await.runs_inside);
+        }
+        // Each workspace is a project, and a folder outside them all is not.
+        for (run_in, runs_inside) in [("repo/src", true), ("away", true), ("", false)] {
+            let path = |part: &str| dir.join(part).to_string_lossy().into_owned();
+            let context = AskContext {
+                folders: vec![path("repo"), path("away")],
+                run_in: vec![if run_in.is_empty() {
+                    dir.to_string_lossy().into_owned()
+                } else {
+                    path(run_in)
+                }],
+                edit: None,
+            };
+            let checked = check(
+                &probes,
+                Some("run_command"),
+                None,
+                Some(&context),
+                &classifier,
+            );
+            assert_eq!(checked.await.runs_inside, runs_inside, "{run_in}");
+        }
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
