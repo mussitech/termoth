@@ -238,12 +238,12 @@ pub(super) fn leave_connection(view: &mut ControlPlaneView, deny: &mut DenyField
 
 impl WorkspaceView {
     /// Whether this window has any use for `effect`, if it is one of those it is for.
-    pub(super) fn wants(&self, effect: &WindowEffect) -> bool {
+    pub(super) fn wants(&self, effect: &WindowEffect, cx: &gpui::App) -> bool {
         match effect {
             // Output changes nothing in a window that searches nothing, and costs it no walk
             // of its tree.
             WindowEffect::ShowOutput(_) => self.win.find_bar.open,
-            WindowEffect::FindAnswered { ticket, .. } => self.awaits_find(*ticket),
+            WindowEffect::FindAnswered { ticket, .. } => self.awaits_find(*ticket, cx),
             WindowEffect::ShowExactCommand { target, reply } => {
                 self.win.exact_view.takes(*target, reply)
             }
@@ -301,7 +301,7 @@ impl WorkspaceView {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             WindowEffect::DetachUnplaced(pane_id) => {
-                if !self.win.workspace.contains_pane(pane_id) {
+                if !self.tree(cx).contains_pane(pane_id) {
                     self.shared.read(cx).daemon.detach_pane(pane_id);
                 }
             }
@@ -379,11 +379,10 @@ impl WorkspaceView {
         // another window may have written a newer layout since.
         let rebuild = changed || none_live || !self.shared.read(cx).persisted_hydrated;
         let previous = self
-            .win
-            .workspace
+            .tree(cx)
             .active_project()
             .map(|p| (p.name.clone(), p.root_path.clone()));
-        let was_bare = Selection::held(&self.win.workspace).is_some_and(|selected| selected.bare);
+        let was_bare = Selection::held(&self.tree(cx)).is_some_and(|selected| selected.bare);
         let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
         // A failed read or a dropped layout is no reason to write: another window's file
         // may be, or is, newer.
@@ -424,27 +423,27 @@ impl WorkspaceView {
         self.drop_dead_pane_status(&live, cx);
         if rebuild {
             let reselected =
-                previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
+                previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root, cx));
             if !reselected && !changed {
                 self.select_workspace_with_tabs(cx);
             }
             if was_bare && reselected {
-                self.win.keyless_pane = self.win.workspace.active_pane();
+                self.win.keyless_pane = self.tree(cx).active_pane();
             }
             self.sync_focus(window, cx);
         }
-        let prev_pane = self.win.workspace.active_pane();
-        self.carry_agent_composer_draft(pinned, !changed, &live);
-        if self.win.workspace.active_pane() != prev_pane {
+        let prev_pane = self.tree(cx).active_pane();
+        self.carry_agent_composer_draft(pinned, !changed, &live, cx);
+        if self.tree(cx).active_pane() != prev_pane {
             self.sync_find_after_pane_switch(prev_pane, cx);
             self.sync_focus(window, cx);
         }
         // No workspace at all: `sync_existing_panes` asked for the first terminal.
-        let mut auto_spawn = none_live && self.win.workspace.projects().is_empty();
+        let mut auto_spawn = none_live && self.tree(cx).projects().is_empty();
         // Saved tabs come back, and then no other terminal is needed.
         self.resume_recall(cx);
         if (changed || none_live)
-            && let Some(project) = self.win.workspace.active_project()
+            && let Some(project) = self.tree(cx).active_project()
             && project.tabs.is_empty()
             && !self.shared.read(cx).resume.has_recall(project.id)
         {
@@ -461,7 +460,7 @@ impl WorkspaceView {
             .is_some_and(UiStateSaver::has_unsaved);
         if rebuild
             && !hold_save
-            && !self.win.workspace.projects().is_empty()
+            && !self.tree(cx).projects().is_empty()
             && (unsaved || self.layout_snapshot(cx) != saved)
         {
             self.schedule_ui_state_save(cx);
@@ -489,7 +488,7 @@ impl WorkspaceView {
         // Asked for to find panes that have no tab; the others stay as they are.
         let missing: Vec<PaneSummary> = panes
             .into_iter()
-            .filter(|pane| !self.win.workspace.contains_pane(pane.pane_id))
+            .filter(|pane| !self.tree(cx).contains_pane(pane.pane_id))
             .collect();
         // An empty list would ask for a first terminal.
         if missing.is_empty() {
@@ -510,7 +509,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let pane_id = attached.pane_id;
-        if !self.win.workspace.contains_pane(pane_id) {
+        if !self.tree(cx).contains_pane(pane_id) {
             tracing::debug!(
                 %pane_id,
                 "ignoring PaneAttached for pane no longer present in workspace"
@@ -537,7 +536,7 @@ impl WorkspaceView {
         let is_stale_seq = last_seq.is_some_and(|prev| seq <= prev);
         if is_stale_seq && !needs_kitty_resync {
             self.find_pane_attached(pane_id, cx);
-            if self.win.workspace.active_pane() == Some(pane_id)
+            if self.tree(cx).active_pane() == Some(pane_id)
                 && !self.has_modal_or_inline_focus()
                 && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
             {
@@ -591,7 +590,7 @@ impl WorkspaceView {
                 .daemon
                 .resize_pane(pane_id, live_size, true);
         }
-        if self.win.workspace.active_pane() == Some(pane_id)
+        if self.tree(cx).active_pane() == Some(pane_id)
             && !self.has_modal_or_inline_focus()
             && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
         {
@@ -607,15 +606,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let pane_id = dropped.pane_id;
-        let prev_pane = self.win.workspace.active_pane();
+        let prev_pane = self.tree(cx).active_pane();
         self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
         if let Some(canvas) = &dropped.canvas
-            && self.win.workspace.contains_pane(pane_id)
+            && self.tree(cx).contains_pane(pane_id)
         {
             canvas.update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
         self.win.canvases.remove(&pane_id);
-        let close_outcome = self.win.workspace.close_pane(pane_id);
+        let close_outcome = self.edit_tree(cx, |tree| tree.close_pane(pane_id));
         self.after_pane_forgotten(pane_id, &dropped.before, cx);
         if let Ok(ClosePaneOutcome::Promoted {
             new_active_pane, ..
@@ -623,7 +622,7 @@ impl WorkspaceView {
         {
             self.refresh_tab_metadata_for_pane(new_active_pane, cx);
         }
-        self.prune_stale_overlays();
+        self.prune_stale_overlays(cx);
         self.evict_hidden_tab_images(Some(window), cx);
         self.resync_visible_kitty_images(cx);
         self.sync_find_after_pane_switch(prev_pane, cx);

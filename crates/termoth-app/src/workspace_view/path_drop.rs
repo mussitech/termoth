@@ -73,8 +73,8 @@ impl WorkspaceView {
         else {
             return;
         };
-        let before = self.win.workspace.active_pane();
-        let _ = self.win.workspace.select_pane(pane_id);
+        let before = self.tree(cx).active_pane();
+        let _ = self.edit_tree(cx, |tree| tree.select_pane(pane_id));
         self.sync_find_after_pane_switch(before, cx);
         self.sync_focus(window, cx);
         let bracketed = canvas.update(cx, |canvas, cx| canvas.begin_paste(cx));

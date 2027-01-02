@@ -80,7 +80,7 @@ impl WorkspaceView {
         .filter(|_| matches!(shared.daemon_state, DaemonConnectionState::Connected));
         // A split pane has a title of its own; a lone one is what its tab names.
         let title = || {
-            if tab.pane_count() > 1 || self.win.workspace.pane_custom_title(pane_id).is_some() {
+            if tab.pane_count() > 1 || self.tree(cx).pane_custom_title(pane_id).is_some() {
                 self.pane_display_title(pane_id, cx)
             } else {
                 self.tab_display_title(tab, project, cx)

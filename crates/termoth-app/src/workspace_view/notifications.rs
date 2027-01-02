@@ -158,7 +158,7 @@ impl WorkspaceView {
             }
             Clicked::Wait {
                 pane: Some(pane), ..
-            } if self.win.workspace.contains_pane(pane) => (Some(pane), false),
+            } if self.tree(cx).contains_pane(pane) => (Some(pane), false),
             Clicked::Wait {
                 pane: None,
                 approval: true,
@@ -227,13 +227,14 @@ impl WorkspaceView {
             })
             .map(|pane| (pane, self.shared.read(cx).agent_bar.panes.waiting_at(pane)))
             .collect();
+        let tree = self.tree(cx);
         let waits = waits(
             &self.shared.read(cx).control_plane.pending_asks,
             &answering,
             |pane| {
                 let workspace = pane.and_then(|pane| {
-                    let projects = self.win.workspace.projects();
-                    projects
+                    let tree = tree.as_ref();
+                    tree.projects()
                         .iter()
                         .find(|p| p.tabs.iter().any(|t| t.root.contains_pane(pane)))
                 });

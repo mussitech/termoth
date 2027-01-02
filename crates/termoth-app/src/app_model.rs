@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use termoth_redact::Redactor;
-use termoth_ui::layout::{ProjectId, TabId};
+use termoth_ui::layout::{ProjectId, TabId, WorkspaceTree};
 
 use self::daemon_settings::DaemonSettingsState;
 use crate::ask_before_closing::AskBeforeClosing;
@@ -285,6 +285,16 @@ impl AppModel {
 
     pub(crate) fn windows(&self) -> &windows::Windows<WindowAddress> {
         &self.windows
+    }
+
+    /// Changes the tree of the window `key`. Windows hear of it from whoever changes it, so the
+    /// model is not notified.
+    pub(crate) fn edit_tree<R>(
+        &mut self,
+        key: WindowKey,
+        change: impl FnOnce(&mut WorkspaceTree) -> R,
+    ) -> R {
+        self.windows.edit_tree(key, change)
     }
 
     /// For a new window: what it must show. The first one is taken as it is, as only a window

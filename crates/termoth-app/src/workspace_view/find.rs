@@ -149,13 +149,13 @@ impl WorkspaceView {
     }
 
     fn active_canvas(&self, cx: &App) -> Option<Entity<TerminalCanvas>> {
-        self.canvas_of(self.win.workspace.active_pane(), cx)
+        self.canvas_of(self.tree(cx).active_pane(), cx)
     }
 
     /// The query, its case, the pane or the connection changed.
     pub(super) fn find_changed(&mut self, when: When, cx: &mut Context<Self>) {
         self.win.find_search.stop_waiting();
-        let pane = self.win.workspace.active_pane();
+        let pane = self.tree(cx).active_pane();
         if self.win.find_search.wanted.pane != pane {
             self.close_daemon_search(cx);
         }
@@ -206,7 +206,7 @@ impl WorkspaceView {
     /// Asks the daemon at once for what is typed.
     fn send_find(&mut self, step: FindStep, cx: &mut Context<Self>) {
         self.win.find_search.unsent = None;
-        let Some(pane_id) = self.win.workspace.active_pane() else {
+        let Some(pane_id) = self.tree(cx).active_pane() else {
             self.win.find_search.stop_waiting();
             self.win.find_bar.status = FindStatus::Idle;
             cx.notify();
@@ -255,8 +255,8 @@ impl WorkspaceView {
     }
 
     /// Whether the answer with `ticket` is for the search open here.
-    pub(super) fn awaits_find(&self, ticket: u64) -> bool {
-        let active = self.win.workspace.active_pane();
+    pub(super) fn awaits_find(&self, ticket: u64, cx: &App) -> bool {
+        let active = self.tree(cx).active_pane();
         self.win.find_bar.open
             && self
                 .win
@@ -267,7 +267,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn find_answered(&mut self, ticket: u64, reply: FindReply, cx: &mut Context<Self>) {
-        let active = self.win.workspace.active_pane();
+        let active = self.tree(cx).active_pane();
         if !self.win.find_bar.open {
             return;
         }
@@ -348,7 +348,7 @@ impl WorkspaceView {
     /// window has now.
     pub(super) fn find_pane_attached(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         if self.win.find_bar.open
-            && self.win.workspace.active_pane() == Some(pane_id)
+            && self.tree(cx).active_pane() == Some(pane_id)
             && (self.win.find_search.wanted.pane != Some(pane_id)
                 || !matches!(
                     self.win.find_bar.status,
@@ -367,7 +367,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.win.find_bar.open
-            && self.win.workspace.active_pane() == Some(pane_id)
+            && self.tree(cx).active_pane() == Some(pane_id)
             && let Some(canvas) = self.active_canvas(cx)
         {
             let before = self.win.find_bar.status;
@@ -393,7 +393,7 @@ impl WorkspaceView {
         prev_pane: Option<PaneId>,
         cx: &mut Context<Self>,
     ) {
-        if !self.win.find_bar.open || prev_pane == self.win.workspace.active_pane() {
+        if !self.win.find_bar.open || prev_pane == self.tree(cx).active_pane() {
             return;
         }
         if let Some(old_canvas) = self.canvas_of(prev_pane, cx) {

@@ -1,6 +1,9 @@
 //! Which windows the process has, and which of them an effect of the daemon is for.
 
+use std::rc::Rc;
+
 use termoth_protocol::PaneId;
+use termoth_ui::layout::WorkspaceTree;
 
 /// One window, for the life of the process: never given out again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,11 +33,21 @@ pub enum Audience {
     AskerOrFirst(WindowKey),
 }
 
+/// One window of the process.
+#[derive(Debug)]
+struct WindowEntry<A> {
+    key: WindowKey,
+    /// Where it is reached.
+    address: A,
+    /// Its workspaces, tabs and splits. Shared only with who is reading it: a change made while
+    /// someone does goes to a copy of its own.
+    tree: Rc<WorkspaceTree>,
+}
+
 /// The open windows, in the order they opened.
 #[derive(Debug)]
 pub struct Windows<A> {
-    /// With where each is reached.
-    open: Vec<(WindowKey, A)>,
+    open: Vec<WindowEntry<A>>,
     last: u64,
 }
 
@@ -51,12 +64,16 @@ impl<A> Windows<A> {
     pub fn open(&mut self, address: A) -> WindowKey {
         self.last = self.last.saturating_add(1);
         let key = WindowKey(self.last);
-        self.open.push((key, address));
+        self.open.push(WindowEntry {
+            key,
+            address,
+            tree: Rc::new(WorkspaceTree::new()),
+        });
         key
     }
 
     pub fn close(&mut self, key: WindowKey) {
-        self.open.retain(|(open, _)| *open != key);
+        self.open.retain(|entry| entry.key != key);
     }
 
     #[must_use]
@@ -65,7 +82,32 @@ impl<A> Windows<A> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (WindowKey, &A)> {
-        self.open.iter().map(|(key, address)| (*key, address))
+        self.open.iter().map(|entry| (entry.key, &entry.address))
+    }
+
+    fn entry(&self, key: WindowKey) -> Option<&WindowEntry<A>> {
+        self.open.iter().find(|entry| entry.key == key)
+    }
+
+    /// The tree of the window `key`, as it is now; an empty one for a window that has closed.
+    #[must_use]
+    pub fn tree(&self, key: WindowKey) -> Rc<WorkspaceTree> {
+        self.entry(key).map_or_else(
+            || Rc::new(WorkspaceTree::new()),
+            |entry| Rc::clone(&entry.tree),
+        )
+    }
+
+    /// Changes the tree of the window `key`. Of a window that has closed, nothing is kept.
+    pub fn edit_tree<R>(
+        &mut self,
+        key: WindowKey,
+        change: impl FnOnce(&mut WorkspaceTree) -> R,
+    ) -> R {
+        match self.open.iter_mut().find(|entry| entry.key == key) {
+            Some(entry) => change(Rc::make_mut(&mut entry.tree)),
+            None => change(&mut WorkspaceTree::new()),
+        }
     }
 
     /// Whether the window `key` is one an effect for `audience` is for. `holder` says which
@@ -77,8 +119,8 @@ impl<A> Windows<A> {
         audience: Audience,
         holder: impl FnOnce(PaneId) -> Option<WindowKey>,
     ) -> bool {
-        let open = |key: &WindowKey| self.open.iter().any(|(open, _)| open == key);
-        let first = self.open.first().map(|(key, _)| *key);
+        let open = |key: &WindowKey| self.entry(*key).is_some();
+        let first = self.open.first().map(|entry| entry.key);
         let one = match audience {
             Audience::Every => return open(&key),
             Audience::First => first,

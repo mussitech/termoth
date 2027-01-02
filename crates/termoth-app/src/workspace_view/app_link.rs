@@ -84,14 +84,13 @@ impl WorkspaceView {
         root: &Path,
         title: &str,
         pane: PaneId,
+        cx: &mut App,
     ) -> Option<ProjectId> {
         loop {
             let (project, tab) = (self.alloc_project_id(), self.alloc_tab_id());
-            match self
-                .win
-                .workspace
-                .add_project(project, name, root, tab, title, pane)
-            {
+            match self.edit_tree(cx, |tree| {
+                tree.add_project(project, name, root, tab, title, pane)
+            }) {
                 Ok(()) => return Some(project),
                 Err(LayoutError::DuplicateProject(_) | LayoutError::DuplicateTab(_)) => {}
                 Err(err) => {
@@ -103,14 +102,17 @@ impl WorkspaceView {
     }
 
     /// [`Self::add_workspace`] with no tab yet.
-    pub(super) fn add_empty_workspace(&mut self, name: &str, root: PathBuf) -> Option<ProjectId> {
+    pub(super) fn add_empty_workspace(
+        &mut self,
+        name: &str,
+        root: PathBuf,
+        cx: &mut App,
+    ) -> Option<ProjectId> {
         loop {
             let project = self.alloc_project_id();
-            match self
-                .win
-                .workspace
-                .add_empty_project(project, name, root.clone())
-            {
+            match self.edit_tree(cx, |tree| {
+                tree.add_empty_project(project, name, root.clone())
+            }) {
                 Ok(()) => return Some(project),
                 Err(LayoutError::DuplicateProject(_)) => {}
                 Err(err) => {
@@ -122,10 +124,16 @@ impl WorkspaceView {
     }
 
     /// Adds a tab to `project`. `false` when it could not be, as when the workspace has gone.
-    pub(super) fn add_tab_to(&mut self, project: ProjectId, title: &str, pane: PaneId) -> bool {
+    pub(super) fn add_tab_to(
+        &mut self,
+        project: ProjectId,
+        title: &str,
+        pane: PaneId,
+        cx: &mut App,
+    ) -> bool {
         loop {
             let tab = self.alloc_tab_id();
-            match self.win.workspace.add_tab(project, tab, title, pane) {
+            match self.edit_tree(cx, |tree| tree.add_tab(project, tab, title, pane)) {
                 Ok(()) => return true,
                 Err(LayoutError::DuplicateTab(_)) => {}
                 Err(err) => {
