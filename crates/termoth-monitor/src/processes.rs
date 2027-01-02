@@ -200,7 +200,7 @@ mod other {
         /// The name of `pid` now: the first one is kept through `exec`.
         #[cfg(target_os = "linux")]
         pub(crate) fn current_name(&self, _system: &System, pid: u32) -> Option<String> {
-            termoth_pty::process_name(pid)
+            termoth_pty::process_label(pid)
         }
 
         /// Windows has no `exec`: a process keeps its image for life.

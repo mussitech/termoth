@@ -336,6 +336,37 @@ pub fn name_of_executable(path: &std::path::Path) -> Option<String> {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_name(pid: u32) -> Option<String> {
+    let (program, comm) = program_and_comm(pid);
+    termoth_protocol::linux_process_name(program, comm)
+}
+
+/// What a person is told runs in `pid`: its `comm`, which holds a script's own name, unless that
+/// is only what Node 24 calls its main thread. Never its arguments or environment.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn process_label(pid: u32) -> Option<String> {
+    let (program, comm) = program_and_comm(pid);
+    label_of(program, comm)
+}
+
+#[cfg(target_os = "linux")]
+fn label_of(program: Option<String>, comm: Option<String>) -> Option<String> {
+    match comm {
+        Some(comm) if comm == "MainThread" => {
+            match termoth_protocol::linux_process_name(program, Some(comm.clone())) {
+                // A shell would read as one that only waits.
+                Some(name) if !termoth_protocol::is_shell_or_wrapper(&name) => Some(name),
+                _ => Some(comm),
+            }
+        }
+        Some(comm) if !comm.is_empty() => Some(comm),
+        _ => termoth_protocol::linux_process_name(program, None),
+    }
+}
+
+/// The file name of the program `pid` runs and its `comm`.
+#[cfg(target_os = "linux")]
+fn program_and_comm(pid: u32) -> (Option<String>, Option<String>) {
     let program = std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
         .and_then(|path| name_of_executable(&path))
@@ -350,7 +381,7 @@ pub fn process_name(pid: u32) -> Option<String> {
             .trim_end_matches('\n')
             .to_owned()
     });
-    termoth_protocol::linux_process_name(program, comm)
+    (program, comm)
 }
 
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
@@ -722,10 +753,10 @@ pub(crate) fn member_name(pid: u32) -> Option<String> {
     })
 }
 
-/// [`process_name`], which may be another user's.
+/// [`process_label`], which may be another user's.
 #[cfg(target_os = "linux")]
 pub(crate) fn member_name(pid: u32) -> Option<String> {
-    process_name(pid).filter(|name| !name.is_empty())
+    process_label(pid)
 }
 
 /// Whether what is typed at its terminal may reach `pid`: its input is that terminal, or the OS
@@ -1595,5 +1626,25 @@ mod lineage_tests {
         assert_eq!(table_lineage(own), process_lineage(own));
         assert!(bsd_info(own).is_some());
         assert_eq!(process_lineage(1).map(|init| init.parent_pid), Some(0));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod label_tests {
+    use super::label_of;
+
+    /// What closing asks about: a script must not read as a shell that only waits.
+    #[test]
+    fn a_script_keeps_its_name() {
+        for (program, comm, label) in [
+            ("bash", "script.sh", "script.sh"),
+            ("node", "MainThread", "node"),
+            ("node", "npm", "npm"),
+            ("bash", "bash", "bash"),
+            ("bash", "MainThread", "MainThread"),
+        ] {
+            let told = label_of(Some(program.to_owned()), Some(comm.to_owned()));
+            assert_eq!(told.as_deref(), Some(label), "{program} {comm}");
+        }
     }
 }

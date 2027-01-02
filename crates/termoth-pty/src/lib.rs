@@ -41,6 +41,8 @@ pub use shell_integration::{
     stage_shell_integration_in,
 };
 #[cfg(target_os = "linux")]
+pub use sys::process_label;
+#[cfg(target_os = "linux")]
 pub use sys::process_start_ticks;
 pub use sys::{ProcessLineage, process_cwd, process_exists, process_lineage_reader};
 #[cfg(target_os = "macos")]
