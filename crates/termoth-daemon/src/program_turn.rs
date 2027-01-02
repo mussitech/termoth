@@ -43,7 +43,7 @@ impl ProgramTurn {
         effects: &[VtEffect],
         now: Instant,
         now_ms: u64,
-        foreground_group: impl Fn() -> Option<u32>,
+        foreground_group: Option<u32>,
     ) {
         for effect in effects {
             // A record with an id is one task inside the program, not its turn.
@@ -51,10 +51,9 @@ impl ProgramTurn {
                 && id.is_empty()
             {
                 // Another job reports: nothing said before is about it.
-                let group = foreground_group();
-                if self.group != group {
+                if self.group != foreground_group {
                     *self = Self {
-                        group,
+                        group: foreground_group,
                         ..Self::default()
                     };
                 }
@@ -99,18 +98,17 @@ impl ProgramTurn {
         &mut self,
         needs_you: bool,
         now_ms: u64,
-        foreground_group: impl Fn() -> Option<u32>,
+        foreground_group: Option<u32>,
     ) {
         if !needs_you && self.waiting_ms.is_none() {
             self.wait_ms = None;
             return;
         }
-        let group = foreground_group();
-        if self.wait_group != group {
-            self.wait_group = group;
+        if self.wait_group != foreground_group {
+            self.wait_group = foreground_group;
             self.wait_ms = None;
         }
-        let waits = needs_you || (self.waiting_ms.is_some() && self.group == group);
+        let waits = needs_you || (self.waiting_ms.is_some() && self.group == foreground_group);
         self.wait_ms = waits.then(|| self.wait_ms.unwrap_or(now_ms));
     }
 
@@ -166,7 +164,7 @@ mod tests {
         assert_eq!(turn.activity(at(0)), None);
 
         let say = |turn: &mut ProgramTurn, state, id, secs, group| {
-            turn.observe(&[report(state, id)], at(secs), secs * 1000, || Some(group));
+            turn.observe(&[report(state, id)], at(secs), secs * 1000, Some(group));
         };
 
         say(&mut turn, ProgramStatusState::Idle, "", 0, 1);
@@ -208,7 +206,7 @@ mod tests {
 
         // The terminal's wait, by the pane status each report leaves.
         let pane = |turn: &mut ProgramTurn, needs_you, secs: u64, group| {
-            turn.pane_status(needs_you, secs * 1000, || Some(group));
+            turn.pane_status(needs_you, secs * 1000, Some(group));
             turn.wait_since()
         };
         say(&mut turn, ProgramStatusState::Blocked, "", 80, 2);

@@ -1170,12 +1170,12 @@ impl PaneActor {
         }
 
         let now_ms = now_unix_u64();
+        // Asked once and with no lock held: `agent_states` waits for this one.
+        let foreground_group = self.pty.foreground_group();
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(effects, std::time::Instant::now(), now_ms, || {
-                self.pty.foreground_group()
-            });
+            .observe(effects, std::time::Instant::now(), now_ms, foreground_group);
         let mut state = PaneEffectState {
             title: &mut self.title,
             cwd: &mut self.cwd,
@@ -1192,9 +1192,11 @@ impl PaneActor {
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pane_status(self.status == PaneStatus::NeedsYou, now_ms, || {
-                self.pty.foreground_group()
-            });
+            .pane_status(
+                self.status == PaneStatus::NeedsYou,
+                now_ms,
+                foreground_group,
+            );
 
         for reply_bytes in outcome.write_pty_replies {
             if let Some(input) = &self.input
