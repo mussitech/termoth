@@ -29,6 +29,7 @@ pub mod split_view;
 pub mod steady_press;
 pub(crate) mod tab_row;
 pub mod titlebar;
+pub(crate) mod tool_input;
 pub mod update_pill;
 pub mod window_drag;
 
@@ -674,6 +675,16 @@ pub fn mono_metric_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui
     let (size, line_height) = TermothTheme::type_style_metrics(style);
     let weight = TermothTheme::resolve_font_weight(style.weight);
     (mono_font(weight), size, line_height)
+}
+
+/// `font` drawing each character as itself, for text a person judges before approving it.
+#[must_use]
+pub(crate) fn without_ligatures(mut font: gpui::Font) -> gpui::Font {
+    let mut features = font.features.tag_value_list().to_vec();
+    features.retain(|(tag, _)| tag != "calt" && tag != "liga");
+    features.extend([("calt".to_owned(), 0), ("liga".to_owned(), 0)]);
+    font.features = gpui::FontFeatures(std::sync::Arc::new(features));
+    font
 }
 
 /// Builds a canonical `Figtree` (`tabular-nums`) footer font style helper.
