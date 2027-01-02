@@ -862,7 +862,22 @@ mod tests {
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
         // The next free one, with bytes enough that only the discriminant can be refused.
-        assert!(postcard::from_bytes::<ClientMessage>(&[45, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[47, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        let policy =
+            ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::SetLevel(ApprovalLevel::AskMe));
+        assert_eq!(postcard::to_allocvec(&policy)?, [45, 0, 0]);
+        let resolve = ClientMessage::ResolveApprovalAsPerson {
+            approval_id: ApprovalId(1),
+            expected_payload_sha256: [0; 32],
+            decision: ApprovalDecision::Approve,
+            reason: None,
+        };
+        assert_eq!(postcard::to_allocvec(&resolve)?.first(), Some(&46));
+        let reply = DaemonMessage::ApprovalLevelSet(ApprovalLevel::AskMe);
+        assert_eq!(postcard::to_allocvec(&reply)?, [39, 0]);
+        let reply = DaemonMessage::ApprovalDecisions(Vec::new());
+        assert_eq!(postcard::to_allocvec(&reply)?, [40, 0]);
+        assert_eq!(APPROVAL_POLICY_MIN_MINOR, 23);
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;
         let reply = postcard::to_allocvec(&DaemonMessage::MthopBusState { state })?;
