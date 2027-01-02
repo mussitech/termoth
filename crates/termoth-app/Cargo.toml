@@ -44,6 +44,9 @@ termoth-macos = { path = "../termoth-macos" }
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+interprocess.workspace = true
+
 [build-dependencies]
 # Windows resource compiler, the one GPUI already uses. Declared for every host because the build
 # script decides by target.

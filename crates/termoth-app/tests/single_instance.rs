@@ -91,3 +91,30 @@ fn a_primary_that_never_answers_is_reported() -> TestResult {
         Ok(())
     })
 }
+
+/// Anyone may open a pipe first under the app's name: one with the default, looser DACL stands
+/// for another user's.
+#[cfg(windows)]
+#[test]
+fn a_pipe_that_is_not_ours_does_not_keep_the_app_from_starting() -> TestResult {
+    use interprocess::local_socket::tokio::prelude::*;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
+
+    let dir = TempDir::new("foreign")?;
+    let endpoint = dir.endpoint();
+    Runtime::new()?.block_on(async {
+        let name = endpoint.pipe_name().to_ns_name::<GenericNamespaced>()?;
+        let pipe = ListenerOptions::new().name(name).create_tokio()?;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(stream) = pipe.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let claimed = claim(endpoint.clone(), Limits::DEFAULT).await;
+
+        assert!(matches!(claimed, Claim::Unguarded(_)), "{claimed:?}");
+        Ok(())
+    })
+}

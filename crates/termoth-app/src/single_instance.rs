@@ -13,7 +13,7 @@ use termoth_daemon::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
 use crate::state_persist::default_ui_state_path;
 
@@ -90,33 +90,55 @@ fn endpoint_for(state_dir: &Path, daemon: &IpcEndpoint) -> Option<IpcEndpoint> {
 }
 
 /// Takes the claim, or asks whoever holds it to come to the front. A holder that is starting or
-/// ending is waited for, and the claim taken once it is free.
+/// ending is waited for, and the claim taken once it is free; the whole wait is `limits.total`.
 pub async fn claim(endpoint: IpcEndpoint, limits: Limits) -> Claim {
-    let deadline = Instant::now() + limits.total;
+    timeout(limits.total, take_or_ask(endpoint, limits.answer))
+        .await
+        .unwrap_or(Claim::Unanswered)
+}
+
+async fn take_or_ask(endpoint: IpcEndpoint, answer_limit: Duration) -> Claim {
     loop {
         match IpcListener::bind(endpoint.clone()).await {
             Ok(listener) => return Claim::Primary(listener),
             Err(DaemonError::AlreadyRunning(_)) => {}
             Err(err) => return Claim::Unguarded(err),
         }
-        if matches!(timeout(limits.answer, ask(&endpoint)).await, Ok(true)) {
-            return Claim::Activated;
+        match timeout(answer_limit, ask(&endpoint)).await {
+            Ok(Ok(true)) => return Claim::Activated,
+            // Busy, gone or not ready yet: look again.
+            Ok(Err(err)) if is_not_ours(&err) => return Claim::Unguarded(err),
+            _ => sleep(RETRY_DELAY).await,
         }
-        if Instant::now() >= deadline {
-            return Claim::Unanswered;
-        }
-        sleep(RETRY_DELAY).await;
     }
 }
 
-async fn ask(endpoint: &IpcEndpoint) -> bool {
-    let Ok(mut stream) = connect_endpoint(endpoint).await else {
-        return false;
-    };
+/// Whether the holder answered with an acknowledgement; an error when it could not be reached.
+async fn ask(endpoint: &IpcEndpoint) -> Result<bool, DaemonError> {
+    let mut stream = connect_endpoint(endpoint).await?;
     let mut answer = [0];
-    stream.write_all(&[ACTIVATE]).await.is_ok()
+    Ok(stream.write_all(&[ACTIVATE]).await.is_ok()
         && stream.read_exact(&mut answer).await.is_ok()
-        && answer == [ACTIVATED]
+        && answer == [ACTIVATED])
+}
+
+/// A pipe another user owns, or opened to others, is no instance of this app: waiting for it
+/// would let that user keep the app from starting.
+#[cfg(windows)]
+fn is_not_ours(err: &DaemonError) -> bool {
+    match err {
+        // The owner or DACL check.
+        DaemonError::InvalidEndpoint { .. } => true,
+        DaemonError::Io(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+        _ => false,
+    }
+}
+
+/// The socket sits in an owner-only folder, and a starting primary's is not yet closed to others
+/// for a moment: every failure is worth another look.
+#[cfg(not(windows))]
+fn is_not_ours(_: &DaemonError) -> bool {
+    false
 }
 
 /// Passes each request to come to the front on to `requests`, one at a time, until the app drops

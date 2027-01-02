@@ -5,6 +5,7 @@
 use gpui::{App, Context, Window};
 
 use super::WorkspaceView;
+use super::app_activate::workspace_window;
 use super::workspace_close::CloseTarget;
 
 /// Quits for a person: the shortcut, the menu, the close buttons and, on macOS, the Dock's Quit
@@ -12,10 +13,7 @@ use super::workspace_close::CloseTarget;
 pub fn request_quit(cx: &mut App) {
     // Deferred: a caller may be inside an update of the window.
     cx.defer(|cx| {
-        let window = cx
-            .windows()
-            .into_iter()
-            .find_map(|window| window.downcast::<WorkspaceView>());
+        let window = workspace_window(cx);
         let asked = window.is_some_and(|window| {
             window
                 .update(cx, |view, window, cx| {
