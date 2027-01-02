@@ -7,6 +7,7 @@ use gpui::{App, Context, Window};
 use super::WorkspaceView;
 use super::app_activate::workspace_window;
 use super::workspace_close::CloseTarget;
+use crate::state_persist::UiStateSaver;
 
 /// Quits for a person: the shortcut, the menu, the close buttons and, on macOS, the Dock's Quit
 /// and a scripted quit.
@@ -94,16 +95,22 @@ impl WorkspaceView {
         // From here on terminals end and windows go, and none of that may reach the file. The
         // saver stays, for the write's last try when the app quits.
         self.shared.update(cx, |shared, _| shared.leaving = true);
-        if let Some(saver) = self.ui_state_saver.as_deref() {
-            saver.hurry();
-        }
+        let written = self.ui_state_saver.as_deref().map(UiStateSaver::hurry);
         if !end_terminals {
             cx.quit();
             return;
         }
-        // Bounded: a daemon that does not answer holds the quit for a moment only.
-        let ended = self.shared.read(cx).daemon.end_everything();
+        let shared = self.shared.clone();
         cx.spawn(async move |_, cx| {
+            // The layout is on disk before a terminal ends. Both waits are bounded: a stuck
+            // disk or a silent daemon holds the quit for a moment only.
+            if let Some(written) = written {
+                let waited = cx
+                    .background_executor()
+                    .spawn(async move { written.wait() });
+                waited.await;
+            }
+            let ended = cx.update(|cx| shared.read(cx).daemon.end_everything());
             let _ = ended.await;
             cx.update(|cx| cx.quit());
         })
