@@ -10,8 +10,8 @@ use termoth_redact::RiskClassifier;
 
 use crate::offload::Offload;
 use crate::patch_paths::{Patch, patch_of};
-use crate::project_root::{inside, project_roots, relative};
-use crate::read_only::{ShellReads, is_open_path, read_only};
+use crate::project_root::Projects;
+use crate::read_only::{ShellReads, is_open_path, is_writable_path, read_only};
 use crate::read_tools::reads_open_paths;
 
 /// A call that names more folders than this is not looked into.
@@ -47,7 +47,7 @@ pub(crate) async fn check(
     classifier: &RiskClassifier,
 ) -> Checked {
     let open = |path: &String| path.is_empty() || is_open_path(path, classifier);
-    let written = |path: &String| !path.is_empty() && is_open_path(path, classifier);
+    let written = |path: &String| !path.is_empty() && is_writable_path(path, classifier);
     let tool_reads = reads_open_paths(probes, tool, exact, classifier).await;
     let reads: Option<ShellReads> = tool
         .zip(exact)
@@ -94,7 +94,7 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
     if folders.is_empty() || folders.len() > MAX_RUN_FOLDERS {
         return Found::default();
     }
-    let roots = project_roots(folders.iter().copied());
+    let projects = Projects::of(folders.iter().copied());
     // A relative path says nothing when which of several folders it starts at is not known.
     let single = match folders.as_slice() {
         [folder] => Some(*folder),
@@ -118,7 +118,7 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
     let runs = run_in.as_ref().and_then(|run_in| {
         run_in
             .iter()
-            .map(|run| run.is_dir().then(|| inside(&roots, run)).flatten())
+            .map(|run| run.is_dir().then(|| projects.inside(run)).flatten())
             .collect()
     });
     // With several folders, which one the command runs in is not known.
@@ -132,7 +132,7 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
             let path = base.join(path);
             // A word that names nothing on disk is a revision, or reads nothing.
             if path.symlink_metadata().is_ok() {
-                found.push(inside(&roots, &path)?);
+                found.push(projects.inside(&path)?);
             }
         }
         for file in &reads.files {
@@ -140,19 +140,19 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
             if !file.is_file() {
                 return None;
             }
-            found.push(inside(&roots, &file)?);
+            found.push(projects.inside(&file)?);
         }
         Some(found)
     });
     let edit = context
         .edit
         .as_ref()
-        .and_then(|edit| written_to(&roots, &from(&edit.path)?));
+        .and_then(|edit| written_to(&projects, &from(&edit.path)?));
     let patch = match patch {
         Some(Patch::Writes(paths)) => base.and_then(|base| {
             paths
                 .iter()
-                .map(|path| written_to(&roots, &base.join(path)))
+                .map(|path| written_to(&projects, &base.join(path)))
                 .collect()
         }),
         _ => None,
@@ -168,7 +168,7 @@ fn look(context: &AskContext, reads: Option<&ShellReads>, patch: Option<&Patch>)
 /// Where a write to `named` lands, from its project folder: a file that is there, or one to be
 /// made, with its folders, below a folder that is. `None` when the way from the project holds a
 /// link, or the file has another name elsewhere.
-fn written_to(roots: &[PathBuf], named: &Path) -> Option<String> {
+fn written_to(projects: &Projects, named: &Path) -> Option<String> {
     if named.components().any(|part| part == Component::ParentDir) {
         return None;
     }
@@ -189,10 +189,10 @@ fn written_to(roots: &[PathBuf], named: &Path) -> Option<String> {
     }
     // Links above the project, as `/tmp`, are the same place; one inside it may lead anywhere.
     for dir in existing.ancestors() {
-        if roots.contains(&fs::canonicalize(dir).ok()?) {
+        if projects.is_root(&fs::canonicalize(dir).ok()?) {
             let mut real = fs::canonicalize(existing).ok()?;
             real.extend(named.strip_prefix(existing).ok()?.components());
-            return relative(roots, &real);
+            return projects.relative(&real);
         }
         if dir.symlink_metadata().ok()?.file_type().is_symlink() {
             return None;
@@ -271,6 +271,9 @@ mod tests {
         assert!(edits("repo", &dir.join("alias/src/a.rs").to_string_lossy()).await);
         for (cwd, path) in [
             ("repo", ".env"),
+            ("repo", ".prettierrc"),
+            ("repo", "src/.prettierrc.json"),
+            ("repo", "src/server.key.bak"),
             ("repo", ".github/ci.yml"),
             ("repo", "src/link"),
             ("repo", "away/b"),

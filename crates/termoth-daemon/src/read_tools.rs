@@ -9,7 +9,7 @@ use termoth_protocol::{ExactCommand, ExactPart};
 use termoth_redact::RiskClassifier;
 
 use crate::offload::Offload;
-use crate::project_root::{project_roots, relative};
+use crate::project_root::Projects;
 use crate::read_only::{is_open_name, is_open_path, is_rooted};
 
 /// A lookup on a stalled network mount may never return.
@@ -138,7 +138,7 @@ fn is_open_pattern(pattern: &str, classifier: &RiskClassifier) -> bool {
 /// Where the path leads, from its project: as the disk reads it and as a tool that removes `..`
 /// from the text first would. `None` unless both stay inside and exist as what the tool takes.
 fn resolve(plan: &Plan) -> Option<Vec<String>> {
-    let roots = project_roots(plan.folders.iter().map(PathBuf::as_path));
+    let projects = Projects::of(plan.folders.iter().map(PathBuf::as_path));
     // Which of several folders a relative path starts at is not known.
     let single = match plan.folders.as_slice() {
         [folder] => Some(folder),
@@ -162,7 +162,7 @@ fn resolve(plan: &Plan) -> Option<Vec<String>> {
         if !fits {
             return None;
         }
-        inside.push(relative(&roots, &real)?);
+        inside.push(projects.relative(&real)?);
     }
     Some(inside)
 }

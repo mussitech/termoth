@@ -214,6 +214,9 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
         _ => return None,
     };
     let content = prints_content(words);
+    // `show`, and a `diff` that prints content, also print a blob given by its id.
+    let prints_objects =
+        matches!(words, ["git", "show", ..]) || content && matches!(words, ["git", "diff", ..]);
     let mut reads = ShellReads::default();
     let mut after_dashes = false;
     let mut rest = rest.iter();
@@ -231,6 +234,8 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
                 || !flags.is_empty() && flags.chars().all(|c| options.letters.contains(c))
                 // `head -20`, `git log -5`.
                 || !options.counts.is_empty() && is_number(flags)
+        } else if prints_objects && !after_dashes && !word.contains(':') && !names_a_commit(word) {
+            false
         } else {
             match operands {
                 Operands::No => false,
@@ -258,6 +263,14 @@ fn harmless(words: &[&str], classifier: &RiskClassifier) -> Option<ShellReads> {
     named.then_some(reads)
 }
 
+/// Whether a revision cannot name a blob: `HEAD`, or an ancestor such as `main~2`.
+fn names_a_commit(word: &str) -> bool {
+    word == "HEAD"
+        || word
+            .rsplit_once('~')
+            .is_some_and(|(from, back)| !from.is_empty() && (back.is_empty() || is_number(back)))
+}
+
 fn is_number(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
 }
@@ -272,6 +285,15 @@ const HARMLESS_HIDDEN: [&str; 7] = [
     ".prettierrc.json",
     ".prettierignore",
 ];
+
+/// Of [`HARMLESS_HIDDEN`], those that make a tool run code: a formatter loads the plugins named.
+const LOADS_CODE: [&str; 2] = [".prettierrc", ".prettierrc.json"];
+
+/// A path another agent may approve writing: an [`is_open_path`] that makes nothing run.
+pub(crate) fn is_writable_path(path: &str, classifier: &RiskClassifier) -> bool {
+    let last = path.rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    !LOADS_CODE.contains(&last) && is_open_path(path, classifier)
+}
 
 /// A path inside the folder the command runs in that names nothing hidden or secret, except a
 /// [`HARMLESS_HIDDEN`] file. `:` splits too, as in git's `HEAD:path`.
@@ -340,6 +362,9 @@ mod tests {
             "git log -p -- src/lib.rs",
             "git show --stat HEAD",
             "git show HEAD:src/lib.rs",
+            "git show --stat HEAD~2",
+            "git diff main~ -- src/lib.rs",
+            "cat notes.bak",
             "cat .gitignore",
             "cat web/.prettierrc",
             "cat src/main.rs",
@@ -374,6 +399,18 @@ mod tests {
             "cat .gitignore/x",
             "cat credentials.csv",
             "cat secrets.yaml.bak",
+            "cat prod.tfvars.bak",
+            "cat server.key.bak",
+            "cat id_rsa.bak",
+            "cat auth.json.bak",
+            "cat server.key~",
+            "cat server.pem.orig.bak1",
+            "cat auth.json.save.2030-01-31",
+            "cat config/secrets.yaml.old.~1~",
+            // A blob id prints the whole file, whatever the summary option.
+            "git show --stat 1a2b3c4d",
+            "git show --name-only 1a2b3c4d",
+            "git diff 1a2b3c4d -- src/lib.rs",
             "cat id_rsa",
             "git show HEAD:.env",
             "git log -p",

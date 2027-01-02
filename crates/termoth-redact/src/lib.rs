@@ -14,7 +14,9 @@ pub use redactor::{
     CustomRule, RedactionFinding, RedactionReport, Redactor, is_redaction_marker,
     is_unsafe_invisible_or_control, sha256_prefix4, strip_terminal_escapes_and_invisibles,
 };
-pub use risk::{RiskAssessment, RiskCategory, RiskClassifier, RiskFinding, RiskLevel};
+pub use risk::{
+    RiskAssessment, RiskCategory, RiskClassifier, RiskFinding, RiskLevel, without_backup_endings,
+};
 
 /// Errors returned while constructing redaction or risk-classification automata.
 #[derive(Debug, thiserror::Error)]

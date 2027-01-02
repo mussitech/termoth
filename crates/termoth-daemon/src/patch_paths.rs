@@ -3,6 +3,8 @@
 
 use termoth_protocol::ExactCommand;
 
+use crate::approval_policy::SHELL_TOOLS;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Patch {
     Unreadable,
@@ -19,6 +21,10 @@ const HEADERS: [&str; 4] = [
 
 /// The patch the call applies, `None` when it applies none.
 pub(crate) fn patch_of(tool: &str, exact: &ExactCommand) -> Option<Patch> {
+    // Another tool, as one of an MCP server, may do anything with a text shaped like a patch.
+    if tool != "apply_patch" && !SHELL_TOOLS.contains(&tool) {
+        return None;
+    }
     let words = |part: &termoth_protocol::ExactPart| {
         let words = part.words.iter().map(|word| word.expose());
         words.map(str::to_owned).collect::<Vec<_>>()
@@ -124,5 +130,7 @@ mod tests {
         let heredoc = format!("apply_patch <<'EOF'\n{all}\nEOF");
         assert_eq!(of("Bash", &[&heredoc]), Some(Patch::Unreadable));
         assert_eq!(of("Bash", &["ls"]), None);
+        assert_eq!(of("mcp__db__run", &[all]), None);
+        assert_eq!(of("mcp__db__run", &["apply_patch", all]), None);
     }
 }

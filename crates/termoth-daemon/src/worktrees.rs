@@ -8,33 +8,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_WORKTREES: usize = 256;
 /// Each of the two files holds one path.
 const MAX_LINK_BYTES: u64 = 4096;
 
-/// The other checkouts of the repository `root` is a checkout of, canonical: the main one and
-/// its registered worktrees. None when `root` is not one of them.
-pub(crate) fn sisters(root: &Path) -> Vec<PathBuf> {
-    let Some(common) = common_dir(root) else {
-        return Vec::new();
-    };
-    let main = common
-        .parent()
-        .filter(|main| common_dir(main).as_ref() == Some(&common));
-    let registered = fs::read_dir(common.join("worktrees"))
-        .into_iter()
-        .flatten()
-        .take(MAX_WORKTREES)
-        .filter_map(|entry| worktree_of(&entry.ok()?.path()));
-    main.map(Path::to_path_buf)
-        .into_iter()
-        .chain(registered)
-        .filter(|checkout| checkout != root)
-        .collect()
-}
-
 /// The `.git` folder that `checkout` shares with the other checkouts of its repository.
-fn common_dir(checkout: &Path) -> Option<PathBuf> {
+pub(crate) fn common_dir(checkout: &Path) -> Option<PathBuf> {
     let marker = checkout.join(".git");
     let common = if marker.symlink_metadata().ok()?.is_dir() {
         fs::canonicalize(&marker).ok()?

@@ -9,17 +9,24 @@ const SOURCE: [&str; 20] = [
     "h", "cc", "cpp", "hpp", "cs", "dart",
 ];
 
+/// A backup copy of one is one.
 pub(crate) fn is_secret_name(name: &str) -> bool {
     // Windows drops trailing dots and spaces.
     let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    let (stem, rest) = name.split_once('.').unwrap_or((&name, ""));
+    let bare = termoth_redact::without_backup_endings(&name);
+    holds_secrets(&name) || holds_secrets(bare)
+}
+
+/// `name` is lowercase.
+fn holds_secrets(name: &str) -> bool {
+    let (stem, rest) = name.split_once('.').unwrap_or((name, ""));
     let data = rest
         .rsplit('.')
         .next()
         .is_none_or(|ext| !SOURCE.contains(&ext));
     matches!(stem, "credentials" | "credential" | "secrets" | "secret") && data
         || matches!(
-            name.as_str(),
+            name,
             "_netrc"
                 | "kubeconfig"
                 | "htpasswd"

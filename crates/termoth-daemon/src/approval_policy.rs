@@ -84,7 +84,7 @@ fn fully_known(hook: Option<&HookDetail>, exact: Option<&ExactCommand>) -> bool 
 }
 
 /// Tools that hand a command to a shell.
-const SHELL_TOOLS: [&str; 8] = [
+pub(crate) const SHELL_TOOLS: [&str; 8] = [
     "Bash",
     "PowerShell",
     "Monitor",
