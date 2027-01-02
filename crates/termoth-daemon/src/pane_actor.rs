@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use termoth_protocol::{
     AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice,
-    MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
-    RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
+    MAX_CLIPBOARD_WRITE_BYTES, MAX_FRAME_BYTES, MAX_PANE_TEXT_BYTES, MouseInput, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -16,10 +17,10 @@ use termoth_store::{
     PaneStatus as StorePaneStatus, RowId,
 };
 use termoth_vt::{
-    CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
-    KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, PromptExitCode, RenderColors,
-    RenderDirtyKind, RenderFrameDelta, RunCells, ScrollPosition, SemanticEventKind, VtEffect,
-    VtEngine, VtError,
+    ClipboardEntry, ClipboardLocation, CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane,
+    GridSizePx, KeyModeState, KittyDelta, KittyImageData, KittyPlacement, PaneConfig,
+    ProgramStatusState, PromptExitCode, RenderColors, RenderDirtyKind, RenderFrameDelta, RunCells,
+    ScrollPosition, SemanticEventKind, VtEffect, VtEngine, VtError,
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -139,6 +140,15 @@ enum ResizeOutcome {
 }
 
 pub(crate) enum PaneCmd {
+    Clear,
+    /// The terminal's foreground process group, where the OS has one.
+    ForegroundGroup {
+        reply: oneshot::Sender<Option<u32>>,
+    },
+    /// The history and screen as text, for the person to copy.
+    ReadText {
+        reply: oneshot::Sender<Result<(String, bool), DaemonError>>,
+    },
     Attach {
         req_id: u64,
         client_id: ClientId,
@@ -242,7 +252,8 @@ impl PaneHandle {
         let size = params.request.size;
         let grid_size = terminal_size_to_grid_px(size);
 
-        let vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
+        let mut vt = GhosttyPane::with_config(grid_size, params.pane_config)?;
+        vt.allow_clipboard_write();
         let initial_key_mode = vt.key_mode_state()?;
         let mouse = MouseReporter::new()?;
 
@@ -373,6 +384,7 @@ impl PaneHandle {
             mouse,
             bottom_after_alt: false,
             find: None,
+            clipboard: ClipboardPace::default(),
         };
 
         tokio::spawn(actor.run());
@@ -505,6 +517,43 @@ impl PaneHandle {
         }
         self.scrolls.push(client_id, to);
         Ok(())
+    }
+
+    /// Forgets the history and the screen above the cursor.
+    pub(crate) async fn clear(&self) -> Result<(), DaemonError> {
+        self.cmd_tx
+            .send(PaneCmd::Clear)
+            .await
+            .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    /// The name of the program that reads what is typed, read now.
+    pub(crate) async fn program_in_front(&self) -> Result<Option<String>, DaemonError> {
+        let gone = || DaemonError::PaneNotFound(self.pane_id);
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::ForegroundGroup { reply })
+            .await
+            .map_err(|_| gone())?;
+        let group = answer.await.map_err(|_| gone())?;
+        let Some(first) = self.shell_pid else {
+            return Ok(None);
+        };
+        // The list of processes is read off the server's thread.
+        tokio::task::spawn_blocking(move || crate::front_program::read(first, group))
+            .await
+            .map_err(|_| gone())
+    }
+
+    /// The history and screen as text, and whether the oldest of it was left out.
+    pub(crate) async fn text(&self) -> Result<(String, bool), DaemonError> {
+        let gone = || DaemonError::PaneNotFound(self.pane_id);
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::ReadText { reply })
+            .await
+            .map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())?
     }
 
     /// Asks for a search of the history. The receiver fails once it will not be answered.
@@ -961,6 +1010,35 @@ struct PaneActor {
     /// The one search of the pane: its client, and the request still to answer. The engine holds
     /// that client's search and its mark, and no copy is kept: [`Self::end_find`] drops both.
     find: Option<FindJob>,
+    clipboard: ClipboardPace,
+}
+
+/// Between two clipboard writes of one pane.
+const CLIPBOARD_WRITE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The program's clipboard writes: only the latest waits, and they leave a few a second.
+#[derive(Default)]
+struct ClipboardPace {
+    /// With the time it may leave, set once: output that never pauses must not push it back.
+    waiting: Option<(Instant, ClipboardText)>,
+    sent_at: Option<Instant>,
+}
+
+impl ClipboardPace {
+    fn push(&mut self, text: ClipboardText) {
+        let due = self.waiting.as_ref().map_or_else(
+            || {
+                self.sent_at
+                    .map_or_else(Instant::now, |at| at + CLIPBOARD_WRITE_INTERVAL)
+            },
+            |(due, _)| *due,
+        );
+        self.waiting = Some((due, text));
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.waiting.as_ref().map(|(due, _)| *due)
+    }
 }
 
 struct FindJob {
@@ -1019,6 +1097,8 @@ impl PaneActor {
             let pointer_first = !std::mem::take(&mut pointer_last);
             let finding = self.find.as_ref().is_some_and(|job| job.waiting.is_some());
 
+            let clipboard_deadline = self.clipboard.due();
+
             tokio::select! {
                 biased;
 
@@ -1037,6 +1117,11 @@ impl PaneActor {
                             break;
                         }
                     }
+                }
+
+                // Before the output, which must not hold it back.
+                () = sleep_until_optional(clipboard_deadline), if clipboard_deadline.is_some() => {
+                    self.send_clipboard_write();
                 }
 
                 work = pointer_work(&scrolls, &mouse), if pointer_first => {
@@ -1242,6 +1327,10 @@ impl PaneActor {
             }
         }
 
+        if let Some(text) = outcome.clipboard_write.take() {
+            self.clipboard.push(text);
+        }
+
         for notice in outcome.hook_notices {
             self.broadcast_control_or_event(DaemonMessage::HookEventNotice(notice));
         }
@@ -1286,6 +1375,19 @@ impl PaneActor {
                 if let Some(tx) = reply {
                     let _ = tx.send(());
                 }
+                None
+            }
+            PaneCmd::Clear => {
+                self.handle_clear();
+                None
+            }
+            PaneCmd::ForegroundGroup { reply } => {
+                let _ = reply.send(self.pty.foreground_group());
+                None
+            }
+            PaneCmd::ReadText { reply } => {
+                let text = self.vt.all_text(MAX_PANE_TEXT_BYTES);
+                let _ = reply.send(text.map_err(DaemonError::from));
                 None
             }
             PaneCmd::Resize { size, reply } => {
@@ -1595,6 +1697,17 @@ impl PaneActor {
                 .any(|sub| sub.in_flight_seq.is_none())
         {
             self.flush_render_deltas();
+        }
+    }
+
+    fn handle_clear(&mut self) {
+        match self.vt.clear_screen_and_history() {
+            Ok(true) => {
+                self.end_find();
+                self.viewport_may_have_moved(None);
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(pane_id = %self.pane_id, error = %err, "VT clear error"),
         }
     }
 
@@ -1955,6 +2068,28 @@ impl PaneActor {
         }
     }
 
+    /// Sends the waiting write to the clients that asked for it. It goes behind the control
+    /// messages, which it can so never push out.
+    fn send_clipboard_write(&mut self) {
+        let Some((_, ClipboardText(text))) = self.clipboard.waiting.take() else {
+            return;
+        };
+        self.clipboard.sent_at = Some(Instant::now());
+        let message = DaemonMessage::ClipboardWrite {
+            pane_id: self.pane_id,
+            text,
+        };
+        for sub in self.subscribers.values() {
+            if sub.outbound.takes_clipboard_writes()
+                && let Err(err) = sub
+                    .outbound
+                    .send_clipboard_write(self.pane_id, message.clone())
+            {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "failed to send a clipboard write");
+            }
+        }
+    }
+
     fn broadcast_control_or_event(&mut self, msg: DaemonMessage) {
         if self.subscribers.is_empty() {
             return;
@@ -2014,6 +2149,8 @@ impl PaneActor {
 
     async fn close_and_reap(&mut self, force: bool) -> Result<Option<i32>, DaemonError> {
         self.closing_tx.send_replace(true);
+        // A program may end right after its write; `PaneClosed` takes it along.
+        self.send_clipboard_write();
         self.mouse.forget_held();
         self.input.take();
 
@@ -2110,6 +2247,31 @@ pub struct VtEffectOutcome {
     pub write_pty_replies: Vec<Vec<u8>>,
     pub hook_notices: Vec<HookEventNotice>,
     pub metadata_changed: bool,
+    /// What the program last asked to put on the clipboard. Never logged or stored.
+    pub clipboard_write: Option<ClipboardText>,
+}
+
+/// Text on its way to the clipboard, whose `Debug` does not show it.
+pub struct ClipboardText(String);
+
+impl fmt::Debug for ClipboardText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClipboardText({} bytes)", self.0.len())
+    }
+}
+
+/// The text of a write to the system clipboard; other destinations and types are left alone.
+fn clipboard_text(location: ClipboardLocation, entries: &[ClipboardEntry]) -> Option<String> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.mime.starts_with("text/plain"))?;
+    if location != ClipboardLocation::Standard
+        || entry.data.is_empty()
+        || entry.data.len() > MAX_CLIPBOARD_WRITE_BYTES
+    {
+        return None;
+    }
+    String::from_utf8(entry.data.clone()).ok()
 }
 
 /// Processes drained [`VtEffect`]s from a pane, applying secret redaction to live metadata and
@@ -2128,6 +2290,13 @@ pub fn process_vt_effects_to_store(
         match effect {
             VtEffect::WritePty(bytes) => {
                 outcome.write_pty_replies.push(bytes.clone());
+            }
+            VtEffect::ClipboardWrite {
+                location, entries, ..
+            } => {
+                if let Some(text) = clipboard_text(*location, entries) {
+                    outcome.clipboard_write = Some(ClipboardText(text));
+                }
             }
             VtEffect::TitleChanged(raw_title) => {
                 let redacted = redact_and_bound(redactor, raw_title);
@@ -2234,7 +2403,6 @@ pub fn process_vt_effects_to_store(
             }
             VtEffect::ProgressReport { .. }
             | VtEffect::RenderHold { .. }
-            | VtEffect::ClipboardWrite { .. }
             | VtEffect::ResizeWindowRequest { .. }
             | VtEffect::Reset => {}
         }

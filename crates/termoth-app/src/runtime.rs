@@ -33,8 +33,8 @@ use termoth_protocol::{
     SpawnPaneRequest, TerminalSize, TimelineEventSummary,
 };
 use termoth_redact::Redactor;
-use termoth_ui::SplitAxis;
 use termoth_ui::layout::ProjectId;
+use termoth_ui::{SplitAxis, encode_paste_bytes};
 use termoth_vt::{KeyModeState, RenderFrameDelta};
 use thiserror::Error;
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runtime};
@@ -49,6 +49,7 @@ use crate::control_plane_state::{
 };
 use crate::daemon_settings::{DaemonSettingsChoice, DaemonSettingsCommand, DaemonSettingsFiles};
 use crate::exact_view::{ExactReply, ExactTarget};
+use crate::quote_paths::dropped_paths;
 use crate::settings_link::SettingsLink;
 use crate::state_persist::{LayoutWrite, default_ui_state_path};
 use crate::workspace_view::unix_now_ms;
@@ -491,6 +492,26 @@ pub enum DaemonUiEvent {
         event_seq: u64,
         connection_generation: u64,
     },
+    /// A program asked to put `text` on the clipboard.
+    ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+        connection_generation: u64,
+    },
+    /// Files of a drop whose names could not be typed safely, and the program in front, if
+    /// known.
+    DropLeftOut {
+        left_out: usize,
+        total: usize,
+        program: Option<String>,
+    },
+    /// Answers [`DaemonBridge::copy_pane_text`]: the text, and whether older text was left
+    /// out. `Ok(None)` from a daemon too old to read it.
+    PaneText {
+        pane_id: PaneId,
+        outcome: Result<Option<(String, bool)>, ()>,
+        connection_generation: u64,
+    },
     /// External or shell-integration hook event notice.
     HookEventNotice {
         notice: HookEventNotice,
@@ -695,6 +716,22 @@ impl fmt::Debug for DaemonUiEvent {
                 .field("event_seq", event_seq)
                 .field("connection_generation", connection_generation)
                 .finish(),
+            Self::ClipboardWrite { pane_id, text, .. } => f
+                .debug_struct("ClipboardWrite")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
+                .finish(),
+            Self::DropLeftOut {
+                left_out, total, ..
+            } => f
+                .debug_struct("DropLeftOut")
+                .field("left_out", left_out)
+                .field("total", total)
+                .finish(),
+            Self::PaneText { pane_id, .. } => f
+                .debug_struct("PaneText")
+                .field("pane_id", pane_id)
+                .finish_non_exhaustive(),
             Self::HookEventNotice {
                 notice,
                 connection_generation,
@@ -810,6 +847,14 @@ enum InputAction {
     Bytes(Vec<u8>),
     Scroll(ScrollTo),
     Mouse(MouseInput),
+    Clear,
+    /// Dropped files: their line is written once the daemon has said who reads it.
+    Drop {
+        paths: Vec<PathBuf>,
+        bracketed: bool,
+        /// The app sees an agent in the terminal.
+        agent: bool,
+    },
 }
 
 /// Lossless coalescing queue for VSync `FrameAck(pane_id, seq)` signals, isolated from the
@@ -1692,6 +1737,7 @@ impl DaemonBridge {
                     InstallOutcome::Superseded(stale)
                 } else {
                     let input_client = Arc::clone(&client);
+                    let input_events = event_tx.clone();
                     let input_task = rt.spawn(async move {
                         while let Some(cmd) = input_rx.recv().await {
                             // Never log raw input bytes (security invariant).
@@ -1706,6 +1752,24 @@ impl DaemonBridge {
                                         .await
                                         .map(|_| ())
                                 }
+                                InputAction::Drop {
+                                    paths,
+                                    bracketed,
+                                    agent,
+                                } => {
+                                    type_dropped(
+                                        &input_client,
+                                        cmd.pane_id,
+                                        &paths,
+                                        bracketed,
+                                        agent,
+                                        &input_events,
+                                    )
+                                    .await
+                                }
+                                InputAction::Clear => run_rpc(input_client.clear_pane(cmd.pane_id))
+                                    .await
+                                    .map(|_| ()),
                                 InputAction::Mouse(input) => {
                                     run_rpc(input_client.mouse_input(cmd.pane_id, input))
                                         .await
@@ -2279,6 +2343,27 @@ impl DaemonBridge {
         }
     }
 
+    /// Types the paths of dropped files into `pane_id`, in order with what is typed.
+    pub fn send_dropped_paths(
+        &self,
+        pane_id: PaneId,
+        paths: Vec<PathBuf>,
+        bracketed: bool,
+        agent: bool,
+    ) {
+        let input_tx = self
+            .pane_connection()
+            .and_then(|guard| guard.input_tx.clone());
+        let action = InputAction::Drop {
+            paths,
+            bracketed,
+            agent,
+        };
+        if input_tx.is_none_or(|tx| tx.try_send(InputCommand { pane_id, action }).is_err()) {
+            tracing::debug!(%pane_id, "dropping a file drop: the fast lane is full or closed");
+        }
+    }
+
     /// Whether the daemon takes [`Self::mouse_input`].
     pub fn takes_mouse(&self) -> bool {
         self.pane_connection()
@@ -2333,6 +2418,56 @@ impl DaemonBridge {
         if sent.is_none() {
             tracing::debug!(%pane_id, "dropping a mouse event: no room in the fast lane, or its press had none");
         }
+    }
+
+    /// Clears the history and screen of `pane_id` without waiting for a reply. `false` when the
+    /// connected daemon is too old to do it; nothing is sent then.
+    pub fn clear_pane(&self, pane_id: PaneId) -> bool {
+        let Some(guard) = self.pane_connection() else {
+            return false;
+        };
+        let takes = guard
+            .client
+            .as_ref()
+            .is_some_and(|client| client.takes_clear());
+        if takes
+            && let Some(tx) = guard.input_tx.as_ref()
+            && tx
+                .try_send(InputCommand {
+                    pane_id,
+                    action: InputAction::Clear,
+                })
+                .is_err()
+        {
+            tracing::debug!(%pane_id, "dropping a clear because the fast-lane queue is full or closed");
+        }
+        takes
+    }
+
+    /// Asks for the history and screen of `pane_id`, answered by [`DaemonUiEvent::PaneText`].
+    pub fn copy_pane_text(&self, pane_id: PaneId) {
+        let Some((client, expected_generation)) = self
+            .pane_connection()
+            .and_then(|guard| Some((guard.client.clone()?, guard.generation)))
+        else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let state = Arc::clone(&self.state);
+        self.rt.spawn(async move {
+            let outcome = run_rpc(client.pane_text(pane_id)).await.map_err(|err| {
+                tracing::warn!(%pane_id, error = %err, "failed to read a pane's text");
+            });
+            if is_connection_generation_current(&state, expected_generation) {
+                let _ = event_tx
+                    .send(DaemonUiEvent::PaneText {
+                        pane_id,
+                        outcome,
+                        connection_generation: expected_generation,
+                    })
+                    .await;
+            }
+        });
     }
 
     /// Moves the view of `pane_id` over its history without waiting for a reply.
@@ -2984,6 +3119,40 @@ fn pane_start_reason(message: &str) -> Option<&'static str> {
     .into_iter()
     .find(|&(sent, _)| message == sanitize_ipc_error_message(&DaemonError::LimitExceeded(sent)))
     .map(|(_, reason)| reason)
+}
+
+/// How long the daemon has to say who reads a drop, as what is typed after it waits.
+const FRONT_ANSWER_LIMIT: Duration = Duration::from_millis(500);
+
+/// Types the paths into `pane_id`, quoted for who reads there now; nothing once it is gone.
+async fn type_dropped(
+    client: &DaemonClient,
+    pane_id: PaneId,
+    paths: &[PathBuf],
+    bracketed: bool,
+    agent: bool,
+    events: &async_channel::Sender<DaemonUiEvent>,
+) -> Result<(), DaemonError> {
+    let answer = tokio::time::timeout(FRONT_ANSWER_LIMIT, client.foreground_program(pane_id)).await;
+    let program = match answer {
+        Ok(Ok(program)) => program,
+        Ok(Err(err)) if is_pane_gone(&err) => return Ok(()),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    let (line, left_out) = dropped_paths(paths, program.as_deref(), agent, bracketed);
+    if left_out > 0 {
+        // Never waits: the UI being busy must not hold what is typed.
+        let _ = events.try_send(DaemonUiEvent::DropLeftOut {
+            left_out,
+            total: paths.len(),
+            program,
+        });
+    }
+    let bytes = encode_paste_bytes(&line, bracketed);
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    client.send_input_async(pane_id, bytes).await
 }
 
 async fn run_rpc<T, F>(fut: F) -> Result<T, DaemonError>
@@ -3774,6 +3943,14 @@ fn map_daemon_event(
                 ControlPlaneEventTrigger::Mask(ControlPlaneRefreshMask::ASKS_TIMELINE_AND_HOOKS),
             )
         }
+        DaemonEvent::ClipboardWrite { pane_id, text } => (
+            DaemonUiEvent::ClipboardWrite {
+                pane_id,
+                text,
+                connection_generation,
+            },
+            ControlPlaneEventTrigger::None,
+        ),
         DaemonEvent::HookEventNotice(notice) => (
             DaemonUiEvent::HookEventNotice {
                 notice,
@@ -4142,15 +4319,23 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
         });
     }
     match read_daemon_state(&client).await {
-        Ok((identity, daemon, (existing_panes, pane_tags))) => Ok(Session {
-            client,
-            event_stream,
-            embedded,
-            identity,
-            daemon,
-            existing_panes,
-            pane_tags,
-        }),
+        Ok((identity, daemon, (existing_panes, pane_tags))) => {
+            if let Err(err) = run_rpc(client.accept_clipboard_writes()).await {
+                tracing::debug!(
+                    kind = safe_daemon_error_kind(&err),
+                    "failed to ask for clipboard writes"
+                );
+            }
+            Ok(Session {
+                client,
+                event_stream,
+                embedded,
+                identity,
+                daemon,
+                existing_panes,
+                pane_tags,
+            })
+        }
         Err(err) => {
             tracing::warn!(
                 kind = safe_daemon_error_kind(&err),

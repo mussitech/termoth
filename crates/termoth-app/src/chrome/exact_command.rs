@@ -92,7 +92,7 @@ fn placeholder(style: &BlockStyle, content: &ExactContent, height: f32) -> AnyEl
             style.error.alpha(0.42),
         ),
         ExactContent::Unavailable => (
-            "Exact command not available",
+            "Exact command not available \u{b7} only the redacted text below is shown",
             style.warning,
             style.warning.alpha(0.42),
         ),
@@ -100,21 +100,10 @@ fn placeholder(style: &BlockStyle, content: &ExactContent, height: f32) -> AnyEl
             ("Loading exact command…", style.dim, style.hairline)
         }
     };
-    let mut block = style
+    style
         .block(height, accent)
-        .child(style.status(status.into(), color));
-    if matches!(content, ExactContent::Failed | ExactContent::Unavailable) {
-        block = block.child(
-            div()
-                .pt(px(4.0))
-                .font(style.font.clone())
-                .text_size(style.font_size)
-                .line_height(style.row_height)
-                .text_color(style.dim)
-                .child("Only the redacted text below is shown."),
-        );
-    }
-    block.into_any_element()
+        .child(style.status(status.into(), color).truncate())
+        .into_any_element()
 }
 
 #[derive(Clone)]
@@ -309,7 +298,11 @@ fn block_height(
                 chrome + row_height + footer,
             )
         }
-        ExactContent::Loading | ExactContent::Unavailable | ExactContent::Failed => {
+        // One line: a tall empty block would hide the redacted text, which is all there is.
+        ExactContent::Unavailable | ExactContent::Failed => {
+            return 2.0 * frame_bottom(window) + snapped(window, STATUS_LINE_PX);
+        }
+        ExactContent::Loading => {
             let status = snapped(window, STATUS_LINE_PX);
             (MIN_HEIGHT_PX, frame_height(window) + 2.0 * status)
         }
@@ -475,7 +468,7 @@ impl Element for ExactBlock {
         );
 
         let hidden = on_screen.below + on_screen.clipped;
-        let unit = if hidden == 1 { "line" } else { "lines" };
+        let unit = if hidden == 1 { "row" } else { "rows" };
         let (scroll_line, scroll_color) = if on_screen.clipped > 0 {
             let key = if on_screen.page_down { "PgDn" } else { "PgUp" };
             (
@@ -509,7 +502,6 @@ impl Element for ExactBlock {
             );
         }
         let count = rows.len();
-        let total = if count == 1 { "line" } else { "lines" };
         // Set, not measured: text measured by layout is rounded up.
         let status_height = px(snapped(window, STATUS_LINE_PX));
         let scroll_line = SharedString::from(scroll_line);
@@ -526,6 +518,10 @@ impl Element for ExactBlock {
             }
         };
 
+        let label = format!(
+            "NOT REDACTED, MAY SHOW SECRETS · EXACT COMMAND · {}",
+            lines.lines_label()
+        );
         let lines = Rc::clone(lines);
         let row_style = style.clone();
         let list = uniform_list(self.id.clone(), count, move |range, _, _| {
@@ -545,11 +541,7 @@ impl Element for ExactBlock {
         let mut block = block
             .child(
                 style
-                    .status(
-                        format!("NOT REDACTED, MAY SHOW SECRETS · EXACT COMMAND · {count} {total}")
-                            .into(),
-                        style.dim,
-                    )
+                    .status(label.into(), style.dim)
                     .h(status_height)
                     .truncate(),
             )

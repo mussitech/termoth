@@ -2,8 +2,6 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::ProcessTable;
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use macos::name_of_path;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use other::ProcessTable;
 
@@ -12,11 +10,10 @@ pub(crate) use other::ProcessTable;
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::HashMap;
-    use std::path::Path;
     use std::time::Instant;
 
     use sysinfo::System;
-    use termoth_pty::{process_ids, process_kernel_name, process_path, process_usage};
+    use termoth_pty::{executable_name, process_ids, process_name, process_path, process_usage};
 
     use crate::ProcessRecord;
 
@@ -86,8 +83,9 @@ mod macos {
                 let first_name = match last {
                     Some(last) => last.first_name,
                     None => {
-                        let name = name_of(pid).or_else(|| process_kernel_name(pid));
-                        let Some(name) = name else { continue };
+                        let Some(name) = process_name(pid) else {
+                            continue;
+                        };
                         name
                     }
                 };
@@ -116,27 +114,8 @@ mod macos {
 
         /// The name of `pid` now.
         pub(crate) fn current_name(&self, _system: &System, pid: u32) -> Option<String> {
-            name_of(pid)
+            executable_name(pid)
         }
-    }
-
-    fn name_of(pid: u32) -> Option<String> {
-        name_of_path(&process_path(pid)?)
-    }
-
-    /// The executable's file name. The path has symlinks followed, and the name a process was
-    /// started by is only found among its arguments, so a link reads as its target.
-    // shortcut: a link to a file with another name is known only for `claude` (here) and for GNU
-    // screen, socat and netcat (`shows_another_place`); add a rule when another turns up.
-    pub(crate) fn name_of_path(path: &Path) -> Option<String> {
-        let mut parts = path.iter().rev();
-        let file = parts.next()?;
-        if parts.next().is_some_and(|dir| dir == "versions")
-            && parts.next().is_some_and(|dir| dir == "claude")
-        {
-            return Some("claude".to_owned());
-        }
-        Some(file.to_string_lossy().into_owned())
     }
 }
 

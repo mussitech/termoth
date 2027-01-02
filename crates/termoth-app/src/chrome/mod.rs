@@ -90,6 +90,8 @@ struct TextTooltip {
     lines: Vec<TooltipLine>,
     /// Clear room above the box.
     drop: Pixels,
+    /// Clear room below the box.
+    lift: Pixels,
 }
 
 /// Prints the line count only: the lines carry peer names.
@@ -131,7 +133,7 @@ impl Render for TextTooltip {
                     })
                     .child(line.text.clone())
             }));
-        div().pt(self.drop).child(text)
+        div().pt(self.drop).pb(self.lift).child(text)
     }
 }
 
@@ -140,7 +142,17 @@ pub fn text_tooltip(
     theme: &TermothTheme,
     lines: Vec<impl Into<TooltipLine>>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    tooltip_builder(theme, lines, None)
+    tooltip_builder(theme, lines, None, None)
+}
+
+/// [`text_tooltip`] ending above the bar of `height` at the bottom of the window, so that it does
+/// not cover the bar.
+pub fn text_tooltip_above(
+    theme: &TermothTheme,
+    lines: Vec<impl Into<TooltipLine>>,
+    height: Pixels,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_builder(theme, lines, None, Some(height))
 }
 
 /// [`text_tooltip`] starting under `edge`, a height in the window, so that it does not cover what
@@ -150,13 +162,14 @@ pub fn text_tooltip_below(
     lines: Vec<impl Into<TooltipLine>>,
     edge: Pixels,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    tooltip_builder(theme, lines, Some(edge))
+    tooltip_builder(theme, lines, Some(edge), None)
 }
 
 fn tooltip_builder(
     theme: &TermothTheme,
     lines: Vec<impl Into<TooltipLine>>,
     edge: Option<Pixels>,
+    bar: Option<Pixels>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let theme = theme.clone();
     let lines: Vec<TooltipLine> = lines.into_iter().map(Into::into).collect();
@@ -166,7 +179,17 @@ fn tooltip_builder(
         let drop = edge.map_or(px(0.0), |edge| {
             (edge - window.mouse_position().y).max(px(0.0))
         });
-        cx.new(|_| TextTooltip { theme, lines, drop }).into()
+        // With no room below, GPUI puts it above the pointer: the room below the box lifts it.
+        let lift = bar.map_or(px(0.0), |bar| {
+            (window.mouse_position().y - (window.viewport_size().height - bar)).max(px(0.0))
+        });
+        cx.new(|_| TextTooltip {
+            theme,
+            lines,
+            drop,
+            lift,
+        })
+        .into()
     }
 }
 
@@ -1470,6 +1493,16 @@ pub fn format_secondary_shift_shortcut(key: &str) -> SharedString {
         SharedString::from(format!("⌘⇧{key}"))
     } else {
         SharedString::from(format!("Ctrl+Alt+Shift+{key}"))
+    }
+}
+
+/// The command palette's badge.
+#[must_use]
+pub fn format_palette_shortcut() -> SharedString {
+    if cfg!(target_os = "macos") {
+        format_secondary_shift_shortcut("P")
+    } else {
+        format_primary_shortcut("P")
     }
 }
 

@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use termoth_protocol::{
     AGENT_REPORTS_MIN_MINOR, APP_PRESENCE_MIN_MINOR, APPROVAL_POLICY_MIN_MINOR, AgentReport,
     AppPresence, ApprovalDecision, ApprovalDecisionRecord, ApprovalId, ApprovalLevel,
-    ApprovalPolicyRequest, ClientMessage, DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR,
-    DaemonMessage, DaemonSettings, EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR,
+    ApprovalPolicyRequest, CLEAR_PANE_MIN_MINOR, CLIPBOARD_WRITE_MIN_MINOR, ClientMessage,
+    DAEMON_INFO_MIN_MINOR, DAEMON_SETTINGS_MIN_MINOR, DaemonMessage, DaemonSettings,
+    EXACT_COMMAND_MIN_MINOR, Envelope, ExactCommand, FIND_MIN_MINOR, FOREGROUND_PROGRAM_MIN_MINOR,
     FindOutcome, FindStep, HOOK_HISTORY_MIN_MINOR, HookEventNotice, HookEventSummary, HookHistory,
     HookHistoryQuery, LIST_PACKS_MIN_MINOR, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
     MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
@@ -15,9 +16,9 @@ use termoth_protocol::{
     MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR,
-    PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary, PaneWait,
-    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineEventSummary, encode_frame,
+    PANE_TEXT_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary,
+    PaneWait, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -684,6 +685,67 @@ impl DaemonClient {
             .is_some_and(|minor| *minor >= MOUSE_MIN_MINOR)
     }
 
+    /// Asks for [`DaemonEvent::ClipboardWrite`] on this connection. A daemon too old for it is
+    /// left alone.
+    pub async fn accept_clipboard_writes(&self) -> Result<(), DaemonError> {
+        if self.daemon_minor().await? < CLIPBOARD_WRITE_MIN_MINOR {
+            return Ok(());
+        }
+        self.send_fire_and_forget(ClientMessage::AcceptClipboardWrites)
+            .await
+    }
+
+    /// Whether the daemon is known to take [`Self::clear_pane`].
+    #[must_use]
+    pub fn takes_clear(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= CLEAR_PANE_MIN_MINOR)
+    }
+
+    /// Clears a pane's history and screen without waiting for a reply. `false` from a daemon too
+    /// old to do it.
+    pub async fn clear_pane(&self, pane_id: PaneId) -> Result<bool, DaemonError> {
+        if self.daemon_minor().await? < CLEAR_PANE_MIN_MINOR {
+            return Ok(false);
+        }
+        self.send_fire_and_forget(ClientMessage::ClearPane { pane_id })
+            .await?;
+        Ok(true)
+    }
+
+    /// An attached pane's history and screen as text, and whether the oldest was left out.
+    /// `None` from a daemon too old to read it.
+    pub async fn pane_text(&self, pane_id: PaneId) -> Result<Option<(String, bool)>, DaemonError> {
+        if self.daemon_minor().await? < PANE_TEXT_MIN_MINOR {
+            return Ok(None);
+        }
+        match self
+            .request(ClientMessage::ReadPaneText { pane_id })
+            .await?
+        {
+            DaemonMessage::PaneText {
+                text, truncated, ..
+            } => Ok(Some((text, truncated))),
+            other => Err(unexpected_reply("PaneText", &other)),
+        }
+    }
+
+    /// The program that reads what is typed into `pane_id` now. `None` when it is not certain,
+    /// and from a daemon too old to say.
+    pub async fn foreground_program(&self, pane_id: PaneId) -> Result<Option<String>, DaemonError> {
+        if self.daemon_minor().await? < FOREGROUND_PROGRAM_MIN_MINOR {
+            return Ok(None);
+        }
+        match self
+            .request(ClientMessage::ReadForegroundProgram { pane_id })
+            .await?
+        {
+            DaemonMessage::ForegroundProgram { name, .. } => Ok(name),
+            other => Err(unexpected_reply("ForegroundProgram", &other)),
+        }
+    }
+
     /// Tells an attached pane what the person did with the mouse, without waiting for a reply.
     /// `false` from a daemon too old to take it.
     pub async fn mouse_input(
@@ -1179,6 +1241,9 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
             reason,
         }),
         DaemonMessage::HookEventNotice(notice) => Some(DaemonEvent::HookEventNotice(notice)),
+        DaemonMessage::ClipboardWrite { pane_id, text } => {
+            Some(DaemonEvent::ClipboardWrite { pane_id, text })
+        }
         DaemonMessage::Error { code, message } => Some(DaemonEvent::Error { code, message }),
         DaemonMessage::PaneSpawned { .. }
         | DaemonMessage::PaneAttached { .. }
@@ -1211,6 +1276,8 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::AppPresence { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
+        | DaemonMessage::PaneText { .. }
+        | DaemonMessage::ForegroundProgram { .. }
         | DaemonMessage::DaemonSettings(_)
         | DaemonMessage::ApprovalLevelSet(_)
         | DaemonMessage::ApprovalDecisions(_) => None,
@@ -1231,6 +1298,9 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::ApprovalRequest(_) => "ApprovalRequest",
         DaemonMessage::ApprovalResolved { .. } => "ApprovalResolved",
         DaemonMessage::HookEventNotice(_) => "HookEventNotice",
+        DaemonMessage::ClipboardWrite { .. } => "ClipboardWrite",
+        DaemonMessage::PaneText { .. } => "PaneText",
+        DaemonMessage::ForegroundProgram { .. } => "ForegroundProgram",
         DaemonMessage::Error { .. } => "Error",
         DaemonMessage::Pong { .. } => "Pong",
         DaemonMessage::PaneList { .. } => "PaneList",

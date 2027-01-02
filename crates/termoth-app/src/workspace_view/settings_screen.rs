@@ -199,6 +199,8 @@ impl WorkspaceView {
                 | PaletteCommand::RestartShell
                 | PaletteCommand::ResumeHere
                 | PaletteCommand::ResumeAll
+                | PaletteCommand::SelectAll
+                | PaletteCommand::ClearTerminal
         ) {
             self.leave_settings(window, cx);
         }
@@ -268,10 +270,10 @@ impl WorkspaceView {
         }
     }
 
-    /// A click on a switch gives its row the keyboard.
-    fn focus_clicked_switch(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
+    /// A click on a switch or a radio gives its row the keyboard.
+    fn focus_clicked_row(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
         let clicked = rows_of(self.control_plane.settings_section)
-            .filter(|setting| setting.kind == SettingKind::Switch)
+            .filter(|setting| matches!(setting.kind, SettingKind::Switch | SettingKind::Choices))
             .find(|setting| {
                 let state = self.setting_state(setting, cx);
                 state
@@ -303,6 +305,9 @@ impl WorkspaceView {
             SettingsCommand::AskBeforeClosing(choice) => {
                 self.choose_ask_before_closing(choice, cx);
             }
+            SettingsCommand::PasteWarning(on) => self.set_paste_warning(on, cx),
+            SettingsCommand::CopyOnSelect(on) => self.set_copy_on_select(on, cx),
+            SettingsCommand::ClipboardWrite(on) => self.set_clipboard_write(on, cx),
             SettingsCommand::Updates(on) => {
                 if on != self.update_checks_enabled() {
                     self.toggle_update_checks(cx);
@@ -525,7 +530,7 @@ impl WorkspaceView {
                 Rc::new(move |command, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.settings.option_cursor = None;
-                        this.focus_clicked_switch(&command, cx);
+                        this.focus_clicked_row(&command, cx);
                         this.run_settings_command(command, cx);
                     });
                 })

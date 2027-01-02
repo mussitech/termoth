@@ -70,6 +70,28 @@ pub const MTHOP_DISMISS_MIN_MINOR: u16 = 13;
 /// [`ClientMessage::ScrollPane`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const SCROLL_MIN_MINOR: u16 = 14;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ClearPane`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const CLEAR_PANE_MIN_MINOR: u16 = 24;
+
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::AcceptClipboardWrites`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const CLIPBOARD_WRITE_MIN_MINOR: u16 = 24;
+
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadPaneText`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const PANE_TEXT_MIN_MINOR: u16 = 24;
+
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadForegroundProgram`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const FOREGROUND_PROGRAM_MIN_MINOR: u16 = 24;
+
+/// Most text one [`DaemonMessage::PaneText`] holds; older history is left out.
+pub const MAX_PANE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest text a program may put on the clipboard.
+pub const MAX_CLIPBOARD_WRITE_BYTES: usize = 256 * 1024;
+
 /// Where to move a pane's viewport. The daemon clamps every value to the retained history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScrollTo {
@@ -1316,6 +1338,26 @@ pub enum ClientMessage {
         decision: ApprovalDecision,
         reason: Option<String>,
     },
+    /// Forgets a pane's history and the screen above its cursor. Nothing on the alternate
+    /// screen. Send only when the daemon's `Pong` reports at least [`CLEAR_PANE_MIN_MINOR`].
+    ClearPane {
+        pane_id: PaneId,
+    },
+    /// This connection takes [`DaemonMessage::ClipboardWrite`] for the panes it is attached to.
+    /// Send only when the daemon's `Pong` reports at least [`CLIPBOARD_WRITE_MIN_MINOR`].
+    AcceptClipboardWrites,
+    /// Asks an attached pane for its history and screen as text, answered by
+    /// [`DaemonMessage::PaneText`]. Send only when the daemon's `Pong` reports at least
+    /// [`PANE_TEXT_MIN_MINOR`].
+    ReadPaneText {
+        pane_id: PaneId,
+    },
+    /// Asks which program reads what is typed into a pane now, answered by
+    /// [`DaemonMessage::ForegroundProgram`]. Send only when the daemon's `Pong` reports at least
+    /// [`FOREGROUND_PROGRAM_MIN_MINOR`].
+    ReadForegroundProgram {
+        pane_id: PaneId,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1421,6 +1463,19 @@ impl fmt::Debug for ClientMessage {
                 .field("approval_id", approval_id)
                 .field("decision", decision)
                 .field("reason_len", &reason.as_ref().map(String::len))
+                .finish(),
+            Self::AcceptClipboardWrites => f.write_str("AcceptClipboardWrites"),
+            Self::ReadPaneText { pane_id } => f
+                .debug_struct("ReadPaneText")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::ReadForegroundProgram { pane_id } => f
+                .debug_struct("ReadForegroundProgram")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::ClearPane { pane_id } => f
+                .debug_struct("ClearPane")
+                .field("pane_id", pane_id)
                 .finish(),
             Self::ListMthopSessionAccounts => f.write_str("ListMthopSessionAccounts"),
             Self::SetDaemonSettings(settings) => {
@@ -1542,6 +1597,10 @@ impl ClientMessage {
             | Self::ReadAgentReports
             | Self::ReadAgentStates
             | Self::AppPresence(_)
+            | Self::ClearPane { .. }
+            | Self::AcceptClipboardWrites
+            | Self::ReadPaneText { .. }
+            | Self::ReadForegroundProgram { .. }
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings
@@ -1723,11 +1782,51 @@ pub enum DaemonMessage {
     /// Unsolicited: the level in force, once a connection of at least
     /// [`crate::APPROVAL_POLICY_MIN_MINOR`] sends its first request, and again on each change.
     ApprovalLevelChanged(ApprovalLevel),
+    /// A program asked to put `text` on the clipboard (OSC 52). Sent only after
+    /// [`ClientMessage::AcceptClipboardWrites`]; whether it is written is the receiver's choice.
+    ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+    },
+    /// Reply to [`ClientMessage::ReadPaneText`].
+    PaneText {
+        pane_id: PaneId,
+        text: String,
+        /// The oldest of the history did not fit in [`MAX_PANE_TEXT_BYTES`].
+        truncated: bool,
+    },
+    /// Reply to [`ClientMessage::ReadForegroundProgram`]: the program's file name, never its
+    /// arguments. `None` when it is not certain.
+    ForegroundProgram {
+        pane_id: PaneId,
+        name: Option<String>,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // The text is the program's and may be a secret.
+            Self::ClipboardWrite { pane_id, text } => f
+                .debug_struct("ClipboardWrite")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
+                .finish(),
+            Self::PaneText {
+                pane_id,
+                text,
+                truncated,
+            } => f
+                .debug_struct("PaneText")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
+                .field("truncated", truncated)
+                .finish(),
+            Self::ForegroundProgram { pane_id, name } => f
+                .debug_struct("ForegroundProgram")
+                .field("pane_id", pane_id)
+                .field("name", name)
+                .finish(),
             Self::FindResult { pane_id, .. } => f
                 .debug_struct("FindResult")
                 .field("pane_id", pane_id)
@@ -1937,7 +2036,11 @@ impl DaemonMessage {
     /// Returns the recommended IPC [`Lane`] for this daemon message.
     pub const fn default_lane(&self) -> Lane {
         match self {
-            Self::PaneAttached { .. } | Self::TimelineList { .. } => Lane::Snapshot,
+            // Clipboard text too: it must not go ahead of control messages nor fill their queue.
+            Self::PaneAttached { .. }
+            | Self::TimelineList { .. }
+            | Self::ClipboardWrite { .. }
+            | Self::PaneText { .. } => Lane::Snapshot,
             Self::RenderDelta(_) => Lane::RenderDelta,
             Self::PaneStatusUpdate(_)
             | Self::ApprovalRequest(_)
@@ -1978,6 +2081,7 @@ impl DaemonMessage {
             | Self::ApprovalDecisions(_)
             | Self::MthopSessionAccounts { .. }
             | Self::FindResult { .. }
+            | Self::ForegroundProgram { .. }
             | Self::ShutdownAck => Lane::ControlInput,
         }
     }

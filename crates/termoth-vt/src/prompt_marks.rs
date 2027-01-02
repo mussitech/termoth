@@ -162,6 +162,16 @@ impl PromptMarks {
         }
     }
 
+    /// The first row of the prompt that waits for a command, as [`TrackedRow::screen_row`]
+    /// counts them.
+    pub(crate) fn waiting_prompt_row(&self) -> Option<u32> {
+        let mark = self.0.last()?;
+        if mark.running || mark.exit_code.is_some() {
+            return None;
+        }
+        mark.row.screen_row()
+    }
+
     /// The codes of the prompts among the `rows` visible ones.
     ///
     /// # Safety

@@ -6,8 +6,9 @@ use termoth_ui::TermothTheme;
 use super::row::{settings_row, settings_section};
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::{
-    format_primary_alt_shortcut, format_primary_shortcut, format_secondary_shift_shortcut,
-    format_split_down_shortcut, format_text_size_shortcut, keycap_badge,
+    format_palette_shortcut, format_primary_alt_shortcut, format_primary_shortcut,
+    format_secondary_shift_shortcut, format_split_down_shortcut, format_text_size_shortcut,
+    keycap_badge,
 };
 
 /// A title and what is pressed.
@@ -23,7 +24,7 @@ pub fn shortcut_groups() -> [(&'static str, Vec<Shortcut>); 4] {
         ("Split down", format_split_down_shortcut()),
         ("Toggle pane zoom", format_secondary_shift_shortcut("Z")),
         ("Close active pane", format_primary_shortcut("W")),
-        ("Command palette", format_primary_shortcut("K")),
+        ("Command palette", format_palette_shortcut()),
         ("Pending asks hub", format_primary_shortcut("J")),
         (
             "Go to next waiting tab",
@@ -43,6 +44,11 @@ pub fn shortcut_groups() -> [(&'static str, Vec<Shortcut>); 4] {
         ("Bigger terminal text", format_text_size_shortcut("+")),
         ("Smaller terminal text", format_text_size_shortcut("-")),
         ("Default terminal text size", format_text_size_shortcut("0")),
+        ("Select all", format_primary_shortcut("A")),
+        ("Clear terminal", format_primary_shortcut("K")),
+        ("Next tab", "Ctrl+Tab".into()),
+        ("Previous tab", "Ctrl+Shift+Tab".into()),
+        ("Last tab", format_primary_shortcut("9")),
     ];
     let focus = vec![
         ("Focus pane left", format_primary_alt_shortcut("←")),

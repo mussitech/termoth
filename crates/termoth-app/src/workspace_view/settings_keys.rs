@@ -5,6 +5,7 @@ use std::time::Instant;
 use gpui::{Context, Keystroke, Modifiers, Window, px};
 
 use super::settings_screen::{rows_of, search};
+use super::text_keys::is_palette_shortcut;
 use super::{
     WorkspaceView, font_zoom_command, is_chrome_primary_modifier,
     is_chrome_secondary_shift_modifier, is_hook_inspector_shortcut, is_settings_shortcut_key,
@@ -67,8 +68,11 @@ impl WorkspaceView {
         // The window's own shortcuts. One that opens over Settings leaves it open, and one that
         // shows a terminal closes it itself, so a tab number with no tab does nothing.
         let any = |keys: &[&str]| keys.iter().any(|other| key.eq_ignore_ascii_case(other));
-        if (primary && (parse_tab_shortcut_index(key).is_some() || any(&["n", "t", "k", "j", "b"])))
+        // `Cmd+K` is not here: it clears the terminal, which Settings covers.
+        if (primary && (parse_tab_shortcut_index(key).is_some() || any(&["n", "t", "j", "b"])))
             || (is_chrome_secondary_shift_modifier(&mods) && any(&["n", "v", "u", "m"]))
+            || is_palette_shortcut(&mods, key)
+            || (key == "tab" && mods.control && !mods.platform && !mods.alt)
         {
             return false;
         }

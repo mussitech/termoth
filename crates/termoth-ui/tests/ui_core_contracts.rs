@@ -10,8 +10,8 @@ use termoth_ui::{
     MAX_VIEWPORT_TEXT_BYTES, MAX_WORKSPACE_NAME_CHARS, MIN_SPLIT_RATIO, ProjectId, SelectionMode,
     SessionBadgeKind, SplitAxis, SplitBranch, SplitDirection, SplitNode, TabId, TerminalSelection,
     TerminalViewport, ViewportError, ViewportSearch, WorkspaceTree, address_to_open,
-    detect_session_badge, encode_paste_bytes, link_at, link_card, path_at, sanitize_hyperlink_uri,
-    shape_mono_run, smart_session_title,
+    detect_session_badge, encode_paste_bytes, link_at, link_card, paste_needs_warning, path_at,
+    sanitize_hyperlink_uri, shape_mono_run, smart_session_title,
 };
 use termoth_vt::{
     CellRun, CellStyle, CursorSnapshot, CursorStyle, DirtyRow, GhosttyPane, GridPos, GridSizePx,
@@ -946,6 +946,17 @@ fn paste_sanitization_selection_and_bounded_search_contract() -> Result<(), Box<
         .get(6..wrapped_bomb.len().saturating_sub(6))
         .ok_or("missing nested bomb inner slice")?;
     assert!(!inner_bomb.contains(&0x1b) && !inner_bomb.contains(&0x00));
+
+    // No control character but tab and line breaks is ever sent: `^C` would end a bracketed
+    // paste in a line editor and let what follows run. With one, the person is asked first.
+    let interrupting = "x\x03\r\n\tcommand\x7f\u{0090}\n";
+    assert_eq!(
+        encode_paste_bytes(interrupting, true),
+        b"\x1b[200~x\r\n\tcommand\n\x1b[201~"
+    );
+    assert_eq!(encode_paste_bytes(interrupting, false), b"x\r\tcommand\n");
+    assert!(paste_needs_warning(interrupting, true));
+    assert!(!paste_needs_warning("a\tb\r\nc\n", true));
 
     // 2. Selection normalization, word/line expansion, emoji/ZWJ columns, and combining cap.
     let mut viewport = TerminalViewport::new(40, 6)?;

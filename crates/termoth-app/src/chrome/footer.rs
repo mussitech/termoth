@@ -13,7 +13,7 @@ use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, chrome_hairline, footer_font,
     format_display_path, format_pane_status_label, is_compact_chrome, mono_metric_font,
     pane_status_to_cursor_state, status_dot, telemetry_bar_color, telemetry_text_color,
-    text_tooltip,
+    text_tooltip, text_tooltip_above,
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
 
@@ -57,6 +57,8 @@ pub struct FooterModel {
     pub dialog_open: bool,
     /// Latest daemon error, shown in place of the working directory until dismissed.
     pub error_notice: Option<SharedString>,
+    /// `error_notice` says something that failed, not only what happened.
+    pub notice_is_error: bool,
 }
 
 /// Responsive viewport state passed into [`render_footer`].
@@ -238,14 +240,17 @@ pub fn render_footer(
         let hover_fg = theme.colors.papel;
         let mut segment = div()
             .id("footer-daemon-error")
-            .max_w(px(420.0))
             // Room for the dismiss control and some text at the narrowest window.
             .min_w(px(96.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .text_color(theme.colors.erro)
+            .text_color(if model.notice_is_error {
+                theme.colors.erro
+            } else {
+                theme.colors.papel
+            })
             .child(div().min_w(px(0.0)).truncate().child(error.clone()))
             .child(
                 // Only this dismisses: a click on a cut error must not lose it.
@@ -262,7 +267,8 @@ pub fn render_footer(
                     .child("×"),
             );
         if !model.dialog_open {
-            segment = segment.tooltip(text_tooltip(theme, vec![error.clone()]));
+            let height = theme.geometry.footer_height;
+            segment = segment.tooltip(text_tooltip_above(theme, vec![error.clone()], height));
         }
         left = left.child(sep()).child(segment);
     } else if !compact_chrome && !model.cwd_display.is_empty() {

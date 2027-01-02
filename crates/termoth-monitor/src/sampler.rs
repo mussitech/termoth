@@ -476,7 +476,7 @@ mod tests {
         // Older `claude` installs are a link to a file named by its version.
         #[cfg(target_os = "macos")]
         assert_eq!(
-            crate::processes::name_of_path("/a/claude/versions/2.1.5".as_ref()).as_deref(),
+            termoth_pty::name_of_executable("/a/claude/versions/2.1.5".as_ref()).as_deref(),
             Some("claude")
         );
         Ok(())

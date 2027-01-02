@@ -75,7 +75,12 @@ pub(crate) struct EffectSink {
     render_hold: bool,
     kitty_reset_pending: bool,
     allow_clipboard_write: bool,
+    /// The clipboard write last queued may still be refused by the terminal's own answer.
+    write_unanswered: bool,
 }
+
+/// How OSC 5522 starts telling a program that its write was refused. OSC 52 answers nothing.
+const KITTY_WRITE_REFUSED: &[u8] = b"\x1b]5522;type=write:status=EPERM";
 
 impl EffectSink {
     fn new(grid_size: GridSizePx) -> Self {
@@ -92,10 +97,31 @@ impl EffectSink {
             render_hold: false,
             kitty_reset_pending: false,
             allow_clipboard_write: false,
+            write_unanswered: false,
+        }
+    }
+
+    /// Queues what the program asked to copy. OSC 5522 answers right after the write callback
+    /// returns, before anything else is queued, and that answer takes the write back.
+    fn push_clipboard_write(&mut self, effect: Option<VtEffect>) {
+        self.write_unanswered = false;
+        if let Some(effect) = effect
+            && effect_approx_bytes(&effect) <= MAX_QUEUE_BYTES
+        {
+            self.push_effect(effect);
+            self.write_unanswered = true;
         }
     }
 
     fn push_effect(&mut self, effect: VtEffect) {
+        if core::mem::take(&mut self.write_unanswered)
+            && matches!(&effect, VtEffect::WritePty(bytes) if bytes.starts_with(KITTY_WRITE_REFUSED))
+            && let Some(refused) = self.queue.pop_back()
+        {
+            self.queue_bytes = self
+                .queue_bytes
+                .saturating_sub(effect_approx_bytes(&refused));
+        }
         let item_bytes = effect_approx_bytes(&effect);
         if item_bytes > MAX_QUEUE_BYTES {
             self.dropped_effects = self.dropped_effects.saturating_add(1);
@@ -302,6 +328,13 @@ impl OwnedEffectSink {
     #[inline]
     pub(crate) fn as_userdata(&self) -> *mut c_void {
         self.raw.cast::<c_void>()
+    }
+
+    pub(crate) fn allow_clipboard_write(&mut self) {
+        // SAFETY: Exclusive `&mut self` guarantees no terminal callback is executing.
+        unsafe {
+            (*self.raw).allow_clipboard_write = true;
+        }
     }
 
     pub(crate) fn set_grid_size(&mut self, grid_size: GridSizePx) {
@@ -974,7 +1007,7 @@ unsafe extern "C" fn on_clipboard_write(
             unsafe { (*userdata.cast::<EffectSink>()).allow_clipboard_write }
         };
 
-        if allow_write {
+        let write_effect = if allow_write {
             let location = match req.location {
                 GHOSTTY_CLIPBOARD_LOCATION_STANDARD => ClipboardLocation::Standard,
                 GHOSTTY_CLIPBOARD_LOCATION_SELECTION => ClipboardLocation::Selection,
@@ -1012,24 +1045,18 @@ unsafe extern "C" fn on_clipboard_write(
                 }
             }
 
-            if within_budget {
-                let name = ghostty_string_to_bounded(req.name, MAX_EFFECT_STRING_BYTES);
-                // SAFETY: `userdata` points to `EffectSink`; borrow drops strictly before `reply_fn`.
-                unsafe {
-                    with_sink_mut(userdata, |sink| {
-                        sink.push_effect(VtEffect::ClipboardWrite {
-                            location,
-                            entries,
-                            name,
-                            granted: req.granted,
-                        });
-                    });
-                }
-            }
-        }
+            within_budget.then(|| VtEffect::ClipboardWrite {
+                location,
+                entries,
+                name: ghostty_string_to_bounded(req.name, MAX_EFFECT_STRING_BYTES),
+                granted: req.granted,
+            })
+        } else {
+            None
+        };
 
         // Reply strictly AFTER any `EffectSink` borrow has ended, because `reply_fn`
-        // may synchronously re-enter `on_write_pty` to transmit OSC 5522 status.
+        // may synchronously re-enter a callback.
         if let Some(reply_fn) = req.reply {
             let mut reply = GhosttyClipboardWriteReply::init_sized();
             reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
@@ -1038,6 +1065,9 @@ unsafe extern "C" fn on_clipboard_write(
             // and no Rust reference to `EffectSink` is active.
             unsafe { reply_fn(write, &raw const reply) };
         }
+
+        // SAFETY: the reply has returned, so no other reference to the sink exists.
+        unsafe { with_sink_mut(userdata, |sink| sink.push_clipboard_write(write_effect)) };
     });
 }
 

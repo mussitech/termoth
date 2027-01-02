@@ -11,12 +11,17 @@ mod held_keys;
 mod local_files;
 mod mthop_notice;
 mod new_terminals;
+mod paste;
+mod path_drop;
 mod quota;
 mod resume;
 mod settings_keys;
 mod settings_screen;
 mod settings_values;
+mod tab_keys;
 mod terminal_font;
+mod terminal_menu;
+mod text_keys;
 mod update_flow;
 mod workspace_close;
 
@@ -62,6 +67,7 @@ use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
 use self::notifications::Notifications;
+use self::paste::Pastes;
 use self::reduced_motion::Motion;
 use self::resume::ResumeState;
 use self::settings_screen::SettingsScreen;
@@ -160,6 +166,8 @@ use crate::tab_recall::{add_split_tab, split_of};
 use crate::terminal_font::FontCommand;
 pub use app_quit::request_quit;
 use held_keys::{ArrowDown, EnterRepeatGuard};
+pub use paste::PASTE_WARNING_DEFAULT;
+pub use text_keys::{CLIPBOARD_WRITE_DEFAULT, COPY_ON_SELECT_DEFAULT};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -469,6 +477,8 @@ struct FooterNotices {
     daemon: Option<DaemonNotice>,
     /// An action was refused for lack of a daemon; not true once one answers.
     offline: bool,
+    /// What happened to the clipboard; not an error.
+    clipboard: Option<String>,
 }
 
 impl FooterNotices {
@@ -506,6 +516,15 @@ impl FooterNotices {
         self.restart = None;
     }
 
+    fn has_error(&self) -> bool {
+        self.resume.is_some()
+            || self.resume_slow
+            || self.update.is_some()
+            || self.restart.is_some()
+            || self.daemon.is_some()
+            || self.offline
+    }
+
     fn text(&self) -> Option<String> {
         let said = [
             self.layout,
@@ -516,6 +535,7 @@ impl FooterNotices {
             self.restart.as_ref().map(|notice| notice.text.as_str()),
             self.daemon.as_ref().map(|notice| notice.text.as_str()),
             self.offline.then_some(NOT_CONNECTED_NOTICE),
+            self.clipboard.as_deref(),
         ];
         let said: Vec<&str> = said.into_iter().flatten().collect();
         (!said.is_empty()).then(|| said.join(" · "))
@@ -542,6 +562,7 @@ enum Confirmation {
     CloseWorkspace,
     DaemonRestart,
     ForgetPeers,
+    Paste,
 }
 
 /// Root GPUI desktop shell view owning the workspace split tree, live 120Hz [`TerminalCanvas`]
@@ -675,6 +696,10 @@ pub struct WorkspaceView {
     section_motion: HashMap<ProjectId, SectionMotion>,
     terminal_font: TerminalFont,
     new_terminals: NewTerminals,
+    pastes: Pastes,
+    /// "Copy on select".
+    copy_on_select: crate::state_persist::SavedSwitch,
+    clipboard_write: crate::state_persist::SavedSwitch,
     daemon_settings: DaemonSettingsChoice,
     daemon_unsaved: DaemonUnsaved,
     default_cwd: PathBuf,
@@ -1035,6 +1060,9 @@ impl WorkspaceView {
             notifications: Notifications::new(),
             terminal_font: TerminalFont::new(choices.terminal_font, cx),
             new_terminals: NewTerminals::new(choices.new_terminals),
+            pastes: Pastes::new(choices.paste_warning),
+            copy_on_select: crate::state_persist::SavedSwitch::new(choices.copy_on_select),
+            clipboard_write: crate::state_persist::SavedSwitch::new(choices.clipboard_write),
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
@@ -1337,7 +1365,7 @@ impl WorkspaceView {
 
     /// Each menu or modal, whether it is open. A new one goes here: it then takes the focus
     /// from the terminal, and a held key that closes it stops there.
-    fn overlays(&self) -> [bool; 11] {
+    fn overlays(&self) -> [bool; 12] {
         [
             self.context_menu.is_some(),
             self.palette.open,
@@ -1350,6 +1378,7 @@ impl WorkspaceView {
             self.update.dialog_open(),
             self.quota.sheet_open(),
             self.workspace_close.is_some(),
+            self.pastes.dialog.is_some(),
         ]
     }
 
@@ -1417,6 +1446,7 @@ impl WorkspaceView {
         self.workspace_close = None;
         self.workspace_close_check = None;
         self.update.close_dialog();
+        self.pastes.dialog = None;
         self.monitor_modal_open = false;
         self.inline_rename = None;
         self.blur_agent_composer();
@@ -1789,6 +1819,9 @@ impl WorkspaceView {
                     .iter()
                     .any(|p| p.id == project_id && p.tabs.iter().any(|t| t.id == tab_id)),
                 ContextMenuKind::Pane {
+                    tab_id, pane_id, ..
+                }
+                | ContextMenuKind::Terminal {
                     tab_id, pane_id, ..
                 } => self
                     .workspace
@@ -3625,6 +3658,8 @@ impl WorkspaceView {
             age = dialog.age;
             can_confirm = dialog.plan().is_some();
             (Confirmation::ForgetPeers, dialog.focus)
+        } else if let Some(dialog) = self.pastes.dialog.as_ref() {
+            (Confirmation::Paste, button(dialog.confirm_focused))
         } else {
             return false;
         };
@@ -3674,6 +3709,8 @@ impl WorkspaceView {
             (Confirmation::DaemonRestart, false) => self.cancel_daemon_restart(window, cx),
             (Confirmation::ForgetPeers, true) => self.confirm_forget_peers(window, cx),
             (Confirmation::ForgetPeers, false) => self.cancel_forget_peers(window, cx),
+            (Confirmation::Paste, true) => self.confirm_paste(window, cx),
+            (Confirmation::Paste, false) => self.cancel_paste(window, cx),
         }
         true
     }
@@ -3689,6 +3726,8 @@ impl WorkspaceView {
             dialog.restart_focused = confirm;
         } else if let Some(dialog) = self.peer_forget.dialog.as_mut() {
             dialog.focus = focus;
+        } else if let Some(dialog) = self.pastes.dialog.as_mut() {
+            dialog.confirm_focused = confirm;
         }
     }
 
@@ -3846,6 +3885,10 @@ impl WorkspaceView {
             self.ask_before_closing.load(choices.ask_before_closing);
             self.terminal_font.saved.load(&choices.terminal_font);
             self.new_terminals.saved.load(&choices.new_terminals);
+            self.pastes.warning.load(choices.paste_warning);
+            self.copy_on_select.load(choices.copy_on_select);
+            self.clipboard_write.load(choices.clipboard_write);
+            self.apply_copy_on_select(cx);
         }
         self.apply_terminal_font(cx);
         self.persisted_hydrated = false;
@@ -3928,6 +3971,7 @@ impl WorkspaceView {
     fn handle_canvas_event(
         &mut self,
         pane_id: PaneId,
+        canvas: &Entity<TerminalCanvas>,
         event: &TerminalCanvasEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3943,6 +3987,13 @@ impl WorkspaceView {
                 }
                 self.resume.memory.note_input(pane_id);
                 self.daemon.send_input_async(pane_id, bytes.clone());
+            }
+            TerminalCanvasEvent::Paste(bytes) => self.send_pasted(pane_id, bytes, cx),
+            TerminalCanvasEvent::CopyAll => self.copy_all(pane_id, cx),
+            TerminalCanvasEvent::ConfirmPaste(text) => {
+                if self.takes_paste(cx) {
+                    self.ask_paste(canvas, text, window, cx);
+                }
             }
             TerminalCanvasEvent::Resize(size) => {
                 let prev = self.last_reported_sizes.get(&pane_id).copied();
@@ -3991,6 +4042,7 @@ impl WorkspaceView {
                     || self.peer_forget.dialog.is_some()
                     || self.update.dialog_open()
                     || self.workspace_close.is_some()
+                    || self.pastes.dialog.is_some()
                     || self.quota.sheet_open()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
@@ -3999,6 +4051,13 @@ impl WorkspaceView {
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
             TerminalCanvasEvent::Scroll(to) => self.daemon.scroll_pane(pane_id, *to),
+            TerminalCanvasEvent::ContextMenu(position) => {
+                if !self.has_overlay()
+                    && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+                {
+                    self.open_terminal_menu(pane_id, *position, window, cx);
+                }
+            }
             TerminalCanvasEvent::Mouse(input) => {
                 let covered = self.has_overlay()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
@@ -4590,6 +4649,35 @@ impl WorkspaceView {
                 }
             }
             // The control plane refresh this notice triggers happens in the runtime.
+            DaemonUiEvent::ClipboardWrite {
+                pane_id,
+                text,
+                connection_generation,
+            } => {
+                if self.daemon.accept_connection(connection_generation) {
+                    self.apply_clipboard_write(pane_id, text, window, cx);
+                }
+            }
+            DaemonUiEvent::DropLeftOut {
+                left_out,
+                total,
+                program,
+            } => {
+                self.notices.daemon_failed(DaemonNotice {
+                    text: path_drop::left_out_notice(left_out, total, program.as_deref()),
+                    important: false,
+                });
+                cx.notify();
+            }
+            DaemonUiEvent::PaneText {
+                outcome,
+                connection_generation,
+                ..
+            } => {
+                if self.daemon.accept_connection(connection_generation) {
+                    self.apply_pane_text(outcome, cx);
+                }
+            }
             DaemonUiEvent::HookEventNotice { .. } => {}
             DaemonUiEvent::ApprovalResolved {
                 approval_id,
@@ -5146,11 +5234,16 @@ impl WorkspaceView {
                 let canvas = cx.new(|cx| {
                     let mut canvas = TerminalCanvas::from_viewport(pane_id, viewport, cx);
                     self.terminal_font.apply_to(&mut canvas, cx);
+                    canvas.set_copy_on_select(
+                        self.copy_on_select
+                            .choice
+                            .unwrap_or(text_keys::COPY_ON_SELECT_DEFAULT),
+                    );
                     canvas
                 });
                 let canvas_sub =
-                    cx.subscribe_in(&canvas, window, move |view, _canvas, event, window, cx| {
-                        view.handle_canvas_event(pane_id, event, window, cx);
+                    cx.subscribe_in(&canvas, window, move |view, canvas, event, window, cx| {
+                        view.handle_canvas_event(pane_id, canvas, event, window, cx);
                     });
                 Some(slot.insert(PaneEntry {
                     canvas,
@@ -6025,6 +6118,11 @@ impl WorkspaceView {
         self.leave_settings_for(&cmd, window, cx);
         match cmd {
             PaletteCommand::QuickTerminal => self.action_quick_terminal(window, cx),
+            PaletteCommand::SelectAll
+            | PaletteCommand::ClearTerminal
+            | PaletteCommand::NextTab
+            | PaletteCommand::PreviousTab
+            | PaletteCommand::LastTab => self.action_palette_text_or_tab(cmd, window, cx),
             PaletteCommand::NewTab => self.action_new_tab(window, cx),
             PaletteCommand::NewWorkspace => self.action_new_workspace(window, cx),
             PaletteCommand::RenameWorkspace => {
@@ -6393,7 +6491,7 @@ impl WorkspaceView {
 
         // 3. Command Palette modal captures keyboard navigation and query editing.
         if self.palette.open {
-            if is_chrome_primary_modifier(mods) && key.eq_ignore_ascii_case("k") {
+            if text_keys::is_palette_shortcut(mods, key) {
                 self.palette.close();
                 self.sync_focus(window, cx);
                 cx.stop_propagation();
@@ -6695,6 +6793,12 @@ impl WorkspaceView {
             return;
         }
 
+        if self.handle_tab_step_key(mods, key, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if is_chrome_focus_modifier(mods) {
             let dir = match key {
                 "left" => Some(SplitDirection::Left),
@@ -6792,9 +6896,18 @@ impl WorkspaceView {
             return;
         }
 
+        if text_keys::is_palette_shortcut(mods, key) {
+            self.close_transient_overlays(cx);
+            self.palette.open_fresh();
+            self.sync_focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if is_chrome_primary_modifier(mods) {
             if let Some(tab_index) = parse_tab_shortcut_index(key) {
-                self.action_select_tab_index(tab_index, window, cx);
+                self.action_tab_number(tab_index, window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -6808,11 +6921,17 @@ impl WorkspaceView {
                     return;
                 }
                 "k" => {
-                    self.close_transient_overlays(cx);
-                    self.palette.open_fresh();
-                    self.sync_focus(window, cx);
+                    if !in_agent_view {
+                        self.action_clear(cx);
+                    }
                     cx.stop_propagation();
-                    cx.notify();
+                    return;
+                }
+                "a" => {
+                    if !in_agent_view {
+                        self.action_select_all(cx);
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 "j" => {
@@ -7784,6 +7903,7 @@ impl WorkspaceView {
                 || self.workspace_close.is_some()
                 || self.quota.sheet_open(),
             error_notice: self.notices.text().map(SharedString::from),
+            notice_is_error: self.notices.has_error(),
         }
     }
 
@@ -7872,6 +7992,7 @@ impl WorkspaceView {
 
     fn build_context_menu_actions(&self, view: WeakEntity<Self>) -> ContextMenuActions {
         ContextMenuActions {
+            terminal: Self::terminal_menu_actions(&view),
             on_dismiss: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {
@@ -9430,10 +9551,14 @@ impl Render for WorkspaceView {
                         canvas.set_active_under_find(active_under_find);
                     });
                 }
-                let canvas = render_pane_canvas(
+                let canvas = path_drop::target(
                     pane_id,
-                    panes.get(&pane_id).map(|entry| entry.canvas.clone()),
-                    &pane_theme,
+                    view.clone(),
+                    render_pane_canvas(
+                        pane_id,
+                        panes.get(&pane_id).map(|entry| entry.canvas.clone()),
+                        &pane_theme,
+                    ),
                 );
                 if !(is_focused && self.find_bar.open) {
                     return canvas;
@@ -9982,6 +10107,8 @@ impl Render for WorkspaceView {
         // Under the dialogs, which take the keys first.
         root = root.children(self.render_quota(&theme, viewport_size, view.clone()));
 
+        root = root.children(self.render_paste_warning(&theme, view.clone()));
+
         if let Some(dialog) = &self.daemon_restart_dialog {
             let restart_actions = DaemonRestartActions {
                 on_confirm: {
@@ -10072,7 +10199,7 @@ impl Render for WorkspaceView {
         root = root.children(self.render_app_restart(&theme, view.clone()));
         root = root.children(self.render_workspace_close(&theme, view.clone()));
 
-        // Opaque `Cmd/Ctrl+K` Command Palette overlay (zero backdrop blur).
+        // Opaque `Cmd/Ctrl+Shift+P` Command Palette overlay (zero backdrop blur).
         if self.palette.open {
             let palette_actions = PaletteActions {
                 on_execute: {

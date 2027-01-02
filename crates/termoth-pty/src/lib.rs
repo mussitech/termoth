@@ -10,7 +10,8 @@
 //!   [`process_lineage_reader`] for one process's parent and start time, and [`process_cwd`] for
 //!   the folder it is in.
 //! - [`shell_jobs`]: the programs a person started in each terminal, on macOS and Linux.
-//! - On macOS and Linux, the process readers of the resource monitor. Nothing here reads a
+//! - On macOS and Linux, [`process_groups`] and [`process_name`], and the process readers of
+//!   the resource monitor. Nothing here reads a
 //!   process's arguments or environment.
 //! - Redacted [`PtyConfig`] debug formatting and nested agent environment scrubbing.
 
@@ -43,7 +44,11 @@ pub use shell_integration::{
 pub use sys::process_start_ticks;
 pub use sys::{ProcessLineage, process_cwd, process_exists, process_lineage_reader};
 #[cfg(target_os = "macos")]
-pub use sys::{ProcessUsage, process_ids, process_kernel_name, process_path, process_usage};
+pub use sys::{ProcessUsage, process_ids, process_path, process_usage};
+#[cfg(target_os = "macos")]
+pub use sys::{executable_name, name_of_executable};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use sys::{may_read_terminal, process_groups, process_name};
 pub use types::{
     BackpressureStats, DEFAULT_GRACE_PERIOD_MS, DEFAULT_HIGH_WATER_BYTES, DEFAULT_LOW_WATER_BYTES,
     ExitStatus, INHERITED_AGENT_SESSION_ENV_VARS, PANE_ID_ENV, PANE_INSTANCE_ENV, PtyConfig,

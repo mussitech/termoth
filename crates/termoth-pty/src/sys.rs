@@ -277,6 +277,79 @@ pub fn process_kernel_name(pid: u32) -> Option<String> {
     (!name.is_empty()).then(|| String::from_utf8_lossy(&name).into_owned())
 }
 
+/// Every process with the process group it is in. One that ends meanwhile may be left out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[must_use]
+pub fn process_groups() -> Vec<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    let pids = process_ids();
+    #[cfg(target_os = "linux")]
+    let pids: Vec<u32> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    pids.into_iter()
+        .filter_map(|pid| {
+            let id = libc::pid_t::try_from(pid).ok()?;
+            // SAFETY: `getpgid` takes a plain value and fails with -1.
+            let group = unsafe { libc::getpgid(id) };
+            Some((pid, u32::try_from(group).ok()?))
+        })
+        .collect()
+}
+
+/// The file name of the program a process runs, or the kernel's name for it once that file is
+/// gone from the disk. Never its arguments or environment.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn process_name(pid: u32) -> Option<String> {
+    executable_name(pid).or_else(|| process_kernel_name(pid))
+}
+
+/// [`name_of_executable`] of the file a process runs now.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn executable_name(pid: u32) -> Option<String> {
+    name_of_executable(&process_path(pid)?)
+}
+
+/// The executable's file name. The path has symlinks followed, and the name a process was
+/// started by is only found among its arguments, so a link reads as its target.
+// shortcut: a link to a file with another name is known only for `claude` (here) and for GNU
+// screen, socat and netcat (`shows_another_place`); add a rule when another turns up.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[must_use]
+pub fn name_of_executable(path: &std::path::Path) -> Option<String> {
+    let mut parts = path.iter().rev();
+    let file = parts.next()?;
+    if parts.next().is_some_and(|dir| dir == "versions")
+        && parts.next().is_some_and(|dir| dir == "claude")
+    {
+        return Some("claude".to_owned());
+    }
+    Some(file.to_string_lossy().into_owned())
+}
+
+/// [`name_of_executable`] of the file a process runs, or the kernel's name for it, cut at 15
+/// bytes, as `linux_process_name` chooses. Never its arguments or environment.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn process_name(pid: u32) -> Option<String> {
+    let program = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| name_of_executable(&path))
+        // The link says so once the file was replaced, as by an upgrade.
+        .map(|name| {
+            name.strip_suffix(" (deleted)")
+                .map_or(name.clone(), str::to_owned)
+        });
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|name| name.trim_end_matches('\n').to_owned());
+    termoth_protocol::linux_process_name(program, comm)
+}
+
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
 /// one walk of the process tree. The boot time is worked out once, here, so that a clock step
 /// cannot reorder the start times of one walk. Never reads arguments or environment.
@@ -653,6 +726,21 @@ pub(crate) fn member_name(pid: u32) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Whether what is typed at its terminal may reach `pid`: its input is that terminal, or the OS
+/// will not tell.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[must_use]
+pub fn may_read_terminal(pid: u32) -> bool {
+    // Of the ids, only the process's own matters for its input.
+    let member = Member {
+        pid,
+        group: 0,
+        session: 0,
+    };
+    member_holds(&member)
+        .is_none_or(|holds| matches!(holds.input, Stream::Terminal | Stream::Hidden))
+}
+
 /// `struct proc_fileinfo` of `<sys/proc_info.h>`, which `libc` does not have.
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -738,6 +826,16 @@ pub(crate) fn read_pipes(pid: u32) -> std::collections::HashSet<u64> {
     pipes
 }
 
+/// Whether the character device `device` is the process's `terminal`: that device itself, or
+/// `/dev/tty`, which stands for the terminal of whoever opens it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_terminal(device: u64, terminal: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    device == u64::from(terminal)
+        || std::fs::metadata("/dev/tty").is_ok_and(|tty| tty.rdev() == device)
+}
+
 /// What descriptor `fd` of a process is, `terminal` being the device of its terminal.
 #[cfg(target_os = "macos")]
 fn stream(pid: u32, fd: libc::c_int, terminal: u32) -> Stream {
@@ -766,7 +864,7 @@ fn stream(pid: u32, fd: libc::c_int, terminal: u32) -> Stream {
     }
     let stat = info.vnode.vi_stat;
     match stat.vst_mode & libc::S_IFMT {
-        libc::S_IFCHR if stat.vst_rdev == terminal => Stream::Terminal,
+        libc::S_IFCHR if is_terminal(u64::from(stat.vst_rdev), terminal) => Stream::Terminal,
         libc::S_IFREG => Stream::File,
         _ => Stream::Other,
     }
@@ -804,7 +902,7 @@ fn stream(pid: u32, fd: u32, terminal: u32) -> Stream {
 
     let link = std::path::PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
     match std::fs::metadata(&link) {
-        Ok(found) if found.file_type().is_char_device() && found.rdev() == u64::from(terminal) => {
+        Ok(found) if found.file_type().is_char_device() && is_terminal(found.rdev(), terminal) => {
             Stream::Terminal
         }
         Ok(found) if found.is_file() => Stream::File,

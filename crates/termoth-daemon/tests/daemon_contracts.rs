@@ -195,6 +195,53 @@ async fn wait_for_mark(client: &mut DaemonClient, marked: bool) -> Result<(), Bo
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_copies_and_exits_still_copies() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDirGuard::new("clip")?;
+    let endpoint = IpcEndpoint::from_path(tmp.path().join("r").join("d.sock"));
+    let config = DaemonConfig::new(endpoint.clone(), StoreConfig::InMemory);
+    let server = DaemonServer::bind(config).await?;
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let _server_task = tokio::spawn(async move { server.serve_until(shutdown_rx).await });
+
+    let size = TerminalSize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 800,
+        pixel_height: 480,
+    };
+    let mut client = DaemonClient::connect(&endpoint).await?;
+    client.accept_clipboard_writes().await?;
+    // Two writes in a row, so that the second waits for its turn when the program ends.
+    let script = r"read go; printf '\033]52;c;Zmlyc3Q=\007'; printf '\033]52;c;c2Vjb25k\007'";
+    let request = SpawnPaneRequest {
+        cwd: None,
+        shell: Some("/bin/sh".to_owned()),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        env: Vec::new(),
+        size,
+    };
+    let pane_id = client.spawn_pane(request, None).await?;
+    client.attach_pane(pane_id, size).await?;
+    client.send_input(pane_id, b"\n".to_vec()).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut copied = None;
+    loop {
+        let event = tokio::time::timeout_at(deadline, client.recv_event())
+            .await?
+            .ok_or("the daemon left before the pane closed")?;
+        match event {
+            DaemonEvent::ClipboardWrite { text, .. } => copied = Some(text),
+            DaemonEvent::PaneClosed { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(copied.as_deref(), Some("second"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_selected_match_is_marked_only_in_the_window_that_searches()
 -> Result<(), Box<dyn Error>> {
     let tmp = TempDirGuard::new("f")?;

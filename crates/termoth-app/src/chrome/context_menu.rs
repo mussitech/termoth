@@ -41,6 +41,12 @@ pub enum ContextMenuKind {
         can_zoom: bool,
         surface: RenameSurface,
     },
+    /// A right click on the terminal itself.
+    Terminal {
+        tab_id: TabId,
+        pane_id: PaneId,
+        has_selection: bool,
+    },
 }
 
 /// Active floating context menu state anchored to window coordinates.
@@ -71,6 +77,23 @@ pub struct ContextMenuActions {
     pub on_close_pane: UiCallback<PaneId>,
     /// The buttons of the pane's session offer, which a narrow header drops.
     pub resume: ResumeActions,
+    pub terminal: TerminalMenuActions,
+}
+
+/// What only the terminal's own menu does.
+pub struct TerminalMenuActions {
+    pub on_copy: UiAction,
+    pub on_paste: UiAction,
+    pub on_select_all: UiAction,
+    pub on_clear: UiAction,
+    pub on_search: UiAction,
+}
+
+impl fmt::Debug for TerminalMenuActions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerminalMenuActions")
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ContextMenuActions {
@@ -94,6 +117,7 @@ pub fn render_context_menu(
     let (label_font, _, label_lh) = ui_label_font(theme);
 
     let estimated_height = match state.kind {
+        ContextMenuKind::Terminal { .. } => 278.0,
         ContextMenuKind::Workspace { .. } => 266.0,
         ContextMenuKind::Tab { .. } => 196.0,
         ContextMenuKind::Pane { .. } => {
@@ -598,6 +622,81 @@ pub fn render_context_menu(
                 Some(on_close),
             ));
         }
+        ContextMenuKind::Terminal { .. } => {}
+    }
+
+    if let ContextMenuKind::Terminal {
+        pane_id,
+        has_selection,
+        ..
+    } = state.kind
+    {
+        let on_pane = |action: &UiCallback<PaneId>| {
+            let cb = Rc::clone(action);
+            Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                cb(pane_id, window, cx);
+            }) as UiAction
+        };
+        let terminal = &actions.terminal;
+        let entry = |id, icon, label, action: &UiAction| {
+            menu_item(id, icon, label, false, false, Some(Rc::clone(action)))
+        };
+        card = card
+            .child(menu_item(
+                "ctx-term-copy",
+                "\u{f0c5}",
+                "Copy",
+                false,
+                !has_selection,
+                Some(Rc::clone(&terminal.on_copy)),
+            ))
+            .child(entry(
+                "ctx-term-paste",
+                "\u{f0ea}",
+                "Paste",
+                &terminal.on_paste,
+            ))
+            .child(entry(
+                "ctx-term-select-all",
+                "\u{f065}",
+                "Select All",
+                &terminal.on_select_all,
+            ))
+            .child(entry(
+                "ctx-term-clear",
+                "\u{f12d}",
+                "Clear",
+                &terminal.on_clear,
+            ))
+            .child(divider())
+            .child(entry(
+                "ctx-term-search",
+                "\u{f002}",
+                "Search",
+                &terminal.on_search,
+            ))
+            .child(divider())
+            .child(entry(
+                "ctx-term-split-right",
+                "\u{eb56}",
+                "Split Right",
+                &on_pane(&actions.on_split_pane_right),
+            ))
+            .child(entry(
+                "ctx-term-split-down",
+                "\u{eb57}",
+                "Split Down",
+                &on_pane(&actions.on_split_pane_down),
+            ))
+            .child(divider())
+            .child(menu_item(
+                "ctx-term-close",
+                "×",
+                "Close Pane",
+                true,
+                false,
+                Some(on_pane(&actions.on_close_pane)),
+            ));
     }
 
     let on_dismiss_left = Rc::clone(&actions.on_dismiss);

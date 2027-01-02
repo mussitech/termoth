@@ -61,10 +61,14 @@ The risk level is only a hint. If anything is unclear, deny the request.
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
 | New tab | `⌘T` | `Ctrl+Shift+T` |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Tab 1 to 8, last tab | `⌘1`..`⌘8`, `⌘9` | `Ctrl+Shift+1`..`8`, `Ctrl+Shift+9` |
 | Split right | `⌘D` | `Ctrl+Shift+D` |
 | Split down | `⌘⇧D` | `Ctrl+Alt+Shift+D` |
 | Agent View | `⌘⇧V` | `Ctrl+Alt+Shift+V` |
-| Command palette | `⌘K` | `Ctrl+Shift+K` |
+| Command palette | `⌘⇧P` | `Ctrl+Shift+P` |
+| Clear screen and history | `⌘K` | `Ctrl+Shift+K` |
+| Select all, history included | `⌘A` | `Ctrl+Shift+A` |
 | Pending approvals | `⌘J` | `Ctrl+Shift+J` |
 | Next tab waiting for you | `⌘⇧U` | `Ctrl+Alt+Shift+U` |
 | Hook Inspector | `⌘⇧H` | `Ctrl+Alt+Shift+H` |

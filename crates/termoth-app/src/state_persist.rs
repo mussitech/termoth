@@ -300,6 +300,34 @@ pub struct PersistedUiState {
     /// The shell and folder of new terminals, as the person chose them.
     #[serde(flatten)]
     pub new_terminals: NewTerminalChoice,
+    /// "Warn before pasting several lines", absent until the person chooses.
+    #[serde(
+        default,
+        deserialize_with = "switch_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paste_warning: Option<bool>,
+    /// "Copy on select", absent until the person chooses.
+    #[serde(
+        default,
+        deserialize_with = "switch_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub copy_on_select: Option<bool>,
+    /// "Programs may write the clipboard".
+    #[serde(
+        default,
+        deserialize_with = "switch_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub clipboard_write: Option<bool>,
+}
+
+/// A value that is not on or off leaves the choice unmade, and the layout readable.
+fn switch_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
 /// A saved choice of one window, on or off unless said otherwise. While `None` the default stands.
@@ -352,6 +380,9 @@ impl Default for PersistedUiState {
             ask_before_closing: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
+            paste_warning: None,
+            copy_on_select: None,
+            clipboard_write: None,
         }
     }
 }
@@ -440,6 +471,9 @@ impl PersistedUiState {
             ask_before_closing: None,
             terminal_font: TerminalFontChoice::default(),
             new_terminals: NewTerminalChoice::default(),
+            paste_warning: None,
+            copy_on_select: None,
+            clipboard_write: None,
         }
     }
 
@@ -451,6 +485,9 @@ impl PersistedUiState {
         self.ask_before_closing = other.ask_before_closing;
         self.terminal_font.clone_from(&other.terminal_font);
         self.new_terminals.clone_from(&other.new_terminals);
+        self.paste_warning = other.paste_warning;
+        self.copy_on_select = other.copy_on_select;
+        self.clipboard_write = other.clipboard_write;
     }
 
     /// The daemon the saved pane ids belong to.
@@ -587,10 +624,13 @@ pub enum Choice {
     TerminalShell,
     StartFolder,
     AskBeforeClosing,
+    PasteWarning,
+    CopyOnSelect,
+    ClipboardWrite,
 }
 
 impl Choice {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::SidebarWidth,
         Self::AgentRosterWidth,
         Self::ForgetAge,
@@ -600,6 +640,9 @@ impl Choice {
         Self::TerminalShell,
         Self::StartFolder,
         Self::AskBeforeClosing,
+        Self::PasteWarning,
+        Self::CopyOnSelect,
+        Self::ClipboardWrite,
     ];
 
     /// Its field in the layout file.
@@ -614,6 +657,9 @@ impl Choice {
             Self::TerminalShell => "terminal_shell",
             Self::StartFolder => "start_folder",
             Self::AskBeforeClosing => "ask_before_closing",
+            Self::PasteWarning => "paste_warning",
+            Self::CopyOnSelect => "copy_on_select",
+            Self::ClipboardWrite => "clipboard_write",
         }
     }
 

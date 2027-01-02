@@ -1252,6 +1252,50 @@ async fn dispatch_client_message(
                 Err(err) => optional_reply(req_id, error_reply("scroll_failed", &err)),
             }
         }
+        ClientMessage::AcceptClipboardWrites => {
+            outbound.accept_clipboard_writes();
+            optional_reply(req_id, DaemonMessage::Ack)
+        }
+        ClientMessage::ClearPane { pane_id } => {
+            let Some(handle) = state.get_pane(pane_id) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.clear().await {
+                Ok(()) => optional_reply(req_id, DaemonMessage::Ack),
+                Err(err) => optional_reply(req_id, error_reply("clear_failed", &err)),
+            }
+        }
+        ClientMessage::ReadForegroundProgram { pane_id } => {
+            // Only who sees the pane asks.
+            let handle = state.get_pane(pane_id);
+            let Some(handle) = handle.filter(|_| panes.attached.contains(&pane_id)) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.program_in_front().await {
+                Ok(name) => {
+                    optional_reply(req_id, DaemonMessage::ForegroundProgram { pane_id, name })
+                }
+                Err(err) => optional_reply(req_id, error_reply("read_program_failed", &err)),
+            }
+        }
+        ClientMessage::ReadPaneText { pane_id } => {
+            // Only who sees the pane reads it.
+            let handle = state.get_pane(pane_id);
+            let Some(handle) = handle.filter(|_| panes.attached.contains(&pane_id)) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.text().await {
+                Ok((text, truncated)) => optional_reply(
+                    req_id,
+                    DaemonMessage::PaneText {
+                        pane_id,
+                        text,
+                        truncated,
+                    },
+                ),
+                Err(err) => optional_reply(req_id, error_reply("read_text_failed", &err)),
+            }
+        }
         ClientMessage::FindInPane {
             pane_id,
             query,

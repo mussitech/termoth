@@ -6420,6 +6420,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sysinfo",
  "termoth-adapters",
  "termoth-hook",
  "termoth-protocol",
@@ -6498,6 +6499,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "thiserror 2.0.28",
+ "termoth-protocol",
  "tracing",
  "windows-sys 0.61.2",
 ]

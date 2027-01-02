@@ -343,6 +343,44 @@ fn security_fail_closed_clipboard_kitty_medium_and_effect_budget_contract()
         "default denied clipboard write must not copy payload into EffectSink"
     );
 
+    // Allowed, a write is reported and a read is still refused.
+    let mut writable = GhosttyPane::new(default_grid())?;
+    writable.allow_clipboard_write();
+    let written = writable.feed(b"\x1b]52;c;c2VjcmV0\x07")?;
+    assert!(written.effects.iter().any(|e| matches!(
+        e,
+        VtEffect::ClipboardWrite { entries, .. }
+            if entries.iter().any(|entry| entry.data == b"secret")
+    )));
+    assert!(writable.feed(b"\x1b]52;c;?\x07")?.effects.is_empty());
+    // OSC 5522 is answered `DENIED`, so its text is not taken either.
+    let kitty_write = writable.feed(
+        b"\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\\x1b]5522;type=wdata\x1b\\",
+    )?;
+    assert!(
+        !kitty_write
+            .effects
+            .iter()
+            .any(|e| matches!(e, VtEffect::ClipboardWrite { .. }))
+    );
+
+    // The refusal takes the write back also when it echoes the program's `id`.
+    let with_id = writable.feed(
+        b"\x1b]5522;type=write:id=a1\x1b\\\x1b]5522;type=wdata:id=a1:mime=dGV4dC9wbGFpbg==;c2VjcmV0\x1b\\\x1b]5522;type=wdata:id=a1\x1b\\",
+    )?;
+    // Answered at all, so that no write below is a refusal and not a sequence left unread.
+    assert!(with_id.effects.iter().any(|e| matches!(
+        e,
+        VtEffect::WritePty(reply)
+            if reply.starts_with(b"\x1b]5522;type=write:status=EPERM:id=a1")
+    )));
+    assert!(
+        !with_id
+            .effects
+            .iter()
+            .any(|e| matches!(e, VtEffect::ClipboardWrite { .. }))
+    );
+
     // (b) Kitty graphics file medium (`t=f`) must be rejected fail-closed even for
     // an existing, valid 1x1 RGBA host file.
     let tmp_path =
@@ -789,5 +827,84 @@ fn vt_find_goes_past_a_cell_with_more_marks_than_are_read() -> Result<(), Box<dy
     let mut pane = GhosttyPane::new(default_grid())?;
     pane.feed(format!("a{}\r\nneedle\r\n", "\u{301}".repeat(1100)).as_bytes())?;
     assert_eq!(find(&mut pane, "needle", true, FindStep::Nearest)?.0, 1);
+    Ok(())
+}
+
+#[test]
+fn clear_keeps_the_cursor_line_and_leaves_a_full_screen_program_alone() -> Result<(), Box<dyn Error>>
+{
+    let mut pane = GhosttyPane::new(default_grid())?;
+    for line in 0..40 {
+        pane.feed(format!("old {line}\r\n").as_bytes())?;
+    }
+    pane.feed(b"prompt$ ")?;
+    let plain = FormatOpts {
+        format: FormatKind::Plain,
+        ..FormatOpts::default()
+    };
+
+    pane.feed(b"\x1b[?1049hfull screen")?;
+    assert!(!pane.clear_screen_and_history()?);
+    assert!(pane.format(&plain)?.contains("full screen"));
+    pane.feed(b"\x1b[?1049l")?;
+
+    assert!(pane.clear_screen_and_history()?);
+    let left = pane.format(&plain)?;
+    assert!(
+        left.contains("prompt$") && !left.contains("old "),
+        "{left:?}"
+    );
+
+    // A marked prompt stays whole, also one of two lines.
+    pane.feed(b"\r\nout\r\n\x1b]133;A\x07top line\r\nprompt2$ ")?;
+    assert!(pane.clear_screen_and_history()?);
+    let left = pane.format(&plain)?;
+    assert!(
+        left.contains("top line\nprompt2$") && !left.contains("out"),
+        "{left:?}"
+    );
+
+    // Under a scroll region only the history goes, and the region stays.
+    let mut pane = GhosttyPane::new(default_grid())?;
+    for line in 0..40 {
+        pane.feed(format!("old {line}\r\n").as_bytes())?;
+    }
+    pane.feed(b"\x1b[2;5r\x1b[3;4H")?;
+    let shown = |pane: &mut GhosttyPane| pane.format(&plain);
+    assert!(pane.clear_screen_and_history()?);
+    let left = shown(&mut pane)?;
+    assert!(
+        !left.contains("old 0") && left.contains("old 39"),
+        "{left:?}"
+    );
+    // The cursor is where it was, and the fifth row is still the region's last.
+    pane.feed(b"X\x1b[5;1H\nY")?;
+    let lines: Vec<String> = shown(&mut pane)?.lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines.get(4).map(|line| line.starts_with('Y')),
+        Some(true),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn all_text_over_its_limit_is_the_newest_whole_lines_of_all_of_it() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+    // Each line wraps among multi-byte characters and spaces.
+    let filler = "\u{e9} \u{65e5}  ".repeat(25);
+    for line in 0..400 {
+        pane.feed(format!("{line:04} {filler}end\r\n").as_bytes())?;
+    }
+
+    let (all, cut) = pane.all_text(usize::MAX)?;
+    assert!(!cut);
+    assert!(all.starts_with("0000 "));
+
+    let (newest, cut) = pane.all_text(3000)?;
+    assert!(cut);
+    assert!(newest.len() <= 3000 && newest.len() > 2000);
+    assert!(all.ends_with(&newest));
+    assert!(newest.starts_with(|first: char| first.is_ascii_digit()));
     Ok(())
 }
