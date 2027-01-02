@@ -143,9 +143,9 @@ impl ResumeState {
             let _ = view.update(cx, |this, cx| {
                 this.unsee_mthop_notice(window);
                 cx.notify();
-                this.resume.hidden = !visibility.is_visible();
-                if !this.resume.hidden {
-                    this.daemon.list_mthop_peers();
+                this.shared.resume.hidden = !visibility.is_visible();
+                if !this.shared.resume.hidden {
+                    this.shared.daemon.list_mthop_peers();
                 }
             });
         });
@@ -458,14 +458,15 @@ impl WorkspaceView {
         for (saved, project) in snapshot
             .workspaces
             .iter_mut()
-            .zip(self.workspace.projects())
+            .zip(self.win.workspace.projects())
         {
             for tab in &mut saved.tabs {
                 for &pane in &tab.pane_ids {
-                    if let Some(session) = self.resume.memory.record(PaneId(pane)) {
+                    if let Some(session) = self.shared.resume.memory.record(PaneId(pane)) {
                         tab.sessions.insert(pane, session.clone());
                     }
                     if let Some(dir) = self
+                        .shared
                         .panes
                         .get(&PaneId(pane))
                         .and_then(|entry| entry.cwd.as_deref())
@@ -476,11 +477,11 @@ impl WorkspaceView {
                     }
                 }
             }
-            saved.recall = self.resume.recall_of(project.id);
+            saved.recall = self.shared.resume.recall_of(project.id);
             // One selected tab: the waiting one, until the person leaves the tab standing in.
             if saved.recall.iter().any(|tab| tab.selected) {
                 let stands_in =
-                    self.resume.standing_in.get(&project.id) == Some(&project.active_tab);
+                    self.shared.resume.standing_in.get(&project.id) == Some(&project.active_tab);
                 let losing = if stands_in {
                     &mut saved.tabs
                 } else {
@@ -496,16 +497,26 @@ impl WorkspaceView {
     /// Saves the layout when the shown tab or a folder changed: neither has an event of its own.
     fn save_moved_layout(&mut self) {
         let mut hasher = DefaultHasher::new();
-        self.workspace.active_project_id().hash(&mut hasher);
-        for project in self.workspace.projects() {
+        self.win.workspace.active_project_id().hash(&mut hasher);
+        for project in self.win.workspace.projects() {
             project.active_tab.hash(&mut hasher);
             for pane in project.tabs.iter().flat_map(|tab| tab.root.pane_ids()) {
-                let cwd = self.panes.get(&pane).and_then(|entry| entry.cwd.as_deref());
+                let cwd = self
+                    .shared
+                    .panes
+                    .get(&pane)
+                    .and_then(|entry| entry.cwd.as_deref());
                 cwd.hash(&mut hasher);
             }
         }
         let now = hasher.finish();
-        if self.resume.seen.replace(now).is_some_and(|was| was != now) {
+        if self
+            .shared
+            .resume
+            .seen
+            .replace(now)
+            .is_some_and(|was| was != now)
+        {
             self.autosave_layout();
         }
     }
@@ -513,65 +524,81 @@ impl WorkspaceView {
     /// Takes the saved tabs of a workspace to open.
     pub(super) fn queue_recall(&mut self, project: ProjectId, tabs: Vec<PersistedTab>) {
         if tabs.iter().any(|tab| tab.selected)
-            && let Some(shown) = self.workspace.projects().iter().find(|p| p.id == project)
+            && let Some(shown) = self
+                .win
+                .workspace
+                .projects()
+                .iter()
+                .find(|p| p.id == project)
         {
-            self.resume.standing_in.insert(project, shown.active_tab);
-            self.resume.presses = self.presses;
+            self.shared
+                .resume
+                .standing_in
+                .insert(project, shown.active_tab);
+            self.shared.resume.presses = self.win.presses;
         }
-        self.resume.queue(project, tabs);
+        self.shared.resume.queue(project, tabs);
         self.keep_waiting_workspaces();
     }
 
     /// A workspace with tabs still to appear stays when its last open tab closes.
     fn keep_waiting_workspaces(&mut self) {
-        let waiting: HashSet<ProjectId> = self.resume.waiting().map(|tab| tab.project).collect();
-        self.workspace
+        let waiting: HashSet<ProjectId> = self
+            .shared
+            .resume
+            .waiting()
+            .map(|tab| tab.project)
+            .collect();
+        self.win
+            .workspace
             .keep_when_empty(|project| waiting.contains(&project));
     }
 
     /// For a window that follows: asks for the turn and then for the terminals. The answer comes
     /// to [`Self::follow_file`], so with the turn nothing is opened after what both say.
     fn ask_for_turn(&mut self) {
-        self.resume.take_claim(self.ui_state_saver.as_deref());
-        self.daemon.list_panes();
+        self.shared
+            .resume
+            .take_claim(self.ui_state_saver.as_deref());
+        self.shared.daemon.list_panes();
     }
 
     /// For a window that follows: takes from the file the waiting tabs with what was opened for
     /// them, and the tabs opened meanwhile. It stops following if it has the turn.
     pub(super) fn follow_file(&mut self, is_live: impl Fn(PaneId) -> bool) {
-        if !self.resume.follows {
+        if !self.shared.resume.follows {
             return;
         }
-        let has_turn = self.resume.claim.is_some();
+        let has_turn = self.shared.resume.claim.is_some();
         let latest = self.ui_state_saver.as_deref().map(UiStateSaver::latest);
         let file = match latest.transpose() {
             Ok(latest) => latest,
             Err(err) => {
                 tracing::warn!(kind = err.kind(), "could not follow workspace-ui.json");
-                self.resume.claim = None;
+                self.shared.resume.claim = None;
                 return;
             }
         };
         if file.as_ref().is_some_and(|latest| latest.superseded) {
-            self.resume.save_due.set(true);
+            self.shared.resume.save_due.set(true);
         }
         // A file of an earlier daemon says nothing new: no window has opened anything yet.
         if let Some(file) = file
             .and_then(|latest| latest.state)
-            .filter(|file| same_daemon(file.daemon_stamp(), self.layout_daemon, false))
+            .filter(|file| same_daemon(file.daemon_stamp(), self.shared.layout_daemon, false))
         {
             self.take_waiting_from(file, is_live);
         }
         if has_turn {
-            self.resume.follows = false;
+            self.shared.resume.follows = false;
             // The file was just read, and it must say what is opened from now on.
-            self.hold_autosave.set(false);
+            self.shared.hold_autosave.set(false);
         }
     }
 
     fn take_waiting_from(&mut self, file: PersistedUiState, is_live: impl Fn(PaneId) -> bool) {
         let mut saved = file.workspaces;
-        let projects = self.workspace.projects();
+        let projects = self.win.workspace.projects();
         let own: Vec<(&str, &Path)> = projects
             .iter()
             .map(|project| (project.name.as_str(), project.root_path.as_path()))
@@ -582,19 +609,22 @@ impl WorkspaceView {
             let Some(workspace) = at.and_then(|at| saved.get_mut(at)).map(std::mem::take) else {
                 continue;
             };
-            let in_tree = |pane| self.workspace.contains_pane(pane);
-            let tabs = self.resume.tabs_from(workspace, &is_live, in_tree);
+            let in_tree = |pane| self.win.workspace.contains_pane(pane);
+            let tabs = self.shared.resume.tabs_from(workspace, &is_live, in_tree);
             followed.push((project.id, tabs));
         }
         for (project, tabs) in followed {
-            self.resume.pending.retain(|own| own.project != project);
-            let (failed, others) = std::mem::take(&mut self.resume.failed)
+            self.shared
+                .resume
+                .pending
+                .retain(|own| own.project != project);
+            let (failed, others) = std::mem::take(&mut self.shared.resume.failed)
                 .into_iter()
                 .partition::<Vec<_>, _>(|own| own.project == project);
-            self.resume.failed = others;
-            self.resume.queue(project, tabs);
+            self.shared.resume.failed = others;
+            self.shared.resume.queue(project, tabs);
             // What did not start here still waits for the next connection.
-            let (again, pending) = std::mem::take(&mut self.resume.pending)
+            let (again, pending) = std::mem::take(&mut self.shared.resume.pending)
                 .into_iter()
                 .partition::<Vec<_>, _>(|tab| {
                     tab.project == project
@@ -603,15 +633,15 @@ impl WorkspaceView {
                             .iter()
                             .any(|own| own.tab.pane_ids == tab.tab.pane_ids)
                 });
-            self.resume.pending = pending.into();
-            self.resume.failed.extend(again);
+            self.shared.resume.pending = pending.into();
+            self.shared.resume.failed.extend(again);
         }
         self.keep_waiting_workspaces();
     }
 
     /// Saves what had to wait for this window's turn, if it has it now.
     pub(super) fn save_if_due(&mut self) {
-        if !self.resume.follows && self.resume.save_due.take() {
+        if !self.shared.resume.follows && self.shared.resume.save_due.take() {
             self.schedule_ui_state_save();
         }
     }
@@ -621,8 +651,10 @@ impl WorkspaceView {
     /// quits and when the window goes, whichever is first; the second time nothing is left.
     pub(super) fn save_before_quit(&mut self) {
         self.record_highlighted_font();
-        if self.resume.save_due.get() {
-            self.resume.take_claim(self.ui_state_saver.as_deref());
+        if self.shared.resume.save_due.get() {
+            self.shared
+                .resume
+                .take_claim(self.ui_state_saver.as_deref());
             // No time to ask which are live: only the ones closed here are known to be gone. The
             // next start drops the others.
             self.follow_file(|_| true);
@@ -635,11 +667,11 @@ impl WorkspaceView {
 
     /// Goes on opening the saved tabs on a new connection.
     pub(super) fn resume_recall(&mut self, cx: &mut Context<Self>) {
-        self.resume.spawning = None;
-        if !self.resume.pending.is_empty() {
+        self.shared.resume.spawning = None;
+        if !self.shared.resume.pending.is_empty() {
             // Known in time, the offers appear with their tabs.
-            self.daemon.list_mthop_peers();
-            if self.resume.follows {
+            self.shared.daemon.list_mthop_peers();
+            if self.shared.resume.follows {
                 self.ask_for_turn();
             }
         }
@@ -651,36 +683,37 @@ impl WorkspaceView {
     /// this window opened is in the file.
     pub(super) fn poll_recall(&mut self, unsaved: bool, cx: &mut Context<Self>) {
         let has_next = self.next_recall().is_some();
-        if self.resume.follows {
+        if self.shared.resume.follows {
             if has_next
-                || self.resume.relist
-                || self.resume.save_due.get()
-                || !self.resume.unrecorded.is_empty()
+                || self.shared.resume.relist
+                || self.shared.resume.save_due.get()
+                || !self.shared.resume.unrecorded.is_empty()
             {
                 self.ask_for_turn();
             }
-        } else if self.resume.relist || has_next {
+        } else if self.shared.resume.relist || has_next {
             self.spawn_next_recall(cx);
-        } else if self.resume.spawning.is_none() && !unsaved {
-            self.resume.claim = None;
+        } else if self.shared.resume.spawning.is_none() && !unsaved {
+            self.shared.resume.claim = None;
             // Another window may open them from now on.
-            let has_waiting = self.resume.waiting().next().is_some();
-            self.resume.follows = has_waiting;
+            let has_waiting = self.shared.resume.waiting().next().is_some();
+            self.shared.resume.follows = has_waiting;
         }
     }
 
     /// The waiting tab to open next: a half open one, then what the person is looking at.
     fn next_recall(&self) -> Option<usize> {
-        let projects = self.workspace.projects();
+        let projects = self.win.workspace.projects();
         let shown: usize = projects
             .iter()
             .flat_map(|project| &project.tabs)
             .map(|tab| tab.pane_count())
             .sum();
-        let open = shown + self.resume.shells.len();
+        let open = shown + self.shared.resume.shells.len();
         let room = DEFAULT_MAX_PANES.saturating_sub(PANES_LEFT_FREE + open);
-        let active = self.workspace.active_project_id();
-        self.resume
+        let active = self.win.workspace.active_project_id();
+        self.shared
+            .resume
             .pending
             .iter()
             .enumerate()
@@ -700,22 +733,23 @@ impl WorkspaceView {
     /// Asks for the next empty shell of the tabs being reopened. One at a time, so that many
     /// tabs neither start at once nor hold the first back.
     pub(super) fn spawn_next_recall(&mut self, cx: &mut Context<Self>) {
-        if self.resume.spawning.is_some() || self.resume.follows {
+        if self.shared.resume.spawning.is_some() || self.shared.resume.follows {
             return;
         }
-        if self.resume.relist {
-            self.daemon.list_panes();
+        if self.shared.resume.relist {
+            self.shared.daemon.list_panes();
             return;
         }
         let Some(index) = self.next_recall() else {
             return;
         };
-        if self.resume.tag_missing() {
+        if self.shared.resume.tag_missing() {
             self.autosave_layout();
             // One write for all, and the shells wait for it where nothing else does.
-            self.resume.tags_written = self.ui_state_saver.as_deref().map(UiStateSaver::hurry);
+            self.shared.resume.tags_written =
+                self.ui_state_saver.as_deref().map(UiStateSaver::hurry);
         }
-        let Some(pending) = self.resume.pending.get(index) else {
+        let Some(pending) = self.shared.resume.pending.get(index) else {
             return;
         };
         let Some(&old) = pending
@@ -730,12 +764,13 @@ impl WorkspaceView {
             return;
         };
         let root = self
+            .win
             .workspace
             .projects()
             .iter()
             .find(|project| project.id == pending.project)
             .and_then(|project| sanitize_local_cwd(project.root_path.to_str()?))
-            .unwrap_or_else(|| self.default_cwd.clone());
+            .unwrap_or_else(|| self.shared.default_cwd.clone());
         let request = SpawnPaneRequest {
             cwd: Some(
                 folder_of(&pending.tab, old, &root)
@@ -751,25 +786,30 @@ impl WorkspaceView {
             fallback: root,
             tag,
         };
-        self.resume.spawning = Some((pending.serial, old));
-        self.daemon
-            .spawn_pane_after(request, None, purpose, self.resume.tags_written.clone());
+        self.shared.resume.spawning = Some((pending.serial, old));
+        self.shared.daemon.spawn_pane_after(
+            request,
+            None,
+            purpose,
+            self.shared.resume.tags_written.clone(),
+        );
     }
 
     /// A shell did not start: its tab waits for the next connection and the others go on.
     pub(super) fn recall_failed(&mut self, cx: &mut Context<Self>) {
-        if let Some((serial, _)) = self.resume.spawning.take()
+        if let Some((serial, _)) = self.shared.resume.spawning.take()
             && let Some(index) = self
+                .shared
                 .resume
                 .pending
                 .iter()
                 .position(|pending| pending.serial == serial)
-            && let Some(pending) = self.resume.pending.remove(index)
+            && let Some(pending) = self.shared.resume.pending.remove(index)
         {
-            self.resume.failed.push(pending);
+            self.shared.resume.failed.push(pending);
         }
         // Only the answer may have been lost.
-        self.resume.relist = true;
+        self.shared.resume.relist = true;
         self.spawn_next_recall(cx);
     }
 
@@ -782,24 +822,25 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let asked = self.resume.spawning.take();
-        self.resume.lists_after = Some(Instant::now());
+        let asked = self.shared.resume.spawning.take();
+        self.shared.resume.lists_after = Some(Instant::now());
         let slot = asked.and_then(|(serial, old)| {
-            let mut pending = self.resume.pending.iter_mut();
+            let mut pending = self.shared.resume.pending.iter_mut();
             Some((pending.find(|pending| pending.serial == serial)?, old))
         });
-        if self.workspace.contains_pane(pane_id) {
+        if self.win.workspace.contains_pane(pane_id) {
             // The same tag was asked for before: this terminal got its tab meanwhile.
             if let Some((serial, old)) = asked {
-                if let Some(title) = self.resume.already_in_a_tab(serial, old, pane_id) {
-                    let _ = self.workspace.rename_pane(pane_id, Some(title));
+                if let Some(title) = self.shared.resume.already_in_a_tab(serial, old, pane_id) {
+                    let _ = self.win.workspace.rename_pane(pane_id, Some(title));
                 }
-                self.resume.memory.show_offers(
-                    &self.control_plane.mthop_peers,
-                    &self.control_plane.mthop_places,
+                self.shared.resume.memory.show_offers(
+                    &self.shared.control_plane.mthop_peers,
+                    &self.shared.control_plane.mthop_places,
                 );
                 // A split left with terminals all open is checked against a list first.
-                self.resume.relist |= self
+                self.shared.resume.relist |= self
+                    .shared
                     .resume
                     .pending
                     .iter()
@@ -810,9 +851,10 @@ impl WorkspaceView {
         } else if let Some((pending, old)) = slot {
             pending.tab.opened.insert(old, pane_id.0);
             // One shell of a split may have ended while the others started: nobody was told.
-            self.resume.relist |= pending.missing() == 0 && pending.tab.pane_ids.len() > 1;
+            self.shared.resume.relist |= pending.missing() == 0 && pending.tab.pane_ids.len() > 1;
             let ours = true;
-            self.resume
+            self.shared
+                .resume
                 .shells
                 .insert(pane_id, HiddenShell { size, cwd, ours });
             self.autosave_layout();
@@ -822,14 +864,14 @@ impl WorkspaceView {
             }
         } else if asked.is_some() {
             // The person closed its workspace meanwhile.
-            self.daemon.close_pane(pane_id, false);
+            self.shared.daemon.close_pane(pane_id, false);
         } else {
-            self.resume.relist = true;
+            self.shared.resume.relist = true;
         }
         self.show_ready_recalls(false, window, cx);
         self.spawn_next_recall(cx);
-        if self.resume.pending.is_empty() {
-            self.daemon.list_mthop_peers();
+        if self.shared.resume.pending.is_empty() {
+            self.shared.daemon.list_mthop_peers();
         }
     }
 
@@ -838,15 +880,16 @@ impl WorkspaceView {
         &mut self,
         live: &HashMap<PaneId, PaneSummary>,
     ) -> BTreeSet<PaneId> {
-        let tree = &self.workspace;
+        let tree = &self.win.workspace;
         let free = |pane: PaneId| {
             live.get(&pane)
                 .is_some_and(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
                 && !tree.contains_pane(pane)
         };
-        let recorded = self.resume.settle(free);
+        let recorded = self.shared.resume.settle(free);
         for pane in recorded.iter().filter_map(|pane| live.get(pane)) {
-            self.resume
+            self.shared
+                .resume
                 .shells
                 .entry(pane.pane_id)
                 .or_insert_with(|| HiddenShell {
@@ -866,10 +909,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        while let Some(index) = self.resume.pending.iter().position(|pending| {
+        while let Some(index) = self.shared.resume.pending.iter().position(|pending| {
             pending.missing() == 0 && (listed || pending.tab.pane_ids.len() == 1)
         }) {
-            if let Some(pending) = self.resume.pending.remove(index) {
+            if let Some(pending) = self.shared.resume.pending.remove(index) {
                 self.show_recalled(pending, window, cx);
                 self.keep_waiting_workspaces();
             }
@@ -892,11 +935,11 @@ impl WorkspaceView {
                 continue;
             };
             let pane = PaneId(pane);
-            if self.workspace.contains_pane(pane) {
+            if self.win.workspace.contains_pane(pane) {
                 continue;
             }
             ids.insert(*old, pane);
-            let Some(shell) = self.resume.shells.remove(&pane) else {
+            let Some(shell) = self.shared.resume.shells.remove(&pane) else {
                 continue;
             };
             let (cols, rows) = (shell.size.cols.max(1), shell.size.rows.max(1));
@@ -912,90 +955,94 @@ impl WorkspaceView {
                 self.watch_path(cwd);
             }
             if shell.ours {
-                self.resume.fresh.insert(pane);
+                self.shared.resume.fresh.insert(pane);
             }
             folder = folder.or(shell.cwd);
         }
         let tab_id: TabId = self.alloc_tab_id();
-        let title =
-            self.sanitized_tab_fallback_title(folder.as_deref().unwrap_or(&self.default_cwd));
+        let title = self
+            .sanitized_tab_fallback_title(folder.as_deref().unwrap_or(&self.shared.default_cwd));
         let stood_in = self
+            .win
             .workspace
             .projects()
             .iter()
             .find(|p| p.id == project)
             .map(|p| p.active_tab)
-            .filter(|shown| self.resume.standing_in.get(&project) == Some(shown));
-        let held = Selection::held(&self.workspace);
-        let prev_pane = self.workspace.active_pane();
+            .filter(|shown| self.shared.resume.standing_in.get(&project) == Some(shown));
+        let held = Selection::held(&self.win.workspace);
+        let prev_pane = self.win.workspace.active_pane();
         let added = split_of(&pending.tab, &ids).is_some_and(|root| {
-            add_split_tab(&mut self.workspace, project, tab_id, title, &root).is_ok()
+            add_split_tab(&mut self.win.workspace, project, tab_id, title, &root).is_ok()
         });
         if !added {
             // Nothing is closed: the next list gives each of them a tab of its own.
             for &pane in ids.values() {
-                let _ = self.workspace.close_pane(pane);
-                self.panes.remove(&pane);
-                self.resume.fresh.remove(&pane);
+                let _ = self.win.workspace.close_pane(pane);
+                self.shared.panes.remove(&pane);
+                self.shared.resume.fresh.remove(&pane);
             }
             pending.release();
-            self.resume.relist = true;
-            self.resume.failed.push(pending);
+            self.shared.resume.relist = true;
+            self.shared.resume.failed.push(pending);
             return;
         }
         let tab = pending.tab;
-        self.resume.placed.extend(tab.asked.values());
+        self.shared.resume.placed.extend(tab.asked.values());
         if let Some(custom) = tab.custom_title.clone() {
-            let _ = self.workspace.rename_tab(tab_id, Some(custom));
+            let _ = self.win.workspace.rename_tab(tab_id, Some(custom));
         }
         if tab.pinned {
-            let _ = self.workspace.toggle_pin_tab(tab_id);
+            let _ = self.win.workspace.toggle_pin_tab(tab_id);
         }
         if let Some(position) = tab.position {
             // Saved places count the tabs still to be opened, which are not there yet.
             let missing = self
+                .shared
                 .resume
                 .waiting()
                 .filter(|other| other.project == project)
                 .filter(|other| other.tab.position.is_some_and(|other| other < position))
                 .count();
-            let _ = self
-                .workspace
-                .reorder_tab(tab_id, project, position - missing.min(position));
+            let _ =
+                self.win
+                    .workspace
+                    .reorder_tab(tab_id, project, position - missing.min(position));
         }
         if let Some(held) = held {
-            held.restore(&mut self.workspace);
+            held.restore(&mut self.win.workspace);
         }
-        let active = self.workspace.active_project_id();
+        let active = self.win.workspace.active_project_id();
         if let Some(shown) = stood_in {
             if tab.selected {
-                self.resume.standing_in.remove(&project);
-                if active != Some(project) || self.presses == self.resume.presses {
-                    let _ = self.workspace.select_tab(project, tab_id);
+                self.shared.resume.standing_in.remove(&project);
+                if active != Some(project) || self.win.presses == self.shared.resume.presses {
+                    let _ = self.win.workspace.select_tab(project, tab_id);
                 }
                 if let Some(active) = active {
-                    let _ = self.workspace.select_project(active);
+                    let _ = self.win.workspace.select_project(active);
                 }
             } else if shown == TabId(0) {
                 // The first tab of a workspace that had none.
-                self.resume.standing_in.insert(project, tab_id);
+                self.shared.resume.standing_in.insert(project, tab_id);
             }
         }
         for (old, &pane) in &ids {
             if let Some(title) = tab.pane_titles.get(old) {
-                let _ = self.workspace.rename_pane(pane, Some(title.clone()));
+                let _ = self.win.workspace.rename_pane(pane, Some(title.clone()));
             }
             if let Some(session) = tab.sessions.get(old) {
-                self.resume.memory.adopt(pane, session.clone());
+                self.shared.resume.memory.adopt(pane, session.clone());
             }
             self.refresh_tab_metadata_for_pane(pane);
-            self.daemon.attach_pane(pane, ATTACH_WITHOUT_RESIZE);
+            self.shared.daemon.attach_pane(pane, ATTACH_WITHOUT_RESIZE);
         }
-        self.resume.memory.show_offers(
-            &self.control_plane.mthop_peers,
-            &self.control_plane.mthop_places,
+        self.shared.resume.memory.show_offers(
+            &self.shared.control_plane.mthop_peers,
+            &self.shared.control_plane.mthop_places,
         );
         if self
+            .win
             .workspace
             .active_tab()
             .is_some_and(|tab| tab.id == tab_id)
@@ -1004,7 +1051,7 @@ impl WorkspaceView {
             self.sync_find_after_pane_switch(prev_pane, cx);
             self.sync_focus(window, cx);
         }
-        self.daemon.list_pane_pids();
+        self.shared.daemon.list_pane_pids();
         self.autosave_layout();
     }
 
@@ -1013,6 +1060,7 @@ impl WorkspaceView {
     /// way, the place stays as ended.
     pub(super) fn replace_gone(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         let Some(project) = self
+            .win
             .workspace
             .projects()
             .iter()
@@ -1024,10 +1072,10 @@ impl WorkspaceView {
             .root_path
             .to_str()
             .and_then(sanitize_local_cwd)
-            .unwrap_or_else(|| self.default_cwd.clone());
+            .unwrap_or_else(|| self.shared.default_cwd.clone());
         let ended = PaneStatus::Exited { code: UNKNOWN_EXIT };
         let mut cwd = None;
-        if let Some(entry) = self.panes.get_mut(&pane_id) {
+        if let Some(entry) = self.shared.panes.get_mut(&pane_id) {
             // An exit already heard keeps its code.
             if !matches!(entry.status, PaneStatus::Exited { .. }) {
                 entry.status = ended;
@@ -1035,11 +1083,11 @@ impl WorkspaceView {
             cwd = entry.cwd.as_deref().and_then(sanitize_local_cwd);
         }
         self.sync_pane_attention(pane_id, cx);
-        if !self.resume.may_replace(pane_id) {
+        if !self.shared.resume.may_replace(pane_id) {
             return;
         }
-        if self.resume.reopened.contains(&pane_id) {
-            self.notices.daemon_failed(DaemonNotice {
+        if self.shared.resume.reopened.contains(&pane_id) {
+            self.win.notices.daemon_failed(DaemonNotice {
                 text: "A terminal ended right after it was opened".to_owned(),
                 important: false,
             });
@@ -1061,7 +1109,7 @@ impl WorkspaceView {
             dead: pane_id,
             fallback: root,
         };
-        self.daemon.spawn_pane(request, None, purpose);
+        self.shared.daemon.spawn_pane(request, None, purpose);
     }
 
     /// Puts the shell of [`Self::replace_gone`] where the ended terminal is.
@@ -1074,23 +1122,23 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.contains_pane(dead) {
+        if !self.win.workspace.contains_pane(dead) {
             // The person closed it meanwhile.
-            self.daemon.close_pane(pane_id, false);
+            self.shared.daemon.close_pane(pane_id, false);
             return;
         }
         // A list of terminals may have been faster and given it a tab.
-        let _ = self.workspace.close_pane(pane_id);
-        let prev_pane = self.workspace.active_pane();
-        if self.workspace.replace_pane(dead, pane_id).is_err() {
-            self.daemon.list_panes();
+        let _ = self.win.workspace.close_pane(pane_id);
+        let prev_pane = self.win.workspace.active_pane();
+        if self.win.workspace.replace_pane(dead, pane_id).is_err() {
+            self.shared.daemon.list_panes();
             return;
         }
-        if self.keyless_pane == Some(dead) {
+        if self.win.keyless_pane == Some(dead) {
             // Typing was not meant for the shell that takes its place either.
-            self.keyless_pane = Some(pane_id);
+            self.win.keyless_pane = Some(pane_id);
         }
-        let session = self.resume.memory.record(dead).cloned();
+        let session = self.shared.resume.memory.record(dead).cloned();
         self.forget_replaced(dead, window, cx);
         let (cols, rows) = (size.cols.max(1), size.rows.max(1));
         if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx)
@@ -1101,50 +1149,53 @@ impl WorkspaceView {
         if let Some(cwd) = &cwd {
             self.watch_path(cwd);
         }
-        self.resume.fresh.insert(pane_id);
-        self.resume.reopened.insert(pane_id);
+        self.shared.resume.fresh.insert(pane_id);
+        self.shared.resume.reopened.insert(pane_id);
         if let Some(session) = session {
             let offered = true;
             let session = RememberedSession { offered, ..session };
-            self.resume.memory.adopt(pane_id, session);
-            self.daemon.list_mthop_peers();
+            self.shared.resume.memory.adopt(pane_id, session);
+            self.shared.daemon.list_mthop_peers();
         }
         self.refresh_tab_metadata_for_pane(pane_id);
         self.prune_stale_overlays();
-        self.daemon.attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
+        self.shared
+            .daemon
+            .attach_pane(pane_id, ATTACH_WITHOUT_RESIZE);
         self.sync_find_after_pane_switch(prev_pane, cx);
         self.sync_focus(window, cx);
-        self.daemon.list_pane_pids();
+        self.shared.daemon.list_pane_pids();
         self.autosave_layout();
     }
 
     /// Drops what this window keeps of a terminal whose place another one has taken.
     fn forget_replaced(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.cleanup_closed_pane_control_plane(pane_id);
-        if let Some(removed) = self.panes.remove(&pane_id) {
+        if let Some(removed) = self.shared.panes.remove(&pane_id) {
             removed
                 .canvas
                 .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
         }
-        self.last_reported_sizes.remove(&pane_id);
+        self.shared.last_reported_sizes.remove(&pane_id);
     }
 
     /// Learns from the latest peer list which terminal runs which session.
     pub(super) fn observe_sessions(&mut self) {
         let live: HashSet<PaneId> = self
+            .shared
             .panes
             .iter()
             .filter(|(_, entry)| !matches!(entry.status, PaneStatus::Exited { .. }))
             .map(|(pane, _)| *pane)
             .collect();
-        let changed = self.resume.memory.observe(
-            &self.control_plane.mthop_peers,
-            &self.control_plane.mthop_places,
+        let changed = self.shared.resume.memory.observe(
+            &self.shared.control_plane.mthop_peers,
+            &self.shared.control_plane.mthop_places,
             &live,
             Instant::now(),
         );
         if changed {
-            let panes: Vec<PaneId> = self.panes.keys().copied().collect();
+            let panes: Vec<PaneId> = self.shared.panes.keys().copied().collect();
             for pane in panes {
                 self.refresh_tab_metadata_for_pane(pane);
             }
@@ -1154,7 +1205,8 @@ impl WorkspaceView {
 
     /// The session a terminal was resumed with, which names it while it runs.
     pub(super) fn resumed_name(&self, pane_id: PaneId) -> Option<&str> {
-        self.resume
+        self.shared
+            .resume
             .memory
             .record(pane_id)
             .filter(|session| session.resumed && !session.offered)
@@ -1162,11 +1214,11 @@ impl WorkspaceView {
     }
 
     fn offer_for(&self, pane_id: PaneId) -> Option<(&RememberedSession, Option<Offer>)> {
-        let session = self.resume.memory.strip(pane_id)?;
+        let session = self.shared.resume.memory.strip(pane_id)?;
         let offer = offer(
             session,
-            &self.control_plane.mthop_peers,
-            &self.control_plane.mthop_places,
+            &self.shared.control_plane.mthop_peers,
+            &self.shared.control_plane.mthop_places,
         );
         Some((session, offer))
     }
@@ -1185,7 +1237,8 @@ impl WorkspaceView {
 
     /// Terminals "Resume all" goes through, in the order the sidebar shows them.
     pub(super) fn resumable_panes(&self) -> Vec<PaneId> {
-        self.workspace
+        self.win
+            .workspace
             .projects()
             .iter()
             .flat_map(|project| &project.tabs)
@@ -1205,12 +1258,13 @@ impl WorkspaceView {
         // The detail with whether it must be read, and the button.
         let (detail, matters, button) = match offer {
             Some(offer @ (Offer::Resume(_) | Offer::UsedSince(_))) => {
-                let (detail, matters) = match self.resume.memory.error(pane_id) {
+                let (detail, matters) = match self.shared.resume.memory.error(pane_id) {
                     Some(error) => (error.to_owned(), true),
                     None if matches!(offer, Offer::UsedSince(_)) => ("used since".to_owned(), true),
                     None => (WAS_RUNNING.to_owned(), false),
                 };
                 let resuming = self
+                    .shared
                     .peer_resume
                     .is_some_and(|pending| pending.slot == Some(pane_id));
                 let button = if resuming {
@@ -1231,7 +1285,7 @@ impl WorkspaceView {
                 ResumeButton::None,
             ),
             Some(Offer::Elsewhere(there))
-                if there != pane_id && self.workspace.contains_pane(there) =>
+                if there != pane_id && self.win.workspace.contains_pane(there) =>
             {
                 (
                     "is open in another terminal".to_owned(),
@@ -1240,7 +1294,7 @@ impl WorkspaceView {
                 )
             }
             Some(Offer::Elsewhere(_)) => return None,
-            None if !self.daemon.accepts_pane_ops() => {
+            None if !self.shared.daemon.accepts_pane_ops() => {
                 (WAS_RUNNING.to_owned(), false, ResumeButton::Offline)
             }
             None => return None,
@@ -1259,7 +1313,7 @@ impl WorkspaceView {
             button,
             resume_all: resumable.len() >= 2
                 && resumable.first() == Some(&pane_id)
-                && self.resume.queue.is_empty(),
+                && self.shared.resume.queue.is_empty(),
         })
     }
 
@@ -1283,13 +1337,13 @@ impl WorkspaceView {
         let Some(request) = self.request_for(pane_id) else {
             return;
         };
-        if self.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
+        if self.shared.peer_resume.is_some() || self.refuse_while_disconnected(cx) {
             return;
         }
-        self.resume.memory.clear_error(pane_id);
+        self.shared.resume.memory.clear_error(pane_id);
         let size = self.resumed_size(pane_id, cx);
-        if self.daemon.resume_mthop_session(request, size) {
-            self.peer_resume = Some(PendingResume {
+        if self.shared.daemon.resume_mthop_session(request, size) {
+            self.shared.peer_resume = Some(PendingResume {
                 key: request.key,
                 asked: self.person_at(),
                 slot: Some(pane_id),
@@ -1301,21 +1355,22 @@ impl WorkspaceView {
     /// The size a terminal taking this one's place has: it runs an agent, whose bar takes the
     /// header the offer had, so it is not resized again.
     fn resumed_size(&self, pane_id: PaneId, cx: &App) -> TerminalSize {
-        self.panes
+        self.shared
+            .panes
             .get(&pane_id)
             .and_then(|entry| entry.canvas.read(cx).painted_size())
             .unwrap_or_else(|| self.default_terminal_size(cx))
     }
 
     pub(super) fn resume_all(&mut self, cx: &mut Context<Self>) {
-        self.resume.queue = self.resumable_panes().into();
+        self.shared.resume.queue = self.resumable_panes().into();
         self.resume_next(cx);
     }
 
     /// Starts the next session of "Resume all" once no resume is pending.
     pub(super) fn resume_next(&mut self, cx: &mut Context<Self>) {
-        while self.peer_resume.is_none() {
-            let Some(pane) = self.resume.queue.pop_front() else {
+        while self.shared.peer_resume.is_none() {
+            let Some(pane) = self.shared.resume.queue.pop_front() else {
                 return;
             };
             if self.resumes_with_all(pane) {
@@ -1328,17 +1383,17 @@ impl WorkspaceView {
     pub(super) fn sync_resume_commands(&mut self) {
         self.save_moved_layout();
         let resumable = self.resumable_panes();
-        let active = self.workspace.active_pane();
-        self.palette.offer_resume_here =
+        let active = self.win.workspace.active_pane();
+        self.win.palette.offer_resume_here =
             active.is_some_and(|pane| self.request_for(pane).is_some());
-        self.palette.offer_resume_all = resumable.len() >= 2;
-        self.palette.offer_dismiss_resume =
+        self.win.palette.offer_resume_all = resumable.len() >= 2;
+        self.win.palette.offer_dismiss_resume =
             active.is_some_and(|pane| self.offer_for(pane).is_some());
     }
 
     pub(super) fn dismiss_resume(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        self.resume.memory.forget(pane_id);
-        self.resume.queue.retain(|&pane| pane != pane_id);
+        self.shared.resume.memory.forget(pane_id);
+        self.shared.resume.queue.retain(|&pane| pane != pane_id);
         self.schedule_ui_state_save();
         cx.notify();
     }
@@ -1360,15 +1415,15 @@ impl WorkspaceView {
             )))) => self.place_resumed(pending, slot, new_pane, pane, window, cx),
             Ok(MthopResumeOutcome::Refused(why)) => {
                 let text = resume_refusal_text(why).to_owned();
-                self.resume.memory.set_error(slot, text);
-                self.daemon.list_mthop_peers();
+                self.shared.resume.memory.set_error(slot, text);
+                self.shared.daemon.list_mthop_peers();
             }
             Ok(MthopResumeOutcome::Failed(reason)) | Err(reason) => {
                 // The request may have gone through all the same.
-                self.daemon.list_panes();
-                self.resume_unheard |= matches!(pane, ResumedPane::Lost);
+                self.shared.daemon.list_panes();
+                self.shared.resume_unheard |= matches!(pane, ResumedPane::Lost);
                 let reason = self.sanitize(&reason);
-                self.resume.memory.set_error(slot, reason);
+                self.shared.resume.memory.set_error(slot, reason);
             }
         }
         self.resume_next(cx);
@@ -1387,6 +1442,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let session = self
+            .shared
             .resume
             .memory
             .record(slot)
@@ -1396,9 +1452,10 @@ impl WorkspaceView {
                 resumed: true,
                 ..session
             });
-        let untouched = self.resume.fresh.contains(&slot)
-            && !self.resume.memory.was_typed_in(slot)
+        let untouched = self.shared.resume.fresh.contains(&slot)
+            && !self.shared.resume.memory.was_typed_in(slot)
             && self
+                .shared
                 .panes
                 .get(&slot)
                 .is_some_and(|entry| entry.last_exit_code.is_none())
@@ -1415,6 +1472,7 @@ impl WorkspaceView {
         // A list of terminals may have been faster and given it a tab. One the person has named,
         // pinned or split stays, and is gone to instead.
         let arranged = self
+            .win
             .workspace
             .projects()
             .iter()
@@ -1429,21 +1487,23 @@ impl WorkspaceView {
         if untouched
             && !arranged
             && summary.is_some()
-            && self.workspace.active_pane() != Some(new_pane)
+            && self.win.workspace.active_pane() != Some(new_pane)
         {
-            let _ = self.workspace.close_pane(new_pane);
+            let _ = self.win.workspace.close_pane(new_pane);
         }
         let replaced = match summary {
-            Some(summary) if untouched && self.workspace.replace_pane(slot, new_pane).is_ok() => {
+            Some(summary)
+                if untouched && self.win.workspace.replace_pane(slot, new_pane).is_ok() =>
+            {
                 self.forget_replaced(slot, window, cx);
-                self.daemon.close_pane(slot, false);
-                if !follow && self.workspace.active_pane() == Some(new_pane) {
+                self.shared.daemon.close_pane(slot, false);
+                if !follow && self.win.workspace.active_pane() == Some(new_pane) {
                     // What the person types next was not meant for the agent.
-                    self.keyless_pane = Some(new_pane);
+                    self.win.keyless_pane = Some(new_pane);
                 }
-                let keep = Selection::held(&self.workspace);
+                let keep = Selection::held(&self.win.workspace);
                 self.sync_panes(vec![summary], keep, false, window, cx);
-                self.daemon.list_pane_pids();
+                self.shared.daemon.list_pane_pids();
                 true
             }
             _ => false,
@@ -1451,13 +1511,16 @@ impl WorkspaceView {
         if !replaced {
             self.show_resumed(pending.asked, new_pane, pane, window, cx);
         }
-        if self.workspace.contains_pane(new_pane) {
-            self.resume.memory.forget(slot);
+        if self.win.workspace.contains_pane(new_pane) {
+            self.shared.resume.memory.forget(slot);
             if let Some(session) = session {
                 if let Some(kind) = session.tool.as_deref().and_then(agent_of) {
-                    self.agent_bar.panes.expect(new_pane, kind, Instant::now());
+                    self.shared
+                        .agent_bar
+                        .panes
+                        .expect(new_pane, kind, Instant::now());
                 }
-                self.resume.memory.adopt(new_pane, session);
+                self.shared.resume.memory.adopt(new_pane, session);
                 self.refresh_tab_metadata_for_pane(new_pane);
             }
             self.schedule_ui_state_save();

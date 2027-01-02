@@ -2,8 +2,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point, SharedString, Size, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, SharedString, Size, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, px,
 };
 use termoth_protocol::PaneId;
 use termoth_theme::WorkspaceColor;
@@ -47,6 +48,8 @@ pub enum ContextMenuKind {
         pane_id: PaneId,
         has_selection: bool,
     },
+    /// The footer's notices whole, drawn by [`crate::chrome::notice_panel`].
+    Notices,
 }
 
 /// Active floating context menu state anchored to window coordinates.
@@ -117,6 +120,7 @@ pub fn render_context_menu(
     let (label_font, _, label_lh) = ui_label_font(theme);
 
     let estimated_height = match state.kind {
+        ContextMenuKind::Notices => 0.0,
         ContextMenuKind::Terminal { .. } => 278.0,
         ContextMenuKind::Workspace { .. } => 266.0,
         ContextMenuKind::Tab { .. } => 196.0,
@@ -211,27 +215,10 @@ pub fn render_context_menu(
             .bg(chrome_hairline(theme))
     };
 
-    let mut card = div()
-        .id("termoth-context-menu-card")
-        .absolute()
+    let mut card = popover_card(theme, "termoth-context-menu-card")
         .left(px(left_px))
         .top(px(top_px))
-        .w(px(MENU_WIDTH_PX))
-        .p(px(6.0))
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .bg(theme.colors.grafite)
-        .border_1()
-        .border_color(overlay_hairline(theme))
-        .rounded(theme.geometry.radius_overlay)
-        .shadow(theme.overlay_shadows())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        });
+        .w(px(MENU_WIDTH_PX));
 
     match state.kind {
         ContextMenuKind::Workspace {
@@ -622,7 +609,7 @@ pub fn render_context_menu(
                 Some(on_close),
             ));
         }
-        ContextMenuKind::Terminal { .. } => {}
+        ContextMenuKind::Terminal { .. } | ContextMenuKind::Notices => {}
     }
 
     if let ContextMenuKind::Terminal {
@@ -699,25 +686,57 @@ pub fn render_context_menu(
             ));
     }
 
-    let on_dismiss_left = Rc::clone(&actions.on_dismiss);
-    let on_dismiss_right = Rc::clone(&actions.on_dismiss);
+    popover_scrim(card, &actions.on_dismiss, false)
+}
 
+/// The card of a popover, to be placed in a [`popover_scrim`].
+pub(crate) fn popover_card(theme: &TermothTheme, id: &'static str) -> Stateful<Div> {
     div()
-        .id("termoth-context-menu-scrim")
+        .id(id)
+        .absolute()
+        .p(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .bg(theme.colors.grafite)
+        .border_1()
+        .border_color(overlay_hairline(theme))
+        .rounded(theme.geometry.radius_overlay)
+        .shadow(theme.overlay_shadows())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+}
+
+/// Covers the window under a popover, and closes it on a press outside the card. With
+/// `first_press_only`, the later presses of a click sequence do not.
+pub(crate) fn popover_scrim(
+    card: Stateful<Div>,
+    on_dismiss: &UiAction,
+    first_press_only: bool,
+) -> AnyElement {
+    let dismiss = || {
+        let on_dismiss = Rc::clone(on_dismiss);
+        move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            if !first_press_only || event.click_count < 2 {
+                on_dismiss(window, cx);
+            }
+        }
+    };
+    div()
+        .id("termoth-popover-scrim")
         .absolute()
         .occlude()
         .top(px(0.0))
         .left(px(0.0))
         .right(px(0.0))
         .bottom(px(0.0))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_dismiss_left(window, cx);
-        })
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            cx.stop_propagation();
-            on_dismiss_right(window, cx);
-        })
+        .on_mouse_down(MouseButton::Left, dismiss())
+        .on_mouse_down(MouseButton::Right, dismiss())
         .child(card)
         .into_any_element()
 }

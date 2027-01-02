@@ -111,18 +111,19 @@ impl WorkspaceView {
     /// When closing and quitting ask.
     #[must_use]
     pub fn ask_before_closing(&self) -> AskBeforeClosing {
-        self.ask_before_closing.choice.unwrap_or_default()
+        self.win.ask_before_closing.choice.unwrap_or_default()
     }
 
     pub fn choose_ask_before_closing(&mut self, choice: AskBeforeClosing, cx: &mut Context<Self>) {
         let unsaved = self.save_choice(Choice::AskBeforeClosing, &choice);
-        self.ask_before_closing.choose(choice, unsaved);
+        self.win.ask_before_closing.choose(choice, unsaved);
         cx.notify();
     }
 
     /// The terminals of a workspace.
     fn terminals_of(&self, project_id: ProjectId) -> Vec<Terminal> {
         let mut panes: Vec<Terminal> = self
+            .win
             .workspace
             .projects()
             .iter()
@@ -131,7 +132,7 @@ impl WorkspaceView {
             .flat_map(|tab| tab.root.pane_ids())
             .map(|pane| (pane, false))
             .collect();
-        panes.extend(self.resume.shells_of(project_id));
+        panes.extend(self.shared.resume.shells_of(project_id));
         panes
     }
 
@@ -140,6 +141,7 @@ impl WorkspaceView {
         match target {
             CloseTarget::Pane(pane) | CloseTarget::Restart(pane) => vec![(pane, false)],
             CloseTarget::Tab(tab_id) => self
+                .win
                 .workspace
                 .projects()
                 .iter()
@@ -151,6 +153,7 @@ impl WorkspaceView {
             CloseTarget::Workspace(project) => self.terminals_of(project),
             CloseTarget::Quit => {
                 let mut all: Vec<Terminal> = self
+                    .win
                     .workspace
                     .projects()
                     .iter()
@@ -177,7 +180,7 @@ impl WorkspaceView {
         cx: &App,
     ) -> AtStake {
         let facts = terminals.iter().map(|&(pane, untouched)| {
-            let entry = self.panes.get(&pane);
+            let entry = self.shared.panes.get(&pane);
             PaneFacts {
                 pane,
                 status: entry.map(|entry| entry.status),
@@ -196,6 +199,7 @@ impl WorkspaceView {
                     canvas.viewport().key_mode_state().bracketed_paste
                 }),
                 session: self
+                    .shared
                     .control_plane
                     .mthop_places
                     .iter()
@@ -203,6 +207,7 @@ impl WorkspaceView {
             }
         });
         let approvals = self
+            .shared
             .control_plane
             .pending_asks
             .iter()
@@ -220,13 +225,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.leaving || self.is_quit_pending() || self.refuse_while_disconnected(cx) {
+        if self.shared.leaving || self.is_quit_pending() || self.refuse_while_disconnected(cx) {
             return;
         }
         self.dismiss_inline_rename_if_active(window, cx);
-        self.workspace_close = None;
+        self.win.workspace_close = None;
         if self.ask_before_closing() == AskBeforeClosing::Never {
-            self.workspace_close_check = None;
+            self.win.workspace_close_check = None;
             self.perform_close(target, window, cx);
         } else {
             self.check_close(target, window, cx);
@@ -242,19 +247,19 @@ impl WorkspaceView {
     ) {
         if target != CloseTarget::Quit {
             let terminals = self.terminals_ending(target, &[]);
-            let (daemon_pid, listed) = self.pane_pids.clone();
+            let (daemon_pid, listed) = self.shared.pane_pids.clone();
             self.sample_for_close(target, terminals, daemon_pid, &listed, window, cx);
             return;
         }
         // Who else uses the daemon, and what it runs now.
-        let looked = self.daemon.look_for_apps();
+        let looked = self.shared.daemon.look_for_apps();
         let look = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let found = looked.await.unwrap_or(Look::NoAnswer);
             let _ = this.update_in(cx, |view, window, cx| {
                 view.watch_awaited_dialog(|view| view.looked_before_quit(found, window, cx));
             });
         });
-        self.workspace_close_check = Some(CloseCheck {
+        self.win.workspace_close_check = Some(CloseCheck {
             target,
             terminals: Vec::new(),
             _sample: look,
@@ -265,13 +270,13 @@ impl WorkspaceView {
     fn looked_before_quit(&mut self, found: Look, window: &mut Window, cx: &mut Context<Self>) {
         let (daemon_pid, listed) = match found {
             // A daemon this app hosts ends with it, whoever else is connected.
-            Look::Apps(apps) if apps.others == 0 || self.daemon.hosts_daemon() => {
+            Look::Apps(apps) if apps.others == 0 || self.shared.daemon.hosts_daemon() => {
                 (Some(apps.daemon_pid), apps.panes)
             }
             Look::Apps(_) => return self.say_terminals_stay(Stays::OtherApp, window, cx),
             Look::TooOld => return self.say_terminals_stay(Stays::OldDaemon, window, cx),
             // What was last listed is still read, and the daemon still decides.
-            Look::NoAnswer => self.pane_pids.clone(),
+            Look::NoAnswer => self.shared.pane_pids.clone(),
         };
         if self.ask_before_closing() == AskBeforeClosing::Never {
             self.leave(true, cx);
@@ -279,11 +284,12 @@ impl WorkspaceView {
         }
         // The person was told that they stay: ending them is a new question.
         if self
+            .win
             .workspace_close
             .as_ref()
             .is_some_and(|dialog| dialog.stays.is_some())
         {
-            self.workspace_close = None;
+            self.win.workspace_close = None;
         }
         let terminals = self.terminals_ending(CloseTarget::Quit, &listed);
         self.sample_for_close(
@@ -298,14 +304,15 @@ impl WorkspaceView {
 
     /// Says it once; confirmed, the quit goes to the daemon, which decides.
     fn say_terminals_stay(&mut self, stays: Stays, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace_close_check = None;
+        self.win.workspace_close_check = None;
         cx.notify();
         if self
+            .win
             .workspace_close
             .as_ref()
             .is_some_and(|dialog| dialog.stays == Some(stays))
         {
-            self.workspace_close = None;
+            self.win.workspace_close = None;
             self.leave(true, cx);
             return;
         }
@@ -334,8 +341,8 @@ impl WorkspaceView {
             super::app_quit::bring_forward(window, cx);
         }
         self.close_transient_overlays(cx);
-        self.confirmation_scroll = ScrollHandle::new();
-        self.workspace_close = Some(dialog);
+        self.win.confirmation_scroll = ScrollHandle::new();
+        self.win.workspace_close = Some(dialog);
         self.sync_focus(window, cx);
     }
 
@@ -382,7 +389,7 @@ impl WorkspaceView {
                 view.watch_awaited_dialog(|view| view.finish_close_check(&[], &[], window, cx));
             });
         });
-        self.workspace_close_check = Some(CloseCheck {
+        self.win.workspace_close_check = Some(CloseCheck {
             target,
             terminals,
             _sample: sample,
@@ -398,12 +405,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(check) = self.workspace_close_check.take() else {
+        let Some(check) = self.win.workspace_close_check.take() else {
             return;
         };
         cx.notify();
         let now = self.at_stake(check.target, &check.terminals, sample, shells, cx);
-        let ask = match self.workspace_close.as_ref() {
+        let ask = match self.win.workspace_close.as_ref() {
             Some(dialog) => now.has_more_than(&dialog.seen),
             None => self.ask_before_closing() == AskBeforeClosing::Always || !now.is_empty(),
         };
@@ -411,7 +418,7 @@ impl WorkspaceView {
             self.open_workspace_close(check.target, now, window, cx);
             return;
         }
-        self.workspace_close = None;
+        self.win.workspace_close = None;
         self.sync_focus(window, cx);
         if check.target == CloseTarget::Quit || !self.refuse_while_disconnected(cx) {
             self.perform_close(check.target, window, cx);
@@ -437,7 +444,8 @@ impl WorkspaceView {
 
     /// The workspace of a terminal, as a person knows it.
     fn workspace_name_of(&self, pane: PaneId) -> Option<SharedString> {
-        self.workspace
+        self.win
+            .workspace
             .projects()
             .iter()
             .find(|project| self.terminals_of(project.id).iter().any(|t| t.0 == pane))
@@ -455,7 +463,12 @@ impl WorkspaceView {
         let mut seen = BTreeSet::new();
         let mut names = Vec::new();
         if let CloseTarget::Workspace(project) = target
-            && let Some(project) = self.workspace.projects().iter().find(|p| p.id == project)
+            && let Some(project) = self
+                .win
+                .workspace
+                .projects()
+                .iter()
+                .find(|p| p.id == project)
         {
             names.push(listed(self.sanitize(&project.name), "", None));
         }
@@ -482,6 +495,7 @@ impl WorkspaceView {
         }
         for &(pane, approval_id) in &stake.approvals {
             let title = self
+                .shared
                 .control_plane
                 .pending_asks
                 .iter()
@@ -502,6 +516,7 @@ impl WorkspaceView {
     ) {
         let tabs = match target {
             CloseTarget::Workspace(project) => self
+                .win
                 .workspace
                 .projects()
                 .iter()
@@ -534,7 +549,7 @@ impl WorkspaceView {
 
     /// Drops the confirmation, and the read behind it, of something that is gone.
     pub(super) fn prune_workspace_close(&mut self) {
-        let projects = self.workspace.projects();
+        let projects = self.win.workspace.projects();
         let tabs = || projects.iter().flat_map(|project| project.tabs.iter());
         let gone = |target| match target {
             CloseTarget::Pane(pane) | CloseTarget::Restart(pane) => {
@@ -545,39 +560,48 @@ impl WorkspaceView {
             CloseTarget::Quit => false,
         };
         if self
+            .win
             .workspace_close
             .as_ref()
             .is_some_and(|dialog| gone(dialog.target))
         {
-            self.workspace_close = None;
+            self.win.workspace_close = None;
         }
         if self
+            .win
             .workspace_close_check
             .as_ref()
             .is_some_and(|check| gone(check.target))
         {
-            self.workspace_close_check = None;
+            self.win.workspace_close_check = None;
         }
     }
 
     /// Whether the processes of this workspace are being read.
     pub(super) fn is_checking_workspace(&self, project: ProjectId) -> bool {
-        self.workspace_close_check
+        self.win
+            .workspace_close_check
             .as_ref()
             .is_some_and(|check| check.target == CloseTarget::Workspace(project))
     }
 
     /// Whether a quit goes on without the person: confirmed, or no question on screen.
     pub(super) fn is_quit_under_way(&self) -> bool {
-        self.workspace_close_check
+        self.win
+            .workspace_close_check
             .as_ref()
             .is_some_and(|check| check.target == CloseTarget::Quit)
     }
 
     /// Whether a quit is being looked at or asked about.
     pub(super) fn is_quit_pending(&self) -> bool {
-        let dialog = self.workspace_close.as_ref().map(|dialog| dialog.target);
+        let dialog = self
+            .win
+            .workspace_close
+            .as_ref()
+            .map(|dialog| dialog.target);
         let check = self
+            .win
             .workspace_close_check
             .as_ref()
             .map(|check| check.target);
@@ -585,17 +609,22 @@ impl WorkspaceView {
     }
 
     pub(super) fn cancel_workspace_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace_close = None;
-        self.workspace_close_check = None;
+        self.win.workspace_close = None;
+        self.win.workspace_close_check = None;
         self.sync_focus(window, cx);
     }
 
     /// The dialog stays while the terminals are read again.
     pub(super) fn confirm_workspace_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.workspace_close.as_ref().map(|dialog| dialog.target) else {
+        let Some(target) = self
+            .win
+            .workspace_close
+            .as_ref()
+            .map(|dialog| dialog.target)
+        else {
             return;
         };
-        if self.workspace_close_check.is_none() {
+        if self.win.workspace_close_check.is_none() {
             self.check_close(target, window, cx);
         }
     }
@@ -605,7 +634,7 @@ impl WorkspaceView {
         theme: &TermothTheme,
         view: WeakEntity<Self>,
     ) -> Option<AnyElement> {
-        let dialog = self.workspace_close.as_ref()?;
+        let dialog = self.win.workspace_close.as_ref()?;
         let text = ConfirmationText {
             id: "workspace-close",
             title: dialog.target.title().into(),
@@ -639,7 +668,7 @@ impl WorkspaceView {
             text,
             dialog.confirm_focused,
             &dialog.presses,
-            &self.confirmation_scroll,
+            &self.win.confirmation_scroll,
             &actions,
             None,
         ))

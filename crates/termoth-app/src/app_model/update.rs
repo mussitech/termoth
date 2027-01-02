@@ -219,21 +219,17 @@ impl AppModel {
         };
         // It may have changed since the notice: quitting could leave nothing newer to open.
         let refusal = match look_at_bundle(&bundle) {
-            None if !bundle.exists() => {
-                Some("Could not restart to update: Termoth is no longer where it was started from")
-            }
-            None => Some(
-                "Could not restart to update: the installed Termoth is incomplete or not yours",
-            ),
+            None if !bundle.exists() => Some("Not restarted: Termoth was moved or removed"),
+            None => Some("Not restarted: the new Termoth is unusable"),
             Some(now) if now.build <= started_as => {
-                Some("Not restarted: the installed Termoth is not newer than this one")
+                Some("Not restarted: no newer Termoth installed")
             }
             Some(now) if self.update.ready != Some(now) => {
-                Some("Not restarted: the installed Termoth changed since it was checked")
+                Some("Not restarted: the installed app changed")
             }
             Some(_) => start_relauncher(&bundle)
                 .err()
-                .map(|_| "Could not restart to update: the restart helper did not start"),
+                .map(|_| "Not restarted: the helper did not start"),
         };
         let Some(refusal) = refusal else {
             self.update.restarting = true;

@@ -17,7 +17,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = match self.workspace.active_project() {
+        let index = match self.win.workspace.active_project() {
             Some(project) if number == LAST_TAB_KEY => project.tabs.len(),
             _ => number,
         };
@@ -46,7 +46,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shows_terminal = !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
+        let shows_terminal = !matches!(
+            self.shared.control_plane.surface_mode,
+            SurfaceMode::AgentView
+        );
         match command {
             PaletteCommand::SelectAll if shows_terminal => self.action_select_all(cx),
             PaletteCommand::ClearTerminal if shows_terminal => self.action_clear(cx),
@@ -58,7 +61,7 @@ impl WorkspaceView {
     }
 
     fn action_step_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.workspace.active_project() else {
+        let Some(project) = self.win.workspace.active_project() else {
             return;
         };
         let count = project.tabs.len();

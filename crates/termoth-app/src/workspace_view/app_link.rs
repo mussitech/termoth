@@ -16,17 +16,17 @@ impl ShowsChoices for WorkspaceView {
 
     fn choice_fields(&mut self) -> ChoiceFields<'_> {
         ChoiceFields {
-            panels: &mut self.panels,
-            forget_age: &mut self.forget_age.age,
-            reduced_motion: &mut self.reduced_motion.saved.choice,
-            system_motion: &mut self.reduced_motion.system,
-            ask_before_closing: &mut self.ask_before_closing.choice,
-            terminal_font: &mut self.terminal_font.saved.choice,
-            new_terminals: &mut self.new_terminals.saved.choice,
-            paste_warning: &mut self.pastes.warning.choice,
-            copy_on_select: &mut self.copy_on_select.choice,
-            clipboard_write: &mut self.clipboard_write.choice,
-            notify: &mut self.notifications.on,
+            panels: &mut self.win.panels,
+            forget_age: &mut self.win.forget_age.age,
+            reduced_motion: &mut self.win.reduced_motion.saved.choice,
+            system_motion: &mut self.win.reduced_motion.system,
+            ask_before_closing: &mut self.win.ask_before_closing.choice,
+            terminal_font: &mut self.win.terminal_font.saved.choice,
+            new_terminals: &mut self.win.new_terminals.saved.choice,
+            paste_warning: &mut self.win.pastes.warning.choice,
+            copy_on_select: &mut self.win.copy_on_select.choice,
+            clipboard_write: &mut self.win.clipboard_write.choice,
+            notify: &mut self.shared.notifications.on,
         }
     }
 
@@ -34,7 +34,7 @@ impl ShowsChoices for WorkspaceView {
         if before.reduced_motion != taken.reduced_motion
             || before.system_motion != taken.system_motion
         {
-            self.reduced_motion.apply(cx);
+            self.win.reduced_motion.apply(cx);
         }
         if before.terminal_font != taken.terminal_font {
             self.apply_terminal_font(cx);
@@ -85,6 +85,7 @@ impl WorkspaceView {
         loop {
             let (project, tab) = (self.alloc_project_id(), self.alloc_tab_id());
             match self
+                .win
                 .workspace
                 .add_project(project, name, root, tab, title, pane)
             {
@@ -103,6 +104,7 @@ impl WorkspaceView {
         loop {
             let project = self.alloc_project_id();
             match self
+                .win
                 .workspace
                 .add_empty_project(project, name, root.clone())
             {
@@ -120,7 +122,7 @@ impl WorkspaceView {
     pub(super) fn add_tab_to(&mut self, project: ProjectId, title: &str, pane: PaneId) -> bool {
         loop {
             let tab = self.alloc_tab_id();
-            match self.workspace.add_tab(project, tab, title, pane) {
+            match self.win.workspace.add_tab(project, tab, title, pane) {
                 Ok(()) => return true,
                 Err(LayoutError::DuplicateTab(_)) => {}
                 Err(err) => {

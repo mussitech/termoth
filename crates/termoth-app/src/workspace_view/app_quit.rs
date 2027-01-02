@@ -49,17 +49,17 @@ impl WorkspaceView {
     }
 
     pub(super) fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leaving || self.is_quit_pending() {
+        if self.shared.leaving || self.is_quit_pending() {
             // Asked again while the question waits, maybe out of sight.
-            if !self.leaving && self.workspace_close.is_some() {
+            if !self.shared.leaving && self.win.workspace_close.is_some() {
                 bring_forward(window, cx);
             }
             return;
         }
         self.dismiss_inline_rename_if_active(window, cx);
-        self.workspace_close = None;
-        self.workspace_close_check = None;
-        if !self.daemon.accepts_pane_ops() {
+        self.win.workspace_close = None;
+        self.win.workspace_close_check = None;
+        if !self.shared.daemon.accepts_pane_ops() {
             self.leave(false, cx);
         } else {
             self.check_close(CloseTarget::Quit, window, cx);
@@ -70,9 +70,9 @@ impl WorkspaceView {
     /// Saves the layout and quits. With `end_terminals`, they and the daemon end first, unless
     /// another app uses it.
     pub(super) fn leave(&mut self, end_terminals: bool, cx: &mut Context<Self>) {
-        self.leaving = true;
-        self.workspace_close = None;
-        self.workspace_close_check = None;
+        self.shared.leaving = true;
+        self.win.workspace_close = None;
+        self.win.workspace_close_check = None;
         self.autosave_layout();
         self.save_before_quit();
         if !end_terminals {
@@ -82,7 +82,7 @@ impl WorkspaceView {
         // The terminals end from here on, and the saved layout must keep their tabs.
         self.ui_state_saver = None;
         // Bounded: a daemon that does not answer holds the quit for a moment only.
-        let ended = self.daemon.end_everything();
+        let ended = self.shared.daemon.end_everything();
         cx.spawn(async move |_, cx| {
             let _ = ended.await;
             cx.update(|cx| cx.quit());
