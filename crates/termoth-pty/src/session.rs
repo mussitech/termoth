@@ -629,8 +629,8 @@ impl SessionShared {
             } else {
                 // Bounded teardown guard: if an escaped descendant still holds a pipe handle
                 // open past the timeout, detach the handle rather than deadlocking `close()`.
-                #[cfg(windows)]
-                self.signal_reader_stop();
+                // The Windows reader is not stopped: it drains on, discarding what is over the
+                // queue's limit, so the thread closing the console is never left blocked.
                 let _ = lock_unpoisoned(&self.reader_handle).take();
                 self.queue.mark_eof(None);
             }
