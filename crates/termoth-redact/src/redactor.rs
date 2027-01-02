@@ -358,6 +358,10 @@ fn ends_in_harmless_assignment(text: &str, line_end: usize) -> bool {
 ///
 /// If the pattern defines a named capture group `(?P<secret>...)`, only that span
 /// is replaced; otherwise the entire matched span is replaced.
+///
+/// Limit: [`Redactor::redact`] and [`Redactor::redact_with_report`] find one match at a place, so a
+/// custom rule does not see text that a built-in rule matched, even where the built-in rule then
+/// keeps the value (a known harmless assignment). The other entry points run each rule on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomRule {
     /// Tag identifier emitted inside `[REDACTED:<kind>:<sha256-4>]`.
