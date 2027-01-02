@@ -52,8 +52,8 @@ fn history_lines(mib: u16) -> &'static str {
 /// One segment: what it reads, whether it is the choice, and what it asks for.
 type Choice = (SharedString, bool, DaemonSettingsCommand);
 
-const WAIT_NOTE: &str =
-    "For hooks with no --timeout-ms. An agent's own time limit for hooks can end it sooner.";
+const WAIT_NOTE: &str = "For hooks with no --timeout-ms. An agent's own time limit for hooks can end it \
+     sooner. Antigravity waits 25 s at most.";
 
 fn wait_label(secs: u16) -> SharedString {
     match secs {
