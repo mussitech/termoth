@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, App, Context, Task, WeakEntity, Window};
+use gpui::{App, Context, Task, WeakEntity, Window};
 use termoth_protocol::PaneId;
 
 use super::{DaemonConnectionState, JumpTrigger, WorkspaceView};
@@ -25,8 +25,6 @@ pub(super) struct Notifications {
     pub(super) unreadable: bool,
     windows: SharedWindows,
     notifier: Notifier,
-    /// The window a click comes to, once it is drawn.
-    window: Option<AnyWindowHandle>,
     listening: bool,
     /// A click that came before the daemon had said what waits, and when.
     clicked: Option<(String, Instant)>,
@@ -50,7 +48,6 @@ impl Notifications {
             unreadable: windows.unreadable(),
             windows,
             notifier: Notifier::default(),
-            window: None,
             listening: false,
             clicked: None,
             permission: None,
@@ -84,7 +81,7 @@ fn post(notices: Vec<Notice>, cx: &mut App) {
 impl WorkspaceView {
     /// Called once the window is there.
     pub(super) fn attach_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shared.notifications.window = Some(window.window_handle());
+        self.win.handle = Some(window.window_handle());
         self.shared
             .notifications
             .set_front(window.is_window_active());
@@ -95,7 +92,7 @@ impl WorkspaceView {
 
     /// Only once the setting is on, so that the system is not touched before.
     fn listen_for_notification_clicks(&mut self, cx: &mut Context<Self>) {
-        let Some(window) = self.shared.notifications.window else {
+        let Some(window) = self.win.handle else {
             return;
         };
         if std::mem::replace(&mut self.shared.notifications.listening, true) {

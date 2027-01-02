@@ -561,7 +561,6 @@ impl fmt::Debug for ForgetReport {
 #[derive(Debug, Default)]
 pub struct PeerForget {
     pub dialog: Option<ForgetDialog>,
-    pub running: Option<ForgetPlan>,
     /// How the last request ended.
     pub report: Option<ForgetReport>,
     /// Takes a successful report down. Dropping it cancels.
