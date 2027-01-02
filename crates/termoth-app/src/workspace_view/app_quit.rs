@@ -1,0 +1,94 @@
+//! Quitting as a person does it: one question at most, the layout saved, then every terminal and
+//! the daemon ended. A crash, a kill, the app restarting itself and the system shutting the
+//! session down end nothing.
+
+use gpui::{App, Context, Window};
+
+use super::WorkspaceView;
+use super::workspace_close::CloseTarget;
+
+/// Quits for a person: the shortcut, the menu, the close buttons and, on macOS, the Dock's Quit
+/// and a scripted quit.
+pub fn request_quit(cx: &mut App) {
+    // Deferred: a caller may be inside an update of the window.
+    cx.defer(|cx| {
+        let window = cx
+            .windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<WorkspaceView>());
+        let asked = window.is_some_and(|window| {
+            window
+                .update(cx, |view, window, cx| {
+                    view.quit_from_window(window, cx);
+                })
+                .is_ok()
+        });
+        if !asked {
+            cx.quit();
+        }
+    });
+}
+
+/// Puts the window in front for a question: hidden, minimised or behind another app.
+pub(super) fn bring_forward(window: &Window, cx: &App) {
+    #[cfg(target_os = "macos")]
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).unhide(None);
+    }
+    cx.activate(true);
+    window.activate_window();
+}
+
+impl WorkspaceView {
+    /// Makes the window's close button a quit request.
+    pub(super) fn quit_on_window_close(window: &Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            // A view that is gone has nothing to ask about.
+            view.update(cx, |this, cx| this.quit_from_window(window, cx))
+                .is_err()
+        });
+    }
+
+    pub(super) fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving || self.is_quit_pending() {
+            // Asked again while the question waits, maybe out of sight.
+            if !self.leaving && self.workspace_close.is_some() {
+                bring_forward(window, cx);
+            }
+            return;
+        }
+        self.dismiss_inline_rename_if_active(window, cx);
+        self.workspace_close = None;
+        self.workspace_close_check = None;
+        if !self.daemon.accepts_pane_ops() {
+            self.leave(false, cx);
+        } else {
+            self.check_close(CloseTarget::Quit, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Saves the layout and quits. With `end_terminals`, they and the daemon end first, unless
+    /// another app uses it.
+    pub(super) fn leave(&mut self, end_terminals: bool, cx: &mut Context<Self>) {
+        self.leaving = true;
+        self.workspace_close = None;
+        self.workspace_close_check = None;
+        self.autosave_layout();
+        self.save_before_quit();
+        if !end_terminals {
+            cx.quit();
+            return;
+        }
+        // The terminals end from here on, and the saved layout must keep their tabs.
+        self.ui_state_saver = None;
+        // Bounded: a daemon that does not answer holds the quit for a moment only.
+        let ended = self.daemon.end_everything();
+        cx.spawn(async move |_, cx| {
+            let _ = ended.await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+}

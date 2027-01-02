@@ -1,8 +1,10 @@
 mod dismiss;
 mod find;
+mod presence;
 
 pub use dismiss::{DismissRun, DismissStop, DismissSupportAnswer};
 pub use find::{FindReply, FindRequest};
+pub use presence::{Apps, Look};
 
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,6 +71,9 @@ const MAX_RESIZE_HOLD: Duration = Duration::from_secs(2);
 const SIBLING_CONNECT_ATTEMPTS: usize = 20;
 const SIBLING_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const OWNER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a start waits for a daemon that is ending: its terminals get a grace period and its
+/// database a moment to close.
+const ENDING_DAEMON_TIMEOUT: Duration = Duration::from_secs(30);
 const OWNER_RETRY_DELAY: Duration = Duration::from_millis(100);
 const EMBEDDED_CONNECT_ATTEMPTS: usize = 10;
 const EMBEDDED_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(20);
@@ -3989,6 +3994,8 @@ struct Session {
 struct ConnectFailure {
     message: String,
     retry: bool,
+    /// The daemon is on its way out: a new one can be started once it is gone.
+    ending: bool,
 }
 
 impl ConnectFailure {
@@ -4004,15 +4011,32 @@ impl ConnectFailure {
                         | DaemonError::DatabaseInUse(_)
                         | DaemonError::Disconnected
                 ),
+            ending: false,
         }
     }
 }
 
 async fn start_session(rt: &TokioHandle) -> Result<Session, ConnectFailure> {
-    let connected = connect_or_start_daemon(rt)
-        .await
-        .map_err(|err| ConnectFailure::from_error(&err))?;
-    open_session(connected).await
+    start_session_with(|| connect_or_start_daemon(rt)).await
+}
+
+async fn start_session_with<F>(mut connect: impl FnMut() -> F) -> Result<Session, ConnectFailure>
+where
+    F: Future<Output = Result<ConnectedDaemon, DaemonError>>,
+{
+    let deadline = tokio::time::Instant::now() + ENDING_DAEMON_TIMEOUT;
+    loop {
+        let connected = connect()
+            .await
+            .map_err(|err| ConnectFailure::from_error(&err))?;
+        match open_session(connected).await {
+            // The app before this one is still ending its daemon: start a new one after it.
+            Err(failure) if failure.ending && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(OWNER_RETRY_DELAY).await;
+            }
+            opened => return opened,
+        }
+    }
 }
 
 /// Looks for a daemon until one answers. Never starts one.
@@ -4048,6 +4072,8 @@ async fn wait_for_session(state: &StdMutex<ConnectionState>) -> Result<Session, 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .failed_looks += 1;
         match failure {
+            // One that is ending will be gone: however long it takes, look again.
+            Some(failure) if failure.ending => {}
             Some(failure) => {
                 unusable += 1;
                 if unusable >= WAIT_UNUSABLE_LIMIT {
@@ -4071,6 +4097,13 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
     } = connected;
     let event_stream = client.take_events();
     let client = Arc::new(client);
+    if presence::join(&client).await {
+        return Err(ConnectFailure {
+            message: DAEMON_STATE_UNREADABLE.to_owned(),
+            retry: true,
+            ending: true,
+        });
+    }
     match read_daemon_state(&client).await {
         Ok((identity, daemon, (existing_panes, pane_tags))) => Ok(Session {
             client,
@@ -4092,6 +4125,7 @@ async fn open_session(connected: ConnectedDaemon) -> Result<Session, ConnectFail
             Err(ConnectFailure {
                 message: DAEMON_STATE_UNREADABLE.to_owned(),
                 retry: true,
+                ending: false,
             })
         }
     }
@@ -4326,6 +4360,91 @@ mod tests {
         assert!(bridge.accept_connection(2));
         assert!(type_into_pane_1());
         assert_eq!(std::iter::from_fn(|| input_rx.try_recv().ok()).count(), 2);
+        Ok(())
+    }
+
+    /// A person who quits and reopens at once gets a new daemon, not a window without terminals.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_while_the_old_daemon_ends_gets_a_new_one() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("tm-end-{}", std::process::id()));
+        use termoth_daemon::{DaemonConfig, IpcEndpoint, StoreConfig};
+        let endpoint = IpcEndpoint::from_path(dir.join("r").join("d.sock"));
+        let mut config =
+            DaemonConfig::new(endpoint.clone(), StoreConfig::Path(dir.join("db/s.db")));
+        config.pty_grace_period_ms = 500;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            use termoth_daemon::DaemonServer;
+            use termoth_protocol::{AppPresence, SpawnPaneRequest, TerminalSize};
+            let old = DaemonServer::bind(config.clone()).await?;
+            let (_old_tx, old_rx) = oneshot::channel::<()>();
+            let old_task = tokio::spawn(old.serve_until(old_rx));
+
+            let app = DaemonClient::connect(&endpoint).await?;
+            app.app_presence(AppPresence::Join).await?;
+            // It ignores the polite signals, so the old daemon takes the whole grace to end.
+            app.spawn_pane(
+                SpawnPaneRequest {
+                    shell: Some("/bin/sh".to_owned()),
+                    args: vec!["-c".to_owned(), "trap '' HUP TERM; sleep 30".to_owned()],
+                    cwd: None,
+                    env: Vec::new(),
+                    size: TerminalSize {
+                        rows: 24,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                },
+                None,
+            )
+            .await?;
+            app.app_presence(AppPresence::ShutdownIfLast).await?;
+
+            let started = StdMutex::new(None);
+            let new = &started;
+            let session = start_session_with(|| {
+                let (endpoint, config) = (endpoint.clone(), config.clone());
+                async move {
+                    if let Ok(client) = DaemonClient::connect(&endpoint).await {
+                        return Ok(ConnectedDaemon {
+                            client,
+                            embedded: None,
+                        });
+                    }
+                    let server = DaemonServer::bind(config).await?;
+                    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                    let task = tokio::spawn(server.serve_until(shutdown_rx));
+                    *new.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((shutdown_tx, task));
+                    Ok(ConnectedDaemon {
+                        client: DaemonClient::connect(&endpoint).await?,
+                        embedded: None,
+                    })
+                }
+            })
+            .await
+            .map_err(|failure| failure.message)?;
+
+            assert!(old_task.is_finished());
+            assert!(session.existing_panes.is_empty());
+            drop(session);
+            let running = started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((shutdown_tx, task)) = running {
+                drop(shutdown_tx);
+                task.await??;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

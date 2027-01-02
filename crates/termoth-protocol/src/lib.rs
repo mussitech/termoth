@@ -36,24 +36,25 @@ pub use hooks::{
     HookHistory, HookHistoryEntry, HookHistoryQuery, ToolLabel,
 };
 pub use messages::{
-    AGENT_REPORTS_MIN_MINOR, AgentActivity, AgentReport, ApprovalDecision, ApprovalId,
-    ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel, ApprovalSource, ClientMessage, CtlRequest,
-    CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage, HookEventNotice, HookEventSummary, KeyEvent,
-    KeyModifiers, LIST_PACKS_MIN_MINOR, MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS,
-    MAX_MTHOP_DISMISS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS, MAX_PROTOCOL_TAG_BYTES,
-    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR, MTHOP_BUS_STATE_MIN_MINOR,
-    MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR, MTHOP_PEER_LOCATIONS_MIN_MINOR,
-    MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseButton,
-    MouseInput, MousePosition, MthopBusState, MthopDismissOutcome, MthopDismissRefusal,
-    MthopDismissReply, MthopDismissRequest, MthopDismissResult, MthopDismissSupport,
-    MthopForgetOutcome, MthopForgetRefusal, MthopForgetRequest, MthopForgetResult,
-    MthopPeerLocated, MthopPeerLocation, MthopPeerStatus, MthopPeerSummary, MthopQuota,
-    MthopQuotaEntry, MthopQuotaWindow, MthopResumable, MthopResumeOutcome, MthopResumeRefusal,
-    MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackStatus,
-    PackSummary, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait,
-    PendingAskPriority, PendingAskSource, PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR,
-    SHA256_HEX_LEN, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor,
-    TimelineDiffOrigin, TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
+    AGENT_REPORTS_MIN_MINOR, APP_PRESENCE_MIN_MINOR, AgentActivity, AgentReport, AppPresence,
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalRiskLevel,
+    ApprovalSource, ClientMessage, CtlRequest, CtlResponse, DAEMON_INFO_MIN_MINOR, DaemonMessage,
+    HookEventNotice, HookEventSummary, KeyEvent, KeyModifiers, LIST_PACKS_MIN_MINOR,
+    MAX_APPROVAL_TIMEOUT_MS, MAX_HOOK_EVENTS, MAX_MTHOP_DISMISS, MAX_MTHOP_PEERS, MAX_PENDING_ASKS,
+    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MOUSE_MIN_MINOR,
+    MTHOP_BUS_STATE_MIN_MINOR, MTHOP_DISMISS_MIN_MINOR, MTHOP_FORGET_MIN_MINOR,
+    MTHOP_PEER_LOCATIONS_MIN_MINOR, MTHOP_QUOTA_MIN_MINOR, MTHOP_RESUME_MIN_MINOR,
+    MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseButton, MouseInput, MousePosition, MthopBusState,
+    MthopDismissOutcome, MthopDismissRefusal, MthopDismissReply, MthopDismissRequest,
+    MthopDismissResult, MthopDismissSupport, MthopForgetOutcome, MthopForgetRefusal,
+    MthopForgetRequest, MthopForgetResult, MthopPeerLocated, MthopPeerLocation, MthopPeerStatus,
+    MthopPeerSummary, MthopQuota, MthopQuotaEntry, MthopQuotaWindow, MthopResumable,
+    MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest, MthopSessionAccount,
+    PANE_TAGS_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackStatus, PackSummary, PaneId, PanePidInfo,
+    PaneStatus, PaneStatusUpdate, PaneSummary, PaneWait, PendingAskPriority, PendingAskSource,
+    PendingAskSummary, RenderDeltaPayload, SCROLL_MIN_MINOR, SHA256_HEX_LEN, ScrollTo,
+    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineActor, TimelineDiffOrigin,
+    TimelineEventSummary, decode_sha256_hex, encode_sha256_hex,
 };
 pub use process_names::{CodingAgent, is_shell_or_wrapper, shows_another_place};
 pub use settings::{DAEMON_SETTINGS_MIN_MINOR, DaemonSettings};
@@ -863,21 +864,29 @@ mod tests {
         let packs = DaemonMessage::PacksList { packs: Vec::new() };
         assert_eq!(postcard::to_allocvec(&packs)?.first(), Some(&22));
         // The next free one, with bytes enough that only the discriminant can be refused.
-        assert!(postcard::from_bytes::<ClientMessage>(&[47, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(postcard::from_bytes::<ClientMessage>(&[48, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        let join = ClientMessage::AppPresence(AppPresence::Join);
+        assert_eq!(postcard::to_allocvec(&join)?, [45, 0]);
+        let presence = DaemonMessage::AppPresence {
+            others: 0,
+            shutting_down: false,
+        };
+        assert_eq!(postcard::to_allocvec(&presence)?.first(), Some(&39));
+        assert_eq!(APP_PRESENCE_MIN_MINOR, 22);
         let policy =
             ClientMessage::ApprovalPolicy(ApprovalPolicyRequest::SetLevel(ApprovalLevel::AskMe));
-        assert_eq!(postcard::to_allocvec(&policy)?, [45, 0, 0]);
+        assert_eq!(postcard::to_allocvec(&policy)?, [46, 0, 0]);
         let resolve = ClientMessage::ResolveApprovalAsPerson {
             approval_id: ApprovalId(1),
             expected_payload_sha256: [0; 32],
             decision: ApprovalDecision::Approve,
             reason: None,
         };
-        assert_eq!(postcard::to_allocvec(&resolve)?.first(), Some(&46));
+        assert_eq!(postcard::to_allocvec(&resolve)?.first(), Some(&47));
         let reply = DaemonMessage::ApprovalLevelSet(ApprovalLevel::AskMe);
-        assert_eq!(postcard::to_allocvec(&reply)?, [39, 0]);
-        let reply = DaemonMessage::ApprovalDecisions(Vec::new());
         assert_eq!(postcard::to_allocvec(&reply)?, [40, 0]);
+        let reply = DaemonMessage::ApprovalDecisions(Vec::new());
+        assert_eq!(postcard::to_allocvec(&reply)?, [41, 0]);
         assert_eq!(APPROVAL_POLICY_MIN_MINOR, 23);
         assert_eq!(postcard::to_allocvec(&ClientMessage::MthopBusState)?, [25]);
         let state = MthopBusState::NotFound;

@@ -1,4 +1,6 @@
 mod agent_bar;
+mod app_quit;
+mod close_stake;
 mod daemon_settings;
 mod deny_field;
 mod dismiss;
@@ -60,6 +62,8 @@ use self::reduced_motion::Motion;
 use self::resume::ResumeState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
+use self::workspace_close::CloseTarget;
+use crate::ask_before_closing::AskBeforeClosing;
 use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
@@ -151,10 +155,11 @@ use crate::runtime::{
     TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    Choice, LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
-    layout_for_connection, load_ui_state_or_default,
+    Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
+    default_ui_state_path, layout_for_connection, load_ui_state_or_default,
 };
 use crate::tab_recall::{add_split_tab, split_of};
+pub use app_quit::request_quit;
 use held_keys::{ArrowDown, EnterRepeatGuard};
 
 const DEFAULT_COLS: u16 = 80;
@@ -622,6 +627,9 @@ pub struct WorkspaceView {
     panels: PanelResize,
     forget_age: SavedForgetAge,
     reduced_motion: Motion,
+    ask_before_closing: SavedSwitch<AskBeforeClosing>,
+    /// A quit was confirmed and is under way.
+    leaving: bool,
     notifications: Notifications,
     update: UpdateFlow,
     settings_scroll: ScrollHandle,
@@ -770,6 +778,8 @@ impl WorkspaceView {
         // Looked for at once, so that Settings rarely opens without the shells.
         cx.defer_in(window, |this, _, cx| this.find_shells(cx));
         cx.defer_in(window, Self::attach_notifications);
+
+        Self::quit_on_window_close(window, cx);
 
         let rt_handle = cx.global::<TokioRuntimeGlobal>().handle();
         let (daemon, daemon_rx) = DaemonBridge::start(rt_handle);
@@ -1004,6 +1014,8 @@ impl WorkspaceView {
             panels: PanelResize::new(choices.panels),
             forget_age: SavedForgetAge::new(choices.forget_age),
             reduced_motion,
+            ask_before_closing: SavedSwitch::new(choices.ask_before_closing),
+            leaving: false,
             notifications: Notifications::new(),
             terminal_font: TerminalFont::new(choices.terminal_font, cx),
             new_terminals: NewTerminals::new(choices.new_terminals),
@@ -3288,8 +3300,14 @@ impl WorkspaceView {
         self.dismiss_on_connection_change(cx);
         let forget = self.peer_forget.dialog.take();
         let app_restart = self.update.dialog.take();
+        let quitting = self.is_quit_under_way();
         let close = self.workspace_close.take();
         self.workspace_close_check = None;
+        if quitting {
+            // It asks again, or goes on without a connection. An unanswered question is dropped
+            // below and the app stays.
+            cx.defer_in(window, Self::quit_from_window);
+        }
         if self.daemon_restart_dialog.take().is_some()
             || forget.is_some()
             || app_restart.is_some()
@@ -3853,6 +3871,7 @@ impl WorkspaceView {
             self.panels.load(choices.panels);
             self.forget_age.load(choices.forget_age);
             self.reduced_motion.load(choices.reduced_motion, cx);
+            self.ask_before_closing.load(choices.ask_before_closing);
             self.terminal_font.saved.load(&choices.terminal_font);
             self.new_terminals.saved.load(&choices.new_terminals);
         }
@@ -5636,25 +5655,38 @@ impl WorkspaceView {
         let Some(pane_id) = self.workspace.active_pane() else {
             return;
         };
-        self.close_pane_local_and_remote(pane_id, window, cx);
+        self.request_close(CloseTarget::Pane(pane_id), window, cx);
     }
 
     fn action_close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((is_pinned, pane_ids)) = self
+        let Some(is_pinned) = self
             .workspace
             .projects()
             .iter()
             .flat_map(|p| p.tabs.iter())
             .find(|t| t.id == tab_id)
-            .map(|t| (t.pinned, t.root.pane_ids()))
+            .map(|t| t.pinned)
         else {
             return;
         };
         // Protect pinned tabs from accidental close until explicitly unpinned.
-        if is_pinned || self.refuse_while_disconnected(cx) {
-            return;
+        if !is_pinned {
+            self.request_close(CloseTarget::Tab(tab_id), window, cx);
         }
+    }
 
+    /// Ends every terminal of the tab; whoever calls has asked where asking was due.
+    fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane_ids) = self
+            .workspace
+            .projects()
+            .iter()
+            .flat_map(|p| p.tabs.iter())
+            .find(|t| t.id == tab_id)
+            .map(|t| t.root.pane_ids())
+        else {
+            return;
+        };
         self.cancel_or_commit_rename_before_close(None, Some(tab_id), None, window, cx);
         let prev_pane = self.workspace.active_pane();
         if self.hovered_sidebar_tab == Some(tab_id) {
@@ -5695,9 +5727,8 @@ impl WorkspaceView {
             || self.resume.has_shells(project_id);
         if !has_panes {
             self.close_workspace(project_id, window, cx);
-        } else if !self.refuse_while_disconnected(cx) {
-            self.workspace_close = None;
-            self.check_workspace_close(project_id, window, cx);
+        } else {
+            self.request_close(CloseTarget::Workspace(project_id), window, cx);
         }
     }
 
@@ -5858,25 +5889,14 @@ impl WorkspaceView {
         );
     }
 
-    fn action_restart_shell(&mut self, cx: &mut Context<Self>) {
+    fn action_restart_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let Some(active_pane) = self.workspace.active_pane() else {
             self.action_new_tab(cx);
             return;
         };
-        if self.refuse_while_disconnected(cx) {
-            return;
-        }
-        let cwd = self.active_cwd();
-        self.spawn_pane_request(
-            cwd,
-            None,
-            SpawnPurpose::Restart {
-                replacing_pane: active_pane,
-            },
-            cx,
-        );
+        self.request_close(CloseTarget::Restart(active_pane), window, cx);
     }
 
     fn action_focus_direction(
@@ -6146,7 +6166,7 @@ impl WorkspaceView {
                 }
                 self.open_find_bar(window, cx);
             }
-            PaletteCommand::RestartShell => self.action_restart_shell(cx),
+            PaletteCommand::RestartShell => self.action_restart_shell(window, cx),
             PaletteCommand::BiggerText => self.run_font_command(FontCommand::Bigger, cx),
             PaletteCommand::SmallerText => self.run_font_command(FontCommand::Smaller, cx),
             PaletteCommand::DefaultTextSize => {
@@ -6720,7 +6740,7 @@ impl WorkspaceView {
                 }
                 "r" => {
                     if !in_agent_view {
-                        self.action_restart_shell(cx);
+                        self.action_restart_shell(window, cx);
                         self.sync_focus(window, cx);
                         cx.notify();
                     }
@@ -8098,7 +8118,7 @@ impl WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
                         if !this.is_pane_pinned_single_tab(pane_id) {
-                            this.close_pane_local_and_remote(pane_id, window, cx);
+                            this.request_close(CloseTarget::Pane(pane_id), window, cx);
                         }
                         cx.notify();
                     });
@@ -9349,7 +9369,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if !this.is_pane_pinned_single_tab(pane_id) {
-                                this.close_pane_local_and_remote(pane_id, window, cx);
+                                this.request_close(CloseTarget::Pane(pane_id), window, cx);
                             }
                             cx.notify();
                         });
@@ -9820,7 +9840,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if !this.is_pane_pinned_single_tab(pane_id) {
-                                this.close_pane_local_and_remote(pane_id, window, cx);
+                                this.request_close(CloseTarget::Pane(pane_id), window, cx);
                             }
                             cx.notify();
                         });
