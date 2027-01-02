@@ -344,6 +344,20 @@ mod tests {
         };
         windows.close(first);
         assert_eq!(held(&windows), [2, 1]);
+        // A terminal of the released window has a place still, and is listed once when an open
+        // window takes it.
+        let (mut released, pane) = (Windows::default(), PaneId(9));
+        let (kept, gone) = (released.open(()), released.open(()));
+        let add = |tree: &mut WorkspaceTree| {
+            tree.add_project(ProjectId(3), "web", "/web", TabId(1), "sh", pane)
+        };
+        assert!(released.edit_tree(gone, add).is_ok());
+        released.close(gone);
+        assert!(released.is_placed(pane) && released.holder(pane).is_none());
+        assert!(released.edit_tree(kept, add).is_ok());
+        let trees = released.layout_trees();
+        let holding = trees.iter().filter(|(_, tree)| tree.contains_pane(pane));
+        assert_eq!(holding.count(), 1);
         let third = windows.open(());
         windows.close(third);
         assert_eq!(held(&windows), [2, 1]);

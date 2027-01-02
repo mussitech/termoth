@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui::{App, Context};
-use termoth_ui::layout::ProjectId;
+use termoth_ui::layout::{ProjectId, WorkspaceTree};
 
 use super::WorkspaceView;
 use crate::app_model::{ModelEvent, WindowKey, Windows};
@@ -45,6 +45,20 @@ impl SavedActive {
     }
 }
 
+/// The file's view of every window's tree, each read by `capture`. `None` with no window: there
+/// is no tree then, and an empty layout must not be saved.
+fn layout_of<A>(
+    windows: &Windows<A>,
+    capture: impl Fn(&WorkspaceTree) -> PersistedUiState,
+) -> Option<PersistedUiState> {
+    if windows.is_empty() {
+        return None;
+    }
+    let trees = windows.layout_trees().into_iter();
+    let parts = trees.map(|(slot, tree)| (slot, capture(&tree)));
+    Some(PersistedUiState::of_windows(parts.collect()))
+}
+
 impl WorkspaceView {
     /// Whether no window has a workspace.
     pub(super) fn no_workspaces(&self, cx: &App) -> bool {
@@ -53,24 +67,18 @@ impl WorkspaceView {
     }
 
     /// The trees of every window as the file holds them, without stamp or choices.
-    fn capture_all(&self, cx: &App) -> PersistedUiState {
-        let trees = self.app.model.read(cx).windows().layout_trees();
-        let parts = trees.into_iter().map(|(slot, tree)| {
-            let mut part = PersistedUiState::capture(&tree, self.redactor.as_deref());
-            self.write_sessions(&mut part, &tree, cx);
-            (slot, part)
-        });
-        PersistedUiState::of_windows(parts.collect())
+    fn capture_all(&self, cx: &App) -> Option<PersistedUiState> {
+        layout_of(self.app.model.read(cx).windows(), |tree| {
+            let mut part = PersistedUiState::capture(tree, self.redactor.as_deref());
+            self.write_sessions(&mut part, tree, cx);
+            part
+        })
     }
 
     pub(super) fn layout_snapshot(&self, cx: &App) -> Option<PersistedUiState> {
-        // With no window there is no tree, and an empty layout must not be saved.
-        if self.app.model.read(cx).windows().is_empty() {
-            return None;
-        }
         self.redactor.as_ref()?;
         let shared = self.shared.read(cx);
-        let mut snapshot = self.capture_all(cx);
+        let mut snapshot = self.capture_all(cx)?;
         snapshot.set_daemon_stamp(shared.layout_daemon);
         snapshot.keep_choices_of(&shared.persisted_ui);
         Some(snapshot)
@@ -83,7 +91,9 @@ impl WorkspaceView {
         if trees.iter().all(|(_, tree)| tree.projects().is_empty()) {
             return shared.persisted_ui.clone();
         }
-        let mut mine = self.capture_all(cx);
+        let Some(mut mine) = self.capture_all(cx) else {
+            return shared.persisted_ui.clone();
+        };
         mine.set_daemon_stamp(shared.layout_daemon);
         mine
     }
@@ -135,5 +145,54 @@ impl WorkspaceView {
             };
             self.tell_other_windows(placed, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::{env, fs};
+
+    use termoth_redact::Redactor;
+
+    use super::*;
+    use crate::state_persist::{UiStateSaver, load_ui_state};
+
+    /// The quit writes once; windows going one by one after it leave nothing to write.
+    #[test]
+    fn quitting_with_two_windows_keeps_both_in_the_file() -> Result<(), Box<dyn Error>> {
+        let redactor = Redactor::new()?;
+        let mut windows = Windows::default();
+        let (first, second) = (windows.open(()), windows.open(()));
+        for (key, id, name) in [(first, 1, "api"), (second, 2, "web")] {
+            windows.edit_tree(key, |tree| {
+                tree.add_empty_project(ProjectId(id), name, std::path::PathBuf::from(name))
+            })?;
+        }
+        let layout = |windows: &Windows<()>| {
+            layout_of(windows, |tree| {
+                PersistedUiState::capture(tree, Some(&redactor))
+            })
+        };
+        let dir = env::temp_dir().join(format!("termoth-ui-quit-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        let saver = UiStateSaver::open(path.clone()).1.ok_or("no saver")?;
+        saver.schedule(layout(&windows).ok_or("no layout")?);
+        saver.hurry().wait();
+        for key in [second, first] {
+            windows.close(key);
+        }
+        assert_eq!(layout(&windows), None);
+        saver.finish();
+
+        let read = load_ui_state(&path)?;
+        let held: Vec<_> = read
+            .workspaces
+            .iter()
+            .map(|ws| (ws.name.as_str(), ws.window))
+            .collect();
+        assert_eq!(held, [("api", Some(1)), ("web", Some(2))]);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 }

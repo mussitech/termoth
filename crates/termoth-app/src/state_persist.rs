@@ -2058,6 +2058,33 @@ mod tests {
         assert!(restored.workspaces.iter().all(|ws| ws.tabs.is_empty()));
     }
 
+    /// The process that reopens saved tabs holds the lock while it saves.
+    #[test]
+    fn a_layout_change_reaches_the_file_while_the_recall_lock_is_held()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = env::temp_dir().join(format!("termoth-ui-claim-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        let saver = UiStateSaver::open(path.clone()).1.ok_or("no saver")?;
+        saver.schedule(PersistedUiState::default());
+        saver.hurry().wait();
+        let claim = saver.claim_recall().ok_or("no claim")?;
+        let changed = PersistedUiState {
+            workspaces: vec![PersistedWorkspace {
+                name: "api".to_owned(),
+                ..PersistedWorkspace::default()
+            }],
+            ..PersistedUiState::default()
+        };
+        saver.schedule(changed);
+        saver.hurry().wait();
+        let read = load_ui_state(&path)?;
+        let names: Vec<_> = read.workspaces.iter().map(|ws| ws.name.as_str()).collect();
+        assert_eq!(names, ["api"]);
+        drop(claim);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     #[test]
     fn a_retried_choice_never_replaces_a_later_one() -> std::io::Result<()> {
         let dir = env::temp_dir().join(format!("termoth-ui-retry-{}", std::process::id()));

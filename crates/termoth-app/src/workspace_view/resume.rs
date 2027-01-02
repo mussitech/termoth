@@ -1757,7 +1757,10 @@ impl SharedState {
 
 #[cfg(test)]
 mod tests {
+    use termoth_ui::layout::LayoutError;
+
     use super::*;
+    use crate::app_model::Windows;
     use crate::state_persist::{StatePersistError, load_ui_state, save_ui_state};
 
     fn tab(panes: &[u64]) -> PersistedTab {
@@ -1796,6 +1799,57 @@ mod tests {
         assert!(!state.has_recall(ProjectId(1)));
         // The tab itself still waits, whole.
         assert_eq!(state.recall_of(ProjectId(1)), [tab(&[1, 2])]);
+    }
+
+    /// What closing one window of two ends: its terminals and those opened for its waiting
+    /// tabs, and none of the other window's.
+    #[test]
+    fn closing_one_window_of_two_ends_only_its_terminals() -> Result<(), LayoutError> {
+        let mut windows = Windows::default();
+        let (kept, closed) = (windows.open(()), windows.open(()));
+        windows.edit_tree(kept, |tree| {
+            tree.add_project(ProjectId(1), "api", "/api", TabId(1), "sh", PaneId(1))
+        })?;
+        windows.edit_tree(closed, |tree| {
+            tree.add_project(ProjectId(2), "web", "/web", TabId(2), "sh", PaneId(2))?;
+            tree.add_tab(ProjectId(2), TabId(3), "sh", PaneId(3))?;
+            tree.add_project(ProjectId(3), "db", "/db", TabId(4), "sh", PaneId(4))
+        })?;
+        let mut resume = ResumeState::default();
+        for (project, old, opened) in [(1, 90, 10), (3, 91, 30), (3, 92, 31)] {
+            let mut waiting = tab(&[old, old + 10]);
+            waiting.opened = BTreeMap::from([(old, opened)]);
+            resume.queue(ProjectId(project), vec![waiting]);
+            let shell = HiddenShell {
+                size: TerminalSize {
+                    cols: 80,
+                    rows: 24,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                cwd: None,
+                // Something already ran in the last one.
+                ours: opened != 31,
+            };
+            resume.shells.insert(PaneId(opened), shell);
+        }
+
+        // Released without being closed: only what nobody has seen or used ends.
+        assert_eq!(
+            resume.release_shells(&[ProjectId(2), ProjectId(3)]),
+            [PaneId(30)]
+        );
+
+        let mut ended = Vec::new();
+        for project in [ProjectId(2), ProjectId(3)] {
+            let panes =
+                windows.edit_tree(closed, |tree| take_workspace(tree, &mut resume, project));
+            ended.extend(panes.into_iter().flatten());
+        }
+        assert_eq!(ended, [PaneId(2), PaneId(3), PaneId(4), PaneId(31)]);
+        assert!(windows.tree(kept).contains_pane(PaneId(1)));
+        assert_eq!(resume.shells_of(ProjectId(1)), [(PaneId(10), true)]);
+        Ok(())
     }
 
     #[test]
