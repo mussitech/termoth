@@ -44,14 +44,25 @@ pub(super) fn bring_forward(window: &Window, cx: &App) {
 }
 
 impl WorkspaceView {
-    /// Makes the window's close button a quit request.
+    /// Makes the close button of the only window a quit request, and of one of several the
+    /// closing of that window.
     pub(super) fn quit_on_window_close(window: &Window, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             // A view that is gone has nothing to ask about.
-            view.update(cx, |this, cx| this.quit_from_window(window, cx))
+            view.update(cx, |this, cx| this.close_from_window(window, cx))
                 .is_err()
         });
+    }
+
+    fn close_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.model.read(cx).windows().len() <= 1 {
+            self.quit_from_window(window, cx);
+        } else if self.is_asking_to_close_window() || self.is_quit_pending() {
+            bring_forward(window, cx);
+        } else {
+            self.request_close(CloseTarget::Window, window, cx);
+        }
     }
 
     pub(super) fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
