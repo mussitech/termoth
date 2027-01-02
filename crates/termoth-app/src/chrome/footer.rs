@@ -43,6 +43,8 @@ pub struct FooterModel {
     pub cols: u16,
     pub rows: u16,
     pub pane_status: Option<PaneStatus>,
+    /// Why the pane waits for the person, in the words its sidebar row uses.
+    pub waiting_label: Option<&'static str>,
     pub telemetry: Option<FooterTelemetry>,
     pub monitor_open: bool,
     /// Set when the daemon's version differs from the app's, without the restart action.
@@ -455,9 +457,11 @@ pub fn render_footer(
                 .gap(px(5.0))
                 .child(status_dot(theme, cursor_state))
                 .child(
-                    div()
-                        .text_color(theme.colors.texto)
-                        .child(format_pane_status_label(status)),
+                    div().text_color(theme.colors.texto).child(
+                        model
+                            .waiting_label
+                            .map_or_else(|| format_pane_status_label(status), SharedString::from),
+                    ),
                 ),
         );
     }

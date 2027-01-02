@@ -466,6 +466,18 @@ pub(crate) fn settings_row_with_problem(
     note: Option<(SharedString, Hsla)>,
     problem: Option<SharedString>,
 ) -> Div {
+    let erro = theme.colors.erro;
+    let over = problem.map(|problem| (problem, erro));
+    settings_row_with_overlay(theme, title, note, over)
+}
+
+/// [`settings_row_with_problem`] with any colour for the text drawn over the note.
+pub(crate) fn settings_row_with_overlay(
+    theme: &TermothTheme,
+    title: impl Into<SharedString>,
+    note: Option<(SharedString, Hsla)>,
+    over: Option<(SharedString, Hsla)>,
+) -> Div {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
     let (body_font, _, _) = ui_body_font(theme);
     let mut text = div()
@@ -489,16 +501,16 @@ pub(crate) fn settings_row_with_problem(
             .line_height(px(16.0))
             .text_color(color)
             .child(note);
-        text = text.child(match problem {
+        text = text.child(match over {
             None => line,
-            Some(problem) => line.relative().text_color(color.alpha(0.0)).child(
+            Some((over, over_color)) => line.relative().text_color(color.alpha(0.0)).child(
                 div()
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))
                     .right(px(0.0))
-                    .text_color(theme.colors.erro)
-                    .child(problem),
+                    .text_color(over_color)
+                    .child(over),
             ),
         });
     }

@@ -10,6 +10,7 @@ use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{ProjectId, TabId};
 use termoth_ui::{TermothTheme, mono_font};
 
+use crate::chrome::resume_header::{ResumeActions, ResumeButton, ResumeHeader};
 use crate::chrome::{
     RenameSurface, UiAction, UiCallback, UiCallback2, caption_font, chrome_hairline,
     overlay_hairline, ui_body_font, ui_label_font,
@@ -68,6 +69,8 @@ pub struct ContextMenuActions {
     pub on_split_pane_down: UiCallback<PaneId>,
     pub on_toggle_zoom_pane: UiCallback2<TabId, PaneId>,
     pub on_close_pane: UiCallback<PaneId>,
+    /// The buttons of the pane's session offer, which a narrow header drops.
+    pub resume: ResumeActions,
 }
 
 impl fmt::Debug for ContextMenuActions {
@@ -83,6 +86,7 @@ pub fn render_context_menu(
     theme: &TermothTheme,
     state: &ContextMenuState,
     viewport_size: Size<Pixels>,
+    resume: Option<&ResumeHeader>,
     actions: &ContextMenuActions,
 ) -> AnyElement {
     let (body_font, body_size, body_lh) = ui_body_font(theme);
@@ -92,7 +96,16 @@ pub fn render_context_menu(
     let estimated_height = match state.kind {
         ContextMenuKind::Workspace { .. } => 266.0,
         ContextMenuKind::Tab { .. } => 196.0,
-        ContextMenuKind::Pane { .. } => 196.0,
+        ContextMenuKind::Pane { .. } => {
+            196.0
+                + resume.map_or(0.0, |offer| {
+                    // A divider, the dismiss row and the two others.
+                    let rows = 1
+                        + u8::from(offer.button != ResumeButton::None)
+                        + u8::from(offer.resume_all);
+                    11.0 + 30.0 * f32::from(rows)
+                })
+        }
     };
     let vw = f32::from(viewport_size.width);
     let vh = f32::from(viewport_size.height);
@@ -529,15 +542,61 @@ pub fn render_context_menu(
                     !can_zoom && !zoomed,
                     Some(on_zoom),
                 ))
-                .child(divider())
-                .child(menu_item(
-                    "ctx-pane-close",
-                    "×",
-                    "Close Pane",
-                    true,
-                    false,
-                    Some(on_close),
-                ));
+                .child(divider());
+            if let Some(offer) = resume {
+                let bind = |action: &UiCallback<PaneId>| {
+                    let cb = Rc::clone(action);
+                    Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                        cb(pane_id, window, cx);
+                    }) as UiAction
+                };
+                let first = match offer.button {
+                    ResumeButton::None => None,
+                    ResumeButton::GoThere => Some(("Go to Session", false)),
+                    ResumeButton::Resume => Some(("Resume Session Here", false)),
+                    ResumeButton::Resuming | ResumeButton::Offline => {
+                        Some(("Resume Session Here", true))
+                    }
+                };
+                if let Some((label, disabled)) = first {
+                    card = card.child(menu_item(
+                        "ctx-pane-resume",
+                        "\u{f04b}",
+                        label,
+                        false,
+                        disabled,
+                        Some(bind(&actions.resume.on_resume)),
+                    ));
+                }
+                if offer.resume_all {
+                    card = card.child(menu_item(
+                        "ctx-pane-resume-all",
+                        "\u{f04e}",
+                        "Resume All Sessions",
+                        false,
+                        false,
+                        Some(bind(&actions.resume.on_resume_all)),
+                    ));
+                }
+                card = card
+                    .child(menu_item(
+                        "ctx-pane-resume-dismiss",
+                        "\u{f05e}",
+                        "Dismiss Session Offer",
+                        false,
+                        false,
+                        Some(bind(&actions.resume.on_dismiss)),
+                    ))
+                    .child(divider());
+            }
+            card = card.child(menu_item(
+                "ctx-pane-close",
+                "×",
+                "Close Pane",
+                true,
+                false,
+                Some(on_close),
+            ));
         }
     }
 

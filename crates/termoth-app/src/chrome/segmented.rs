@@ -37,7 +37,6 @@ pub(crate) fn segment(
     title: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
-    let hover_bg = theme.colors.papel.alpha(0.06);
     let hover_fg = theme.colors.texto;
     let el = div()
         .id(id)
@@ -56,8 +55,9 @@ pub(crate) fn segment(
     if active {
         el.bg(theme.colors.grafite).text_color(theme.colors.papel)
     } else {
+        // Only the chosen one is filled: a pointed one brightens its text.
         el.text_color(theme.colors.apagado)
-            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .hover(move |s| s.text_color(hover_fg))
     }
 }
 

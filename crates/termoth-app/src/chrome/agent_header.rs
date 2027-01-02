@@ -13,7 +13,7 @@ use termoth_theme::CursorState;
 use termoth_ui::{SessionBadgeKind, TermothTheme};
 
 use crate::agent_panes::AgentState;
-use crate::chrome::resume_header::{GRIP_WIDTH, SPLIT_CONTROLS_WIDTH};
+use crate::chrome::resume_header::{CLOSE_WIDTH, PaneControls};
 use crate::chrome::sidebar::waiting_chip;
 use crate::chrome::{UiCallback, mono_metric_font, text_tooltip, ui_label_font};
 use crate::workspace_view::unix_now_ms;
@@ -115,7 +115,7 @@ const SMALL_CHAR_WIDTH: f32 = 6.3;
 const CLOCK_WIDTH: f32 = 46.0;
 const GAP: f32 = 6.0;
 /// The start of a name.
-const MIN_NAME_WIDTH: f32 = 24.0;
+pub(crate) const START_OF_NAME_WIDTH: f32 = 24.0;
 /// A longer name is cut before the tool or the time gives way for it.
 const KEPT_NAME_WIDTH: f32 = 96.0;
 /// The widest short state, which the grip and the split controls leave room for whatever the
@@ -125,11 +125,12 @@ const WIDEST_SHORT_STATE: f32 = 8.0 * SMALL_CHAR_WIDTH + 12.0 + GAP;
 /// What an [`AgentHeader`] shows in the width it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentFit {
-    pub split_controls: bool,
-    pub grip: bool,
+    pub controls: PaneControls,
     tool: bool,
     clock: bool,
     wording: Wording,
+    /// `false` leaves a state that asks for nothing to the icon's dot.
+    state: bool,
 }
 
 impl AgentHeader {
@@ -149,19 +150,17 @@ impl AgentHeader {
     #[must_use]
     pub fn fit(&self, width: f32, lone: bool) -> AgentFit {
         let room = width - ALWAYS_SHOWN_WIDTH;
-        let split_controls = !lone
-            && room - GRIP_WIDTH >= MIN_NAME_WIDTH + WIDEST_SHORT_STATE + SPLIT_CONTROLS_WIDTH;
-        let grip = !lone && room - GRIP_WIDTH >= MIN_NAME_WIDTH + WIDEST_SHORT_STATE;
-        let room = room
-            - if grip { GRIP_WIDTH } else { 0.0 }
-            - if split_controls {
-                SPLIT_CONTROLS_WIDTH
-            } else {
-                0.0
-            };
+        let (controls, taken) = if lone {
+            (PaneControls::default(), 0.0)
+        } else {
+            let spare = room - START_OF_NAME_WIDTH - WIDEST_SHORT_STATE - CLOSE_WIDTH;
+            let controls = PaneControls::fit(spare);
+            (controls, CLOSE_WIDTH + controls.width())
+        };
+        let room = room - taken;
         let wording = [Wording::Full, Wording::Short]
             .into_iter()
-            .find(|&wording| room >= MIN_NAME_WIDTH + self.state_width(wording))
+            .find(|&wording| room >= START_OF_NAME_WIDTH + self.state_width(wording))
             .unwrap_or(Wording::Mark);
         let name = (self.name.chars().count() as f32 * NAME_CHAR_WIDTH).min(KEPT_NAME_WIDTH);
         let mut used = name + self.state_width(wording);
@@ -171,11 +170,15 @@ impl AgentHeader {
         let clock = self.clock.is_some() && room >= used;
         let tool = room >= used + self.kind.label().len() as f32 * SMALL_CHAR_WIDTH + GAP;
         AgentFit {
-            split_controls,
-            grip,
+            controls,
             tool,
             clock,
             wording,
+            // The focus border takes 2 of the room.
+            state: matches!(
+                self.state,
+                Some(AgentState::NeedsApproval | AgentState::WaitingForYou)
+            ) || room - 2.0 >= self.state_width(wording),
         }
     }
 
@@ -213,6 +216,7 @@ pub fn render_agent_items(
         .flex_1()
         .min_w(px(0.0))
         .h(px(20.0))
+        .overflow_hidden()
         .flex()
         .flex_row()
         .items_center()
@@ -249,7 +253,7 @@ pub fn render_agent_items(
                         .child(tool)
                 })),
         );
-    let Some(state) = header.state else {
+    let Some(state) = header.state.filter(|_| fit.state) else {
         return row.into_any_element();
     };
     let text = label(state, fit.wording);

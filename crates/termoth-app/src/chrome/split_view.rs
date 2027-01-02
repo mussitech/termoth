@@ -17,7 +17,9 @@ use termoth_ui::{SessionBadgeKind, TermothTheme, mono_font};
 use crate::agent_panes::{PaneBar, pane_bar};
 use crate::chrome::agent_header::{AgentHeader, render_agent_items};
 use crate::chrome::drag_preview::{DragPreviewView, DraggedPane};
-use crate::chrome::resume_header::{ResumeActions, ResumeHeader, render_resume_items};
+use crate::chrome::resume_header::{
+    CLOSE_WIDTH, PaneControls, ResumeActions, ResumeHeader, render_resume_items,
+};
 use crate::chrome::{
     InlineRenameState, RenameSurface, RenameTarget, UiAction, UiCallback, UiCallback2, UiCallback3,
     chrome_glyph_ink, quiet_session_badge_with_status, render_inline_rename_input,
@@ -251,6 +253,9 @@ fn render_pane_leaf(
         .into_any_element()
 }
 
+/// Padding, the glyph and its gap, and the start of a title.
+const PLAIN_HEADER_WIDTH: f32 = 16.0 + 20.0 + 32.0;
+
 fn render_pane_header_bar(
     pane_id: PaneId,
     is_focused: bool,
@@ -322,10 +327,13 @@ fn render_pane_header_bar(
     let agent_fit = agent
         .filter(|_| !is_renaming)
         .map(|agent| agent.fit(width, lone));
-    let split_controls = !lone
-        && fit.is_none_or(|fit| fit.split_controls)
-        && agent_fit.is_none_or(|fit| fit.split_controls);
-    let grip = !lone && agent_fit.is_none_or(|fit| fit.grip);
+    // Padding, the glyph and the start of the title are kept before any control but close.
+    let controls = match (lone, fit, agent_fit) {
+        (true, ..) => PaneControls::default(),
+        (false, Some(fit), _) => fit.controls,
+        (false, None, Some(fit)) => fit.controls,
+        (false, None, None) => PaneControls::fit(width - PLAIN_HEADER_WIDTH - CLOSE_WIDTH),
+    };
     let title_el = if let Some(resume) = resume
         && let Some(fit) = fit
     {
@@ -518,7 +526,7 @@ fn render_pane_header_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .children(grip.then(|| {
+                .children(controls.grip.then(|| {
                     div()
                         .flex_shrink_0()
                         .text_size(px(10.0))
@@ -550,16 +558,16 @@ fn render_pane_header_bar(
                 })
                 .child(title_el),
         )
-        .children(split_controls.then(|| {
+        .children((!lone).then(|| {
             div()
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(3.0))
-                .child(split_r_btn)
-                .child(split_d_btn)
-                .child(zoom_btn)
+                .children(controls.split_right.then_some(split_r_btn))
+                .children(controls.split_down.then_some(split_d_btn))
+                .children(controls.zoom.then_some(zoom_btn))
                 .child(close_btn)
         }));
 

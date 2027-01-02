@@ -45,7 +45,8 @@ impl Why {
             Self::NoAnswer => {
                 let minutes = now_ms.saturating_sub(sent_at_ms) / 60_000;
                 let age = match minutes {
-                    0..60 => format!("{minutes} min"),
+                    0 => "under 1 min".to_owned(),
+                    1..60 => format!("{minutes} min"),
                     60..1_440 => format!("{} h", minutes / 60),
                     1_440..2_880 => "1 day".to_owned(),
                     _ => format!("{} days", minutes / 1_440),

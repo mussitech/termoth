@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{AnyElement, Bounds, Context, Pixels, Task, WeakEntity, Window};
+use gpui::{AnyElement, Bounds, Context, Pixels, Task, WeakEntity, Window, point, size};
 use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSummary};
 use termoth_ui::TermothTheme;
 
@@ -25,7 +25,9 @@ const AGENT_VIEW_HEADER_PX: f32 = 48.0;
 enum Hides {
     Nothing,
     TypedLine,
-    FindBar,
+    PaneHeader,
+    /// The find bar, or the match it has selected.
+    Find,
 }
 
 #[derive(Debug, Default)]
@@ -51,12 +53,13 @@ struct Corner {
     moved: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Painted {
     /// The workspace, beside the sidebar.
     area: Bounds<Pixels>,
     pane: Option<PaneId>,
-    canvas: Option<Bounds<Pixels>>,
+    /// Every terminal on screen, as the card keeps clear of all their headers.
+    panes: Vec<(PaneId, Option<Bounds<Pixels>>)>,
 }
 
 impl WorkspaceView {
@@ -144,12 +147,13 @@ impl WorkspaceView {
         let Some(mut corner) = self.mthop_notice.corner else {
             return;
         };
-        let pane = self.workspace.active_pane();
-        let canvas = pane
-            .and_then(|pane_id| self.panes.get(&pane_id))
-            .and_then(|pane| pane.canvas.read(cx).painted_bounds());
-        let painted = Painted { area, pane, canvas };
-        if self.mthop_notice.painted.replace(painted) != Some(painted) {
+        let painted = Painted {
+            area,
+            pane: self.workspace.active_pane(),
+            panes: self.visible_pane_bounds(cx).collect(),
+        };
+        if self.mthop_notice.painted.as_ref() != Some(&painted) {
+            self.mthop_notice.painted = Some(painted);
             // One more frame, to see whether this one stays.
             window.request_animation_frame();
             return;
@@ -231,8 +235,13 @@ impl WorkspaceView {
                 && f32::from(area.left()) < left + width
                 && f32::from(area.right()) > left
         };
-        if self.find_bar_area(cx).is_some_and(under_card) {
-            return Hides::FindBar;
+        if self.find_bar_area(cx).is_some_and(under_card)
+            || self.find_match_area(cx).is_some_and(under_card)
+        {
+            return Hides::Find;
+        }
+        if self.pane_header_areas(theme, cx).any(under_card) {
+            return Hides::PaneHeader;
         }
         let line = self
             .workspace
@@ -258,9 +267,54 @@ impl WorkspaceView {
                 canvas.painted_bounds()?.origin
             }
             // With no terminal, the bar is at the corner of the workspace.
-            None => self.mthop_notice.painted?.area.origin,
+            None => self.mthop_notice.painted.as_ref()?.area.origin,
         };
         Some(Bounds::new(corner + area.origin, area.size))
+    }
+
+    /// Where the match the find bar has selected is drawn, in the window.
+    fn find_match_area(&self, cx: &Context<Self>) -> Option<Bounds<Pixels>> {
+        if !self.find_bar.open {
+            return None;
+        }
+        let pane = self.panes.get(&self.workspace.active_pane()?)?;
+        let canvas = pane.canvas.read(cx);
+        let area = canvas.chosen_match_area().0?;
+        let origin = canvas.painted_bounds()?.origin;
+        Some(Bounds::new(origin + area.origin, area.size))
+    }
+
+    /// Where each terminal on screen was last painted.
+    fn visible_pane_bounds<'a>(
+        &'a self,
+        cx: &'a Context<Self>,
+    ) -> impl Iterator<Item = (PaneId, Option<Bounds<Pixels>>)> + 'a {
+        let tab = self.workspace.active_tab();
+        let zoomed = tab.and_then(|tab| tab.zoomed_pane);
+        tab.map(|tab| tab.root.pane_ids())
+            .unwrap_or_default()
+            .into_iter()
+            // A pane hidden by a zoomed one keeps where it was last painted.
+            .filter(move |pane_id| zoomed.is_none_or(|zoomed| zoomed == *pane_id))
+            .map(move |pane_id| {
+                let pane = self.panes.get(&pane_id);
+                let bounds = pane.and_then(|pane| pane.canvas.read(cx).painted_bounds());
+                (pane_id, bounds)
+            })
+    }
+
+    /// The row over each terminal on screen, where its pane header is when it has one.
+    fn pane_header_areas<'a>(
+        &'a self,
+        theme: &TermothTheme,
+        cx: &'a Context<Self>,
+    ) -> impl Iterator<Item = Bounds<Pixels>> + 'a {
+        let height = theme.geometry.pane_header_height;
+        self.visible_pane_bounds(cx).filter_map(move |(_, canvas)| {
+            let canvas = canvas?;
+            let origin = point(canvas.left(), canvas.top() - height);
+            Some(Bounds::new(origin, size(canvas.size.width, height)))
+        })
     }
 
     /// Where the session asked is in the peer list.
@@ -429,7 +483,10 @@ fn mthop_notice_top(bottom: bool, terminal: bool, theme: &TermothTheme, window: 
             - MTHOP_NOTICE_GAP_PX
             - MTHOP_NOTICE_HEIGHT_PX
     } else if terminal {
-        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX
+        // Under the row of a pane header, with or without one, so that it never covers one.
+        COMMAND_HEADER_HEIGHT_PX
+            + f32::from(theme.geometry.pane_header_height)
+            + MTHOP_NOTICE_GAP_PX
     } else {
         COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX + AGENT_VIEW_HEADER_PX
     }
