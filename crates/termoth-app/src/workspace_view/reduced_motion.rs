@@ -49,20 +49,20 @@ impl Motion {
 
 impl WorkspaceView {
     pub(super) fn choose_motion(&mut self, choice: MotionChoice, cx: &mut Context<Self>) {
-        self.settings.animate = false;
+        self.win.settings.animate = false;
         let unsaved = self.save_choice(Choice::ReducedMotion, &choice);
-        self.reduced_motion.saved.choose(choice, unsaved);
-        self.reduced_motion.system = reduced_motion();
-        self.reduced_motion.apply(cx);
+        self.win.reduced_motion.saved.choose(choice, unsaved);
+        self.win.reduced_motion.system = reduced_motion();
+        self.win.reduced_motion.apply(cx);
         cx.notify();
     }
 
     /// The system's setting may have changed while it was not looked at.
     pub(super) fn refresh_system_motion(&mut self, cx: &mut Context<Self>) {
         let system = reduced_motion();
-        if system != self.reduced_motion.system {
-            self.reduced_motion.system = system;
-            self.reduced_motion.apply(cx);
+        if system != self.win.reduced_motion.system {
+            self.win.reduced_motion.system = system;
+            self.win.reduced_motion.apply(cx);
             cx.notify();
         }
     }

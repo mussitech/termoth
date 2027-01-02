@@ -122,13 +122,14 @@ impl WorkspaceView {
         self.close_transient_overlays(cx);
         let animate = !cx.global::<TermothTheme>().source.reduced_motion;
         // An open tab comes back as it was left, its lists too.
-        let fresh = !self.control_plane.settings_open;
-        if !self.control_plane.settings_shown {
-            self.settings.reveal(fresh, animate);
+        let fresh = !self.shared.control_plane.settings_open;
+        if !self.shared.control_plane.settings_shown {
+            self.win.settings.reveal(fresh, animate);
         }
-        let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane
-            .open_settings(self.control_plane.settings_section);
+        let active_before = self.shared.control_plane.is_control_plane_active();
+        self.shared
+            .control_plane
+            .open_settings(self.shared.control_plane.settings_section);
         self.enter_settings_section(active_before, fresh, cx);
         self.sync_focus(window, cx);
     }
@@ -156,26 +157,26 @@ impl WorkspaceView {
     /// open. Only what the person does calls it, never a background event; what opens over
     /// Settings leaves it on screen.
     pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.control_plane.settings_shown {
+        if !self.shared.control_plane.settings_shown {
             return;
         }
-        self.control_plane.hide_settings();
+        self.shared.control_plane.hide_settings();
         self.after_settings_left(window, cx);
     }
 
     /// Closes the Settings tab. Nothing runs in it, so nothing is asked.
     pub(super) fn close_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.control_plane.settings_open {
+        if !self.shared.control_plane.settings_open {
             return;
         }
-        self.control_plane.close_settings();
+        self.shared.control_plane.close_settings();
         self.after_settings_left(window, cx);
     }
 
     fn after_settings_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.animate = false;
-        self.copied_command = None;
-        self._copy_reset_task = None;
+        self.win.settings.animate = false;
+        self.win.copied_command = None;
+        self.win._copy_reset_task = None;
         self.sync_control_plane_active();
         self.sync_focus(window, cx);
     }
@@ -205,7 +206,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.control_plane.settings_shown {
+        if self.shared.control_plane.settings_shown {
             self.leave_settings(window, cx);
         } else {
             self.open_settings(window, cx);
@@ -217,12 +218,12 @@ impl WorkspaceView {
         section: SettingsSection,
         cx: &mut Context<Self>,
     ) {
-        self.settings.clear_search();
-        self.settings.focus = None;
-        self.settings.option_cursor = None;
-        self.settings.scroll = ScrollHandle::new();
-        let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane.settings_section = section;
+        self.win.settings.clear_search();
+        self.win.settings.focus = None;
+        self.win.settings.option_cursor = None;
+        self.win.settings.scroll = ScrollHandle::new();
+        let active_before = self.shared.control_plane.is_control_plane_active();
+        self.shared.control_plane.settings_section = section;
         self.enter_settings_section(active_before, true, cx);
     }
 
@@ -234,7 +235,7 @@ impl WorkspaceView {
         rewind: bool,
         cx: &mut Context<Self>,
     ) {
-        let section = self.control_plane.settings_section;
+        let section = self.shared.control_plane.settings_section;
         match section {
             SettingsSection::General => self.open_new_terminal_rows(rewind, cx),
             SettingsSection::Appearance => {
@@ -247,7 +248,8 @@ impl WorkspaceView {
         self.read_daemon_settings(cx);
         self.sync_control_plane_active();
         if active_before && section == SettingsSection::Agents {
-            self.daemon
+            self.shared
+                .daemon
                 .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
         }
     }
@@ -262,15 +264,15 @@ impl WorkspaceView {
             let focusable = rows_of(hit.section)
                 .nth(index)
                 .is_some_and(|setting| setting.kind != SettingKind::ReadOnly);
-            self.settings.focus = focusable.then_some(id);
+            self.win.settings.focus = focusable.then_some(id);
             // The page starts with its title.
-            self.settings.scroll.scroll_to_item(index + 1);
+            self.win.settings.scroll.scroll_to_item(index + 1);
         }
     }
 
     /// A click on a switch or a radio gives its row the keyboard.
     fn focus_clicked_row(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
-        let clicked = rows_of(self.control_plane.settings_section)
+        let clicked = rows_of(self.shared.control_plane.settings_section)
             .filter(|setting| matches!(setting.kind, SettingKind::Switch | SettingKind::Choices))
             .find(|setting| {
                 let state = self.setting_state(setting, cx);
@@ -280,7 +282,7 @@ impl WorkspaceView {
                     .any(|option| option.command.as_ref() == Some(command))
             })
             .map(|setting| setting.id);
-        self.settings.focus = clicked.or(self.settings.focus);
+        self.win.settings.focus = clicked.or(self.win.settings.focus);
     }
 
     pub(super) fn run_settings_command(
@@ -325,13 +327,13 @@ impl WorkspaceView {
             .ui_state_saver
             .as_deref()
             .and_then(|saver| saver.hold_notice());
-        changed |= self.notices.layout_held(held);
+        changed |= self.win.notices.layout_held(held);
         if let Some(kept) = self
             .ui_state_saver
             .as_deref()
             .and_then(|saver| saver.take_kept_notice())
         {
-            self.notices.kept = Some(kept);
+            self.win.notices.kept = Some(kept);
             changed = true;
         }
         // Reads files, so only while something waits.
@@ -370,7 +372,8 @@ impl WorkspaceView {
     }
 
     fn settings_hook_events(&self) -> Vec<SettingsHookEventItem> {
-        self.control_plane
+        self.shared
+            .control_plane
             .hook_events
             .iter()
             .take(usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX))
@@ -408,18 +411,18 @@ impl WorkspaceView {
     }
 
     fn settings_model(&self, content_width: f32, cx: &Context<Self>) -> SettingsScreenModel {
-        let section = self.control_plane.settings_section;
+        let section = self.shared.control_plane.settings_section;
         let enabled = self.update_checks_enabled(cx);
         let updates = self.app.model.read(cx).updates();
         SettingsScreenModel {
-            open_generation: self.settings.generation,
-            animate_enter: self.settings.animate,
+            open_generation: self.win.settings.generation,
+            animate_enter: self.win.settings.animate,
             compact: content_width < COMPACT_BELOW,
             section,
-            query: self.settings.query.clone().into(),
-            hits: search(&self.settings.query),
-            cursor: self.settings.cursor,
-            focus: self.settings.focus,
+            query: self.win.settings.query.clone().into(),
+            hits: search(&self.win.settings.query),
+            cursor: self.win.settings.cursor,
+            focus: self.win.settings.focus,
             rows: rows_of(section)
                 .map(|setting| (setting, self.setting_state(setting, cx)))
                 .collect(),
@@ -428,18 +431,18 @@ impl WorkspaceView {
             } else {
                 Vec::new()
             },
-            hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
+            hook_cmd_copied: self.win.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
             about: AboutModel {
-                daemon_state: self.daemon_state.clone(),
-                daemon_embedded: self.daemon_embedded,
-                daemon_build: self.daemon_build.clone(),
-                details_copied: self.copied_command == Some(about::DETAILS_COPIED),
+                daemon_state: self.shared.daemon_state.clone(),
+                daemon_embedded: self.shared.daemon_embedded,
+                daemon_build: self.shared.daemon_build.clone(),
+                details_copied: self.win.copied_command == Some(about::DETAILS_COPIED),
                 update_line: updates.status_line(enabled).into(),
                 update_found: updates.notice().is_some(),
                 update_checking: updates.is_checking(),
             },
-            scroll: self.settings.scroll.clone(),
-            sections_scroll: self.settings.sections.clone(),
+            scroll: self.win.settings.scroll.clone(),
+            sections_scroll: self.win.settings.sections.clone(),
         }
     }
 
@@ -471,9 +474,9 @@ impl WorkspaceView {
         let entry = render_settings_entry(
             theme,
             SettingsEntry {
-                open: self.control_plane.settings_open,
-                shown: self.control_plane.settings_shown,
-                section: self.control_plane.settings_section,
+                open: self.shared.control_plane.settings_open,
+                shown: self.shared.control_plane.settings_shown,
+                section: self.shared.control_plane.settings_section,
             },
             &actions,
         );
@@ -498,7 +501,7 @@ impl WorkspaceView {
                 Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         // The terminal shows under the pointer: a second click is not for it.
-                        this.swallow_repeat_clicks = true;
+                        this.win.swallow_repeat_clicks = true;
                         this.close_settings_tab(window, cx);
                         cx.notify();
                     });
@@ -526,7 +529,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |command, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.settings.option_cursor = None;
+                        this.win.settings.option_cursor = None;
                         this.focus_clicked_row(&command, cx);
                         this.run_settings_command(command, cx);
                     });
@@ -536,7 +539,7 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.settings.focus = None;
+                        this.win.settings.focus = None;
                         cx.notify();
                     });
                 })
@@ -554,7 +557,8 @@ impl WorkspaceView {
                 let view = view.clone();
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.daemon
+                        this.shared
+                            .daemon
                             .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
                         cx.notify();
                     });
@@ -574,9 +578,9 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         let daemon = about::daemon_report(
-                            &this.daemon_state,
-                            this.daemon_embedded,
-                            &this.daemon_build,
+                            &this.shared.daemon_state,
+                            this.shared.daemon_embedded,
+                            &this.shared.daemon_build,
                         );
                         this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
                         cx.notify();
@@ -600,13 +604,13 @@ impl WorkspaceView {
 
     /// Keeps the chosen section of a narrow window in view.
     fn show_chosen_section(&self, content_width: f32) {
-        let section = self.control_plane.settings_section;
+        let section = self.shared.control_plane.settings_section;
         let shown = (content_width < COMPACT_BELOW).then(|| (section, content_width.to_bits()));
-        if self.settings.sections_shown.replace(shown) != shown
+        if self.win.settings.sections_shown.replace(shown) != shown
             && shown.is_some()
             && let Some(at) = SettingsSection::listed().position(|other| other == section)
         {
-            self.settings.sections.scroll_to_item(at);
+            self.win.settings.sections.scroll_to_item(at);
         }
     }
 }
