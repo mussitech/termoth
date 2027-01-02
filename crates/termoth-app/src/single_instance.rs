@@ -9,11 +9,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use termoth_daemon::{
-    DaemonError, IpcEndpoint, IpcListener, IpcStream, connect_endpoint, default_ipc_endpoint,
+    DaemonError, IpcEndpoint, IpcListener, IpcStream, connect_endpoint_without_waiting,
+    default_ipc_endpoint, endpoint_holder_is_ours,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::state_persist::default_ui_state_path;
 
@@ -30,7 +31,7 @@ pub type ActivateRequest = oneshot::Sender<bool>;
 /// How long the two sides wait.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// A later start gives up after this long without an answer.
+    /// A later start stops asking after this long; a request already sent is still waited for.
     pub total: Duration,
     /// One request waits this long for its answer.
     pub answer: Duration,
@@ -51,7 +52,7 @@ pub enum Claim {
     Primary(IpcListener),
     /// Another one runs and has come to the front: end.
     Activated,
-    /// Another one holds the claim and did not answer: say so and end.
+    /// Another one of this user's holds the claim and did not answer: say so and end.
     Unanswered,
     /// The lock or the endpoint cannot be used here: start all the same.
     Unguarded(DaemonError),
@@ -90,32 +91,42 @@ fn endpoint_for(state_dir: &Path, daemon: &IpcEndpoint) -> Option<IpcEndpoint> {
 }
 
 /// Takes the claim, or asks whoever holds it to come to the front. A holder that is starting or
-/// ending is waited for, and the claim taken once it is free; the whole wait is `limits.total`.
+/// ending is waited for, and the claim taken once it is free. No new attempt starts after
+/// `limits.total`, and one under way has its own `limits.answer`.
 pub async fn claim(endpoint: IpcEndpoint, limits: Limits) -> Claim {
-    timeout(limits.total, take_or_ask(endpoint, limits.answer))
-        .await
-        .unwrap_or(Claim::Unanswered)
-}
-
-async fn take_or_ask(endpoint: IpcEndpoint, answer_limit: Duration) -> Claim {
+    let deadline = Instant::now() + limits.total;
     loop {
         match IpcListener::bind(endpoint.clone()).await {
             Ok(listener) => return Claim::Primary(listener),
             Err(DaemonError::AlreadyRunning(_)) => {}
             Err(err) => return Claim::Unguarded(err),
         }
-        match timeout(answer_limit, ask(&endpoint)).await {
+        match timeout(limits.answer, ask(&endpoint)).await {
             Ok(Ok(true)) => return Claim::Activated,
             // Busy, gone or not ready yet: look again.
             Ok(Err(err)) if is_not_ours(&err) => return Claim::Unguarded(err),
-            _ => sleep(RETRY_DELAY).await,
+            _ => {}
         }
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep(RETRY_DELAY).await;
+    }
+    // Anyone may hold the name and keep it busy: only a holder known to be this user's stops the
+    // start.
+    if endpoint_holder_is_ours(&endpoint) {
+        Claim::Unanswered
+    } else {
+        Claim::Unguarded(DaemonError::InvalidEndpoint {
+            endpoint: endpoint.to_string(),
+            reason: "the holder did not answer and is not verified as this user's",
+        })
     }
 }
 
 /// Whether the holder answered with an acknowledgement; an error when it could not be reached.
 async fn ask(endpoint: &IpcEndpoint) -> Result<bool, DaemonError> {
-    let mut stream = connect_endpoint(endpoint).await?;
+    let mut stream = connect_endpoint_without_waiting(endpoint).await?;
     let mut answer = [0];
     Ok(stream.write_all(&[ACTIVATE]).await.is_ok()
         && stream.read_exact(&mut answer).await.is_ok()

@@ -118,3 +118,28 @@ fn a_pipe_that_is_not_ours_does_not_keep_the_app_from_starting() -> TestResult {
         Ok(())
     })
 }
+
+/// The same with no instance left free, so its owner cannot be read: here the pipe's only one is
+/// taken by a client of its own.
+#[cfg(windows)]
+#[test]
+fn a_busy_pipe_not_verified_as_ours_does_not_keep_the_app_from_starting() -> TestResult {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let dir = TempDir::new("busy")?;
+    let endpoint = dir.endpoint();
+    let limits = Limits {
+        total: Duration::from_millis(300),
+        answer: Duration::from_millis(100),
+    };
+    Runtime::new()?.block_on(async {
+        let path = endpoint.to_string();
+        let _server = ServerOptions::new().max_instances(1).create(&path)?;
+        let _client = ClientOptions::new().open(&path)?;
+
+        let claimed = tokio::time::timeout(Duration::from_secs(5), claim(endpoint, limits)).await?;
+
+        assert!(matches!(claimed, Claim::Unguarded(_)), "{claimed:?}");
+        Ok(())
+    })
+}
