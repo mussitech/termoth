@@ -8,6 +8,7 @@ use gpui::{
     WeakEntity, Window, div,
 };
 use termoth_protocol::PaneId;
+use termoth_ui::SessionBadgeKind;
 
 use super::WorkspaceView;
 
@@ -48,8 +49,14 @@ impl WorkspaceView {
         self.sync_focus(window, cx);
         let bracketed = canvas.update(cx, |canvas, cx| canvas.begin_paste(cx));
         self.resume.memory.note_input(pane_id);
+        // The sidebar's detection, which also reads the title an agent under `node` sets.
+        let agent = self.agent_kind(pane_id).is_some()
+            || matches!(
+                self.pane_badge(pane_id),
+                SessionBadgeKind::Claude | SessionBadgeKind::Antigravity | SessionBadgeKind::Codex
+            );
         self.daemon
-            .send_dropped_paths(pane_id, paths.to_vec(), bracketed);
+            .send_dropped_paths(pane_id, paths.to_vec(), bracketed, agent);
         cx.notify();
     }
 }

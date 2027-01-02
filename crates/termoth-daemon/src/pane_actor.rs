@@ -141,10 +141,11 @@ enum ResizeOutcome {
 
 pub(crate) enum PaneCmd {
     Clear,
-    /// The history and screen as text, for the person to copy.
+    /// The terminal's foreground process group, where the OS has one.
     ForegroundGroup {
         reply: oneshot::Sender<Option<u32>>,
     },
+    /// The history and screen as text, for the person to copy.
     ReadText {
         reply: oneshot::Sender<Result<(String, bool), DaemonError>>,
     },

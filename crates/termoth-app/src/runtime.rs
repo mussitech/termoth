@@ -494,10 +494,10 @@ pub enum DaemonUiEvent {
         text: String,
         connection_generation: u64,
     },
-    /// Answers [`DaemonBridge::copy_pane_text`]: the text, and whether older text was left
-    /// out. `Ok(None)` from a daemon too old to read it.
     /// Files of a drop whose names could not be typed safely.
     DropLeftOut { left_out: usize, total: usize },
+    /// Answers [`DaemonBridge::copy_pane_text`]: the text, and whether older text was left
+    /// out. `Ok(None)` from a daemon too old to read it.
     PaneText {
         pane_id: PaneId,
         outcome: Result<Option<(String, bool)>, ()>,
@@ -837,6 +837,8 @@ enum InputAction {
     Drop {
         paths: Vec<PathBuf>,
         bracketed: bool,
+        /// The app sees an agent in the terminal.
+        agent: bool,
     },
 }
 
@@ -1676,12 +1678,17 @@ impl DaemonBridge {
                                         .await
                                         .map(|_| ())
                                 }
-                                InputAction::Drop { paths, bracketed } => {
+                                InputAction::Drop {
+                                    paths,
+                                    bracketed,
+                                    agent,
+                                } => {
                                     type_dropped(
                                         &input_client,
                                         cmd.pane_id,
                                         &paths,
                                         bracketed,
+                                        agent,
                                         &input_events,
                                     )
                                     .await
@@ -2255,11 +2262,21 @@ impl DaemonBridge {
     }
 
     /// Types the paths of dropped files into `pane_id`, in order with what is typed.
-    pub fn send_dropped_paths(&self, pane_id: PaneId, paths: Vec<PathBuf>, bracketed: bool) {
+    pub fn send_dropped_paths(
+        &self,
+        pane_id: PaneId,
+        paths: Vec<PathBuf>,
+        bracketed: bool,
+        agent: bool,
+    ) {
         let input_tx = self
             .pane_connection()
             .and_then(|guard| guard.input_tx.clone());
-        let action = InputAction::Drop { paths, bracketed };
+        let action = InputAction::Drop {
+            paths,
+            bracketed,
+            agent,
+        };
         if input_tx.is_none_or(|tx| tx.try_send(InputCommand { pane_id, action }).is_err()) {
             tracing::debug!(%pane_id, "dropping a file drop: the fast lane is full or closed");
         }
@@ -3031,6 +3048,7 @@ async fn type_dropped(
     pane_id: PaneId,
     paths: &[PathBuf],
     bracketed: bool,
+    agent: bool,
     events: &async_channel::Sender<DaemonUiEvent>,
 ) -> Result<(), DaemonError> {
     let answer = tokio::time::timeout(FRONT_ANSWER_LIMIT, client.foreground_program(pane_id)).await;
@@ -3039,7 +3057,7 @@ async fn type_dropped(
         Ok(Err(err)) if is_pane_gone(&err) => return Ok(()),
         Ok(Err(_)) | Err(_) => None,
     };
-    let (line, left_out) = dropped_paths(paths, program.as_deref());
+    let (line, left_out) = dropped_paths(paths, program.as_deref(), agent);
     if left_out > 0 {
         // Never waits: the UI being busy must not hold what is typed.
         let _ = events.try_send(DaemonUiEvent::DropLeftOut {

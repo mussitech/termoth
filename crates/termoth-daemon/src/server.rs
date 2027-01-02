@@ -1204,7 +1204,9 @@ async fn dispatch_client_message(
             }
         }
         ClientMessage::ReadForegroundProgram { pane_id } => {
-            let Some(handle) = state.get_pane(pane_id) else {
+            // Only who sees the pane asks.
+            let handle = state.get_pane(pane_id);
+            let Some(handle) = handle.filter(|_| panes.attached.contains(&pane_id)) else {
                 return optional_reply(req_id, pane_not_found_reply(pane_id));
             };
             match handle.program_in_front().await {

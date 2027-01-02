@@ -4,39 +4,40 @@
 
 use std::path::PathBuf;
 
-/// How the shell at the prompt reads a word.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quoting {
-    /// `sh`, `bash`, `zsh` and `fish` alike.
-    Posix,
-    PowerShell,
-    Cmd,
-}
-
-impl Quoting {
-    /// `None` for a program that is not a known shell.
-    #[must_use]
-    pub fn of_shell(program: &str) -> Option<Self> {
-        let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
-        let name = file.trim_start_matches('-').to_ascii_lowercase();
-        match name.strip_suffix(".exe").unwrap_or(&name) {
-            "pwsh" | "powershell" => Some(Self::PowerShell),
-            "cmd" => Some(Self::Cmd),
-            "sh" | "bash" | "zsh" | "fish" | "dash" => Some(Self::Posix),
-            _ => None,
-        }
-    }
-}
+pub use termoth_protocol::Quoting;
+use termoth_protocol::{may_host_an_agent, reads_dropped_paths};
 
 /// The paths as one line, each followed by a space, and how many were left out: a name with a
 /// line break or another control character is never typed, nor one that cannot be written
 /// whole.
 #[must_use]
 pub fn quoted_paths(paths: &[PathBuf], quoting: Quoting) -> (String, usize) {
+    typed(paths, |path| quoted(path, quoting))
+}
+
+/// The line for files dropped where `program` reads: quoted for a known shell, escaped as a
+/// terminal does for an agent or an editor. `agent` is the app's own word that the terminal runs
+/// one, which names a runtime or a version number. Anything else, as `ssh`, and no answer, gets
+/// only names that every shell reads as written.
+#[must_use]
+pub fn dropped_paths(paths: &[PathBuf], program: Option<&str>, agent: bool) -> (String, usize) {
+    let Some(program) = program else {
+        return quoted_paths_for_unknown_shell(paths);
+    };
+    if let Some(quoting) = Quoting::of_shell(program) {
+        quoted_paths(paths, quoting)
+    } else if reads_dropped_paths(program) || (agent && may_host_an_agent(program)) {
+        typed(paths, for_program)
+    } else {
+        quoted_paths_for_unknown_shell(paths)
+    }
+}
+
+fn typed(paths: &[PathBuf], word: impl Fn(&str) -> Option<String>) -> (String, usize) {
     let mut line = String::new();
     let mut left_out = 0;
     for path in paths {
-        match path.to_str().and_then(|path| quoted(path, quoting)) {
+        match path.to_str().filter(|path| writable(path)).and_then(&word) {
             Some(word) => {
                 line.push_str(&word);
                 line.push(' ');
@@ -47,25 +48,49 @@ pub fn quoted_paths(paths: &[PathBuf], quoting: Quoting) -> (String, usize) {
     (line, left_out)
 }
 
-/// The line for files dropped where `program` reads: quoted for it when it is a known shell.
-/// Anything else, as an agent or `ssh`, and no answer, gets only names that every shell reads
-/// as written.
-#[must_use]
-pub fn dropped_paths(paths: &[PathBuf], program: Option<&str>) -> (String, usize) {
-    match program.and_then(Quoting::of_shell) {
-        Some(quoting) => quoted_paths(paths, quoting),
-        None => quoted_paths_for_unknown_shell(paths),
+fn writable(path: &str) -> bool {
+    let acts = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+    !path.is_empty() && !path.chars().any(acts)
+}
+
+/// A backslash before each character a shell would act on, as a macOS terminal types a drop.
+#[cfg(not(windows))]
+fn for_program(path: &str) -> Option<String> {
+    let mut word = String::new();
+    for ch in path.chars() {
+        if " \\\"'`$&|;<>()[]{}*?!#~^".contains(ch) {
+            word.push('\\');
+        }
+        word.push(ch);
     }
+    Some(word)
+}
+
+/// Double quotes, as a Windows terminal types a drop. Nothing that would run were a shell to
+/// read it after all: a subexpression, a backtick, a quote that closes, or `cmd`'s `%NAME%`.
+#[cfg(windows)]
+fn for_program(path: &str) -> Option<String> {
+    let closes = path.contains(['"', '`', '\u{201c}', '\u{201d}', '\u{201e}']);
+    if closes || path.contains("$(") || path.matches('%').count() > 1 {
+        return None;
+    }
+    let plain = |ch: char| ch.is_ascii_alphanumeric() || "/\\:._-".contains(ch);
+    Some(if path.chars().all(plain) {
+        path.to_owned()
+    } else {
+        format!("\"{path}\"")
+    })
 }
 
 /// Leaves out a name that some shell would not take as written inside the quotes.
 fn quoted_paths_for_unknown_shell(paths: &[PathBuf]) -> (String, usize) {
     // A backslash separates folders on Windows, where `cmd` does not know single quotes and
-    // every shell reads double quotes. Elsewhere every shell reads single quotes.
+    // every shell reads double quotes. Elsewhere every shell reads single quotes, but a remote
+    // `cmd`, as behind `ssh`, runs what follows `&` and its like.
     let (special, quoting) = if cfg!(windows) {
         ("'\"`$%!&|<>^", Quoting::Cmd)
     } else {
-        ("'\"`$%!\\", Quoting::Posix)
+        ("'\"`$%!\\&|<>^", Quoting::Posix)
     };
     let safe: Vec<PathBuf> = paths
         .iter()
@@ -81,10 +106,8 @@ fn quoted_paths_for_unknown_shell(paths: &[PathBuf]) -> (String, usize) {
 }
 
 fn quoted(path: &str, quoting: Quoting) -> Option<String> {
-    let acts = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
     // `cmd` expands `%NAME%` even inside quotes.
-    let unwritable = quoting == Quoting::Cmd && path.contains(['%', '"']);
-    if path.is_empty() || path.chars().any(acts) || unwritable {
+    if quoting == Quoting::Cmd && path.contains(['%', '"']) {
         return None;
     }
     let plain = |ch: char| {
@@ -150,125 +173,55 @@ mod tests {
         }
     }
 
-    /// Quoting for one shell lets a crafted name run in another: who reads is asked at the
-    /// drop, and an unsure answer types only what is safe everywhere.
+    /// Quoting for one shell lets a crafted name run in another: only a known reader gets a
+    /// name with anything a shell acts on.
     #[test]
-    fn a_drop_is_quoted_for_the_program_in_front() {
-        use termoth_daemon::{Front, FrontProcess, program_in_front};
-
-        // (pid, parent, group, name); the pane's first process is 10.
-        type Case = (
-            &'static str,
-            &'static [(u32, u32, u32, &'static str)],
-            Front,
-            Option<&'static str>,
-        );
-        let cases: [Case; 11] = [
-            (
-                "single shell",
-                &[(10, 1, 10, "zsh")],
-                Front::Group(10),
-                Some("zsh"),
-            ),
-            (
-                "helpers and a background job",
-                &[
-                    (10, 1, 10, "zsh"),
-                    (11, 10, 11, "gitstatusd"),
-                    (12, 10, 12, "sleep"),
-                ],
-                Front::Group(10),
-                Some("zsh"),
-            ),
-            (
-                "nested shell",
-                &[(10, 1, 10, "zsh"), (11, 10, 11, "pwsh")],
-                Front::Group(11),
-                Some("pwsh"),
-            ),
-            (
-                "program in front",
-                &[(10, 1, 10, "zsh"), (11, 10, 11, "ssh")],
-                Front::Group(11),
-                Some("ssh"),
-            ),
-            (
-                "script running a program",
-                &[
-                    (10, 1, 10, "zsh"),
-                    (11, 10, 11, "bash"),
-                    (12, 11, 11, "ssh"),
-                ],
-                Front::Group(11),
-                None,
-            ),
-            ("leader gone", &[(10, 1, 10, "zsh")], Front::Group(99), None),
-            (
-                "windows single shell",
-                &[(10, 1, 0, "pwsh.exe")],
-                Front::Tree,
-                Some("pwsh.exe"),
-            ),
-            (
-                "windows nested shell",
-                &[
-                    (10, 1, 0, "pwsh.exe"),
-                    (11, 10, 0, "cmd.exe"),
-                    (12, 10, 0, "conhost.exe"),
-                ],
-                Front::Tree,
-                Some("cmd.exe"),
-            ),
-            (
-                "windows program in front",
-                &[(10, 1, 0, "cmd.exe"), (11, 10, 0, "ssh.exe")],
-                Front::Tree,
-                Some("ssh.exe"),
-            ),
-            (
-                "windows program with a shell of its own",
-                &[
-                    (10, 1, 0, "pwsh.exe"),
-                    (11, 10, 0, "ssh.exe"),
-                    (12, 11, 0, "cmd.exe"),
-                ],
-                Front::Tree,
-                None,
-            ),
-            (
-                "windows two children",
-                &[
-                    (10, 1, 0, "pwsh.exe"),
-                    (11, 10, 0, "cmd.exe"),
-                    (12, 10, 0, "node.exe"),
-                ],
-                Front::Tree,
-                None,
-            ),
+    fn a_drop_is_typed_for_who_reads_it() {
+        const NAMES: [&str; 6] = [
+            "Bob's notes.pdf",
+            "Tom & Jerry.pdf",
+            "100%.png",
+            "Preço $5 (1).png",
+            "a b",
+            "a\nrm x",
         ];
-        for (case, rows, front, expected) in cases {
-            let processes: Vec<FrontProcess> = rows
-                .iter()
-                .map(|&(pid, parent, group, _)| FrontProcess {
-                    pid,
-                    parent: Some(parent),
-                    group: Some(group),
-                    start: u64::from(pid),
-                })
-                .collect();
-            let name = |wanted| {
-                let row = rows.iter().find(|row| row.0 == wanted)?;
-                Some(row.3.to_owned())
-            };
-            let found = program_in_front(&processes, 10, front, name);
-            assert_eq!(found.as_deref(), expected, "{case}");
+        let paths: Vec<PathBuf> = NAMES.iter().map(PathBuf::from).collect();
+        // What a program that is no shell gets: every name but the one with a line break.
+        let program = if cfg!(windows) {
+            "\"Bob's notes.pdf\" \"Tom & Jerry.pdf\" \"100%.png\" \"Preço $5 (1).png\" \"a b\" "
+        } else {
+            "Bob\\'s\\ notes.pdf Tom\\ \\&\\ Jerry.pdf 100%.png Preço\\ \\$5\\ \\(1\\).png a\\ b "
+        };
+        let unsure = if cfg!(windows) { "\"a b\" " } else { "'a b' " };
+        // (in front, the app sees an agent, typed, left out)
+        let cases = [
+            (Some("claude"), false, program, 1),
+            (Some("codex.exe"), false, program, 1),
+            (Some("agy"), false, program, 1),
+            (Some("gemini"), false, program, 1),
+            (Some("vim"), false, program, 1),
+            (Some("node"), true, program, 1),
+            (Some("2.1.5"), true, program, 1),
+            (Some("node"), false, unsure, 5),
+            (Some("ssh"), true, unsure, 5),
+            (Some("tmux"), false, unsure, 5),
+            (None, true, unsure, 5),
+        ];
+        for (front, agent, expected, left_out) in cases {
+            let typed = dropped_paths(&paths, front, agent);
+            assert_eq!(
+                (typed.0.as_str(), typed.1),
+                (expected, left_out),
+                "{front:?}"
+            );
         }
-        let names = [PathBuf::from("a b"), PathBuf::from("it's $(x)")];
-        let everywhere = if cfg!(windows) { "\"a b\" " } else { "'a b' " };
-        for program in [None, Some("ssh"), Some("claude")] {
-            let (typed, left_out) = dropped_paths(&names, program);
-            assert_eq!((typed.as_str(), left_out), (everywhere, 1), "{program:?}");
+        assert_eq!(dropped_paths(&paths, Some("-zsh"), false).1, 1);
+        for name in ["a & b", "a | b", "a < b", "a > b", "a ^ b"] {
+            assert_eq!(
+                dropped_paths(&[PathBuf::from(name)], Some("ssh"), false).1,
+                1,
+                "{name}"
+            );
         }
-        assert_eq!(dropped_paths(&names, Some("-zsh")).1, 0);
     }
 }

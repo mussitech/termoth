@@ -118,6 +118,63 @@ pub fn shows_another_place(name: &str) -> bool {
         || versioned("socat")
 }
 
+/// How a shell reads a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quoting {
+    /// `sh`, `bash`, `zsh` and `fish` alike.
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl Quoting {
+    /// `None` for a program that is not a known shell.
+    #[must_use]
+    pub fn of_shell(program: &str) -> Option<Self> {
+        let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        match base_name(file.trim_start_matches('-')).as_str() {
+            "pwsh" | "powershell" => Some(Self::PowerShell),
+            "cmd" => Some(Self::Cmd),
+            "sh" | "bash" | "zsh" | "fish" | "dash" => Some(Self::Posix),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `name` is a coding agent or an editor: what is typed into it is read by no shell.
+#[must_use]
+pub fn reads_dropped_paths(name: &str) -> bool {
+    CodingAgent::from_process_name(name).is_some()
+        || matches!(
+            base_name(name).as_str(),
+            "gemini"
+                | "aider"
+                | "opencode"
+                | "vi"
+                | "vim"
+                | "vim.basic"
+                | "vim.nox"
+                | "vim.tiny"
+                | "vimdiff"
+                | "nvim"
+                | "nano"
+                | "emacs"
+                | "hx"
+                | "helix"
+                | "micro"
+                | "kak"
+        )
+}
+
+/// Whether `name` may be an agent under another name: a JavaScript runtime, or an executable
+/// named by its version. Only the app's agent detection can tell.
+#[must_use]
+pub fn may_host_an_agent(name: &str) -> bool {
+    let base = base_name(name);
+    let version = base.contains('.') && base.chars().all(|c| c.is_ascii_digit() || c == '.');
+    version || matches!(base.as_str(), "node" | "bun" | "deno")
+}
+
 /// Returns `true` if `name` identifies a generic shell or terminal wrapper rather than a
 /// user-facing foreground command.
 #[must_use]

@@ -211,7 +211,11 @@ A program that asks for the mouse gets its presses, releases, drags, motion and 
 
 ### Files dropped on a terminal
 
-- Their paths are typed, each followed by a space, quoted for the program that reads them, asked when they are dropped: the leader of the terminal's foreground group, or on Windows the last of a chain of single child shells. Helpers and background jobs do not count. When it is a shell (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`) the quoting is its own. Else, as with an agent or `ssh`, with a shell script that runs another program, or with no answer in `500 ms` (an older daemon gives none), a name is quoted in a way every shell reads (single quotes; double quotes on Windows), and a name with quotes, `$` and the like (and, outside Windows, a backslash) is left out. No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
+- Their paths are typed, each followed by a space, for the program that reads them, asked when they are dropped: the leader of the terminal's foreground group, or on Windows the end of a chain of single child shells that all quote alike (or the agent or editor the chain reaches). Helpers and background jobs do not count. It is unknown when a shell leads a group it shares, when a member that reads the terminal is a shell of other quoting or a way to another place (`ssh`, `tmux`, ...), with no answer in `500 ms`, or from an older daemon.
+- **A shell** (`sh`, `bash`, `zsh`, `fish`, PowerShell, `cmd`): its own quoting.
+- **An agent or an editor** (`claude`, `codex`, `agy`, `gemini`, `aider`, `opencode`, `vim`, `nano`, `emacs` and the like, or `node` and version-numbered executables in a terminal the app sees an agent in): as a terminal does for a drop, a backslash before spaces and shell characters, or on Windows double quotes (there a name with a backtick, `$(`, typographic double quotes or two `%` is left out). Any other name works.
+- **Anything else** (`ssh`, unknown): only what every shell reads as written, single quotes (double on Windows); a name with quotes, `$`, `%`, `!`, `&`, `|`, `<`, `>`, `^` or, outside Windows, a backslash is left out.
+- No line break is sent. A name with a control character (and, for `cmd`, `%`) is left out and the footer says how many.
 
 ## 6. Motion & Reduced Motion
 
