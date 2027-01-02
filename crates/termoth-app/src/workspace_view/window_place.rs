@@ -15,6 +15,9 @@ use crate::app_model::{AppModel, Windows};
 use crate::state_persist::PersistedWindow;
 use crate::window_frame::{self, Frame, FrameState, RememberedSpot, Screen, Spot};
 
+/// GPUI has no maximised window of macOS's own: it compares sizes.
+const MAXIMIZED_IS_GUESSED: bool = cfg!(target_os = "macos");
+
 /// How long a window must stay put before its place is taken, so that a drag or the system's
 /// animation is not written step by step.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -55,8 +58,7 @@ impl WindowPlace {
                 state: saved.state,
             })
         });
-        // macOS calls any window of the visible area's size maximised.
-        let spot = RememberedSpot::new(saved, spot_of(window, cx), cfg!(target_os = "macos"));
+        let spot = RememberedSpot::new(saved, spot_of(window, cx), MAXIMIZED_IS_GUESSED);
         Self {
             spot,
             // The platform may report nothing after opening: the starting point is taken anyway.
@@ -87,8 +89,9 @@ impl WorkspaceView {
     }
 
     fn take_place(&mut self, settled: bool, window: &Window, cx: &mut Context<Self>) {
-        // A minimised window on Windows no longer says it is maximised, and nobody can move it.
-        if !(cfg!(windows) && window.visibility() == WindowVisibility::Hidden) {
+        // A minimised window on Windows or X11 no longer says it is maximised, and nobody can
+        // move it.
+        if MAXIMIZED_IS_GUESSED || window.visibility() != WindowVisibility::Hidden {
             let (now, screens) = (spot_of(window, cx), screens_now(cx));
             let spot = &mut self.win.place.spot;
             if settled {
