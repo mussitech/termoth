@@ -11,6 +11,7 @@
 //! - `choice` is the setting and when it was made. Only the person's change writes it, so that no
 //!   window puts back what another turned off.
 
+use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use termoth_protocol::PaneId;
 use termoth_pty::process_exists;
 
 use crate::notify::{Judge, Ledger, Look};
@@ -278,6 +280,7 @@ impl SharedWindows {
     pub fn turn(&mut self) -> Turn<'_> {
         Turn {
             windows: self,
+            away: HashSet::new(),
             read: None,
             lock: None,
         }
@@ -287,12 +290,21 @@ impl SharedWindows {
 #[derive(Debug)]
 pub struct Turn<'a> {
     windows: &'a mut SharedWindows,
+    /// Terminals of this process that the person is not at while it is in front.
+    away: HashSet<PaneId>,
     /// The ledger as this turn found it, once it has entered.
     read: Option<Ledger>,
     lock: Option<File>,
 }
 
 impl Turn<'_> {
+    /// The app being in front is no proof that a wait of one of `panes` was seen.
+    #[must_use]
+    pub fn away(mut self, panes: HashSet<PaneId>) -> Self {
+        self.away = panes;
+        self
+    }
+
     /// Nothing is read or locked for a decision that asks nothing, as most do. Without the lock
     /// this window decides alone.
     fn enter(&mut self) {
@@ -322,10 +334,13 @@ impl Turn<'_> {
 }
 
 impl Judge for Turn<'_> {
-    fn look(&mut self, since_ms: u64) -> Look {
+    fn look(&mut self, since_ms: u64, pane: Option<PaneId>) -> Look {
         self.enter();
         if !self.windows.take_up(self.lock.is_some()) {
             return Look::Later;
+        }
+        if self.windows.active && pane.is_some_and(|pane| self.away.contains(&pane)) {
+            return Look::Send;
         }
         self.windows.front(unix_now_ms(), since_ms)
     }
@@ -368,7 +383,6 @@ impl Drop for Turn<'_> {
 mod tests {
     use super::*;
     use crate::notify::{Notifier, waits};
-    use termoth_protocol::PaneId;
 
     /// Whether `windows` takes the wait as told by another.
     fn told(windows: &mut SharedWindows, began: u64) -> bool {
@@ -424,7 +438,7 @@ mod tests {
         // A busy `turn` decides nothing.
         let turn_held = open_lock_file(&dir.join("turn"))?;
         turn_held.lock()?;
-        assert_eq!(second.turn().look(0), Look::Send);
+        assert_eq!(second.turn().look(0, None), Look::Send);
         assert_eq!(tells(&mut first, 1), 1);
         assert_eq!(tells(&mut second, 1), 0);
         // Another wait of the same terminal.

@@ -1,5 +1,6 @@
 //! Which windows the process has, and which of them an effect of the daemon is for.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -96,6 +97,21 @@ impl<A> Windows<A> {
             entry.last_active = next;
             self.activations = next;
         }
+    }
+
+    /// The window in front, or the one that was last.
+    #[must_use]
+    pub fn last_active(&self) -> Option<WindowKey> {
+        let latest = self.open.iter().max_by_key(|entry| entry.last_active);
+        latest.map(|entry| entry.key)
+    }
+
+    /// The terminals of every window but `key`.
+    #[must_use]
+    pub fn away_from(&self, key: WindowKey) -> HashSet<PaneId> {
+        let others = self.open.iter().filter(|entry| entry.key != key);
+        let tabs = others.flat_map(|entry| entry.tree.projects().iter().flat_map(|p| &p.tabs));
+        tabs.flat_map(|tab| tab.root.pane_ids()).collect()
     }
 
     #[must_use]

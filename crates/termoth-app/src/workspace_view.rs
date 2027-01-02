@@ -93,7 +93,9 @@ use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
-use crate::app_model::{AppLink, AppModel, Ids, ModelEvent, ShowsChoices as _, WindowKey};
+use crate::app_model::{
+    AppLink, AppModel, Audience, Ids, ModelEvent, ShowsChoices as _, WindowKey,
+};
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agents::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -586,14 +588,20 @@ impl WorkspaceView {
                 .release_may_be_lost(Instant::now());
             this.win.decision_key.release_may_be_lost(Instant::now());
             this.refresh_notification_choice(cx);
+            let key = this.win.key;
             this.shared.update(cx, |shared, _| {
-                shared.notifications.set_front(window.is_window_active())
+                shared
+                    .notifications
+                    .set_active(key, window.is_window_active());
             });
             if window.is_window_active() {
-                let key = this.win.key;
                 this.app
                     .model
                     .update(cx, |model, _| model.window_activated(key));
+                // The question card moves here from the window it was in.
+                if this.app.model.read(cx).windows().len() > 1 {
+                    cx.refresh_windows();
+                }
                 this.sync_focus(window, cx);
                 this.look_for_update_changes(cx);
                 this.recheck_notification_refusal(cx);
@@ -637,9 +645,7 @@ impl WorkspaceView {
             {
                 saver.finish();
             }
-            for dismissed in this.take_back_notifications(cx) {
-                dismissed.detach();
-            }
+            this.drop_window_notifications(cx);
         })
         .detach();
         // Looked for at once, so that Settings rarely opens without the shells.
@@ -673,9 +679,13 @@ impl WorkspaceView {
                 cx.background_executor().timer(PID_POLL_INTERVAL).await;
                 let keep_alive = this.update(cx, |view, cx| {
                     view.refresh_notification_choice(cx);
-                    view.shared
-                        .update(cx, |shared, _| shared.notifications.hold_front());
-                    view.sync_notifications(cx);
+                    // Once for the app, not once for each window.
+                    let windows = view.app.model.read(cx).windows();
+                    if windows.receives(view.win.key, Audience::First) {
+                        view.shared
+                            .update(cx, |shared, _| shared.notifications.hold_front());
+                        view.sync_notifications(cx);
+                    }
                     view.retry_unsaved_settings(cx);
                     if matches!(
                         view.shared.read(cx).daemon_state,
@@ -716,7 +726,6 @@ impl WorkspaceView {
             win: WindowState {
                 key,
                 focus_handle,
-                handle: None,
                 control_plane: ControlPlaneView::for_window(key),
                 canvases: HashMap::new(),
                 daemon_restart_dialog: None,
