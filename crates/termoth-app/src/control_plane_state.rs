@@ -472,8 +472,9 @@ impl ControlPlaneState {
     /// Replaces the pending-asks list from an authoritative daemon snapshot captured at
     /// `snapshot_seq`, ignoring strictly older out-of-order snapshots, preserving daemon
     /// intra-tier ordering, blocking stale-snapshot resurrection of newer resolutions,
-    /// merging newer optimistic asks without dropping active in-flight CAS locks, clamping
-    /// incoming string bounds, and reconciling selection/inspect state.
+    /// merging newer optimistic asks without dropping active in-flight CAS locks, and clamping
+    /// incoming string bounds. A window's selection and inspect state are not touched here:
+    /// [`ControlPlaneView::asks_changed`] reconciles them.
     pub fn apply_pending_asks(&mut self, asks: Vec<PendingAskSummary>, snapshot_seq: u64) {
         if self
             .last_snapshot_seq
