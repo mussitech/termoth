@@ -8,11 +8,14 @@ use std::time::Instant;
 use clap::{Parser, error::ErrorKind as ClapErrorKind};
 use termoth_daemon::{IpcEndpoint, PANE_ID_ENV, PANE_INSTANCE_ENV, default_ipc_endpoint};
 use termoth_hook::{
-    DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
-    HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes_after,
-    execute_hook_bytes_with_daemon_wait, pane_of_daemon, read_bounded_stdin,
+    Cause, DAEMON_WAIT_TIMEOUT, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind,
+    HookRunOptions, MAX_HOOK_STDIN_BYTES, answer_for, pane_of_daemon, read_bounded_stdin,
+    run_hook_bytes_from, unsent_answer,
 };
 use termoth_protocol::PaneId;
+
+/// The exit code Claude Code and Codex read as "block this".
+const BLOCK_EXIT_CODE: u8 = 2;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,7 +34,8 @@ struct Cli {
     #[arg(long = "pane-id")]
     pane_id: Option<u64>,
     /// Maximum time to await user approval resolution in milliseconds. Without it, the time set
-    /// in Termoth's Settings, else 2 minutes.
+    /// in Termoth's Settings, else 2 minutes, and never over 25 seconds for agy. Keep it below the
+    /// time the agent gives its hooks.
     #[arg(long = "timeout-ms")]
     timeout_ms: Option<u64>,
     /// Override the Unix domain socket path or Windows named pipe endpoint.
@@ -40,36 +44,29 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // The agent's time for the hook runs from here, not from when the payload was read and rated.
+    let started = Instant::now();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
-            if matches!(
+            // Help and version go to stdout, a wrong command line to stderr.
+            let _ = err.print();
+            if !matches!(
                 err.kind(),
                 ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
             ) {
-                let _ = err.print();
-                return ExitCode::SUCCESS;
+                write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
             }
-            write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
             return ExitCode::SUCCESS;
         }
     };
 
-    // Fail closed immediately if stdin exceeds MAX_HOOK_STDIN_BYTES or fails to read.
-    let raw_stdin = match read_bounded_stdin(io::stdin(), MAX_HOOK_STDIN_BYTES) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
-            return ExitCode::SUCCESS;
-        }
-    };
-
-    // Fail closed immediately if an explicit `--socket` override fails endpoint validation
-    // (never silently fall back to the default socket when an explicit endpoint was rejected).
+    // An explicit `--socket` that fails validation is a setup error: never fall back silently.
     let endpoint = match cli.socket.as_deref() {
         Some(raw) => match IpcEndpoint::from_arg(raw) {
             Ok(ep) => Some(ep),
-            Err(_) => {
+            Err(err) => {
+                write_stderr_line(&format!("termoth-hook: invalid --socket: {err}"));
                 write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
                 return ExitCode::SUCCESS;
             }
@@ -83,23 +80,47 @@ fn main() -> ExitCode {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(HookEventKind::parse);
+    if matches!(event_override, Some(HookEventKind::Other(_))) {
+        write_stderr_line(
+            "termoth-hook: unknown --event, so nothing is asked; use PermissionRequest, \
+             PreToolUse, PostToolUse, Stop or Notification",
+        );
+    }
 
+    let mut options = HookRunOptions {
+        agent: cli.agent,
+        event_override,
+        pane_id: None,
+        timeout_ms: cli
+            .timeout_ms
+            .unwrap_or_else(|| cli.agent.default_timeout_ms()),
+        endpoint,
+    };
+
+    let raw_stdin = read_bounded_stdin(io::stdin().lock(), MAX_HOOK_STDIN_BYTES);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(_) => {
-            write_stdout_line(FAIL_CLOSED_PASSTHROUGH_JSON);
-            return ExitCode::SUCCESS;
+            let event = options.event_override.unwrap_or(HookEventKind::PreToolUse);
+            return finish(answer_for(options.agent, &event, Cause::Failed));
         }
+    };
+    let Ok(raw_stdin) = raw_stdin else {
+        let answer = runtime.block_on(unsent_answer(&[], &options, Cause::Failed));
+        return finish_on(runtime, answer);
     };
 
     // `--pane-id` is taken as given; the environment's pane only from the daemon that set it.
-    let started = Instant::now();
-    let pane_id = match (resolve_pane_id(cli.pane_id), cli.pane_id) {
+    let asked = Instant::now();
+    options.pane_id = match (resolve_pane_id(cli.pane_id), cli.pane_id) {
         (Some(id), None) => {
-            let endpoint = endpoint.clone().or_else(|| default_ipc_endpoint().ok());
+            let endpoint = options
+                .endpoint
+                .clone()
+                .or_else(|| default_ipc_endpoint().ok());
             let instance = env::var(PANE_INSTANCE_ENV).ok();
             endpoint.and_then(|endpoint| {
                 runtime.block_on(pane_of_daemon(&endpoint, id, instance.as_deref()))
@@ -107,25 +128,40 @@ fn main() -> ExitCode {
         }
         (id, _) => id,
     };
-    let spent = started.elapsed();
+    let pane_check = asked.elapsed();
 
-    let options = HookRunOptions {
-        agent: cli.agent,
-        event_override,
-        pane_id,
-        timeout_ms: cli.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS),
-        endpoint,
-    };
+    let daemon_wait = cli.timeout_ms.is_none().then_some(DAEMON_WAIT_TIMEOUT);
+    let answer = runtime.block_on(run_hook_bytes_from(
+        &raw_stdin,
+        &options,
+        started,
+        pane_check,
+        daemon_wait,
+    ));
+    finish_on(runtime, answer)
+}
 
-    let output = runtime.block_on(async {
-        if cli.timeout_ms.is_some() {
-            execute_hook_bytes_after(&raw_stdin, &options, spent).await
-        } else {
-            execute_hook_bytes_with_daemon_wait(&raw_stdin, &options, spent).await
+/// On Windows a connect to a busy pipe waits on a blocking thread, which dropping the runtime would
+/// wait for, so the process would not exit.
+fn finish_on(runtime: tokio::runtime::Runtime, answer: HookAnswer) -> ExitCode {
+    runtime.shutdown_background();
+    finish(answer)
+}
+
+fn finish(answer: HookAnswer) -> ExitCode {
+    write_stdout_line(&answer.stdout);
+    match answer.block_reason {
+        Some(reason) => {
+            // The exit code blocks whether or not the reason can be written.
+            write_stderr_line(&reason);
+            ExitCode::from(BLOCK_EXIT_CODE)
         }
-    });
-    write_stdout_line(&output);
-    ExitCode::SUCCESS
+        None => ExitCode::SUCCESS,
+    }
+}
+
+fn write_stderr_line(line: &str) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
 }
 
 fn write_stdout_line(output: &str) {

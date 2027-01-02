@@ -25,6 +25,8 @@ pub const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 
 /// Default approval wait timeout in milliseconds when `--timeout-ms` is omitted (2 minutes).
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 120_000;
+/// The wait for `agy`, which stops a hook after 30 s by default and then runs the tool.
+const AGY_HOOK_TIMEOUT_MS: u64 = 25_000;
 
 pub(crate) const COMMAND_KEYS: [&str; 5] =
     ["command", "cmd", "script", "bash_command", "shell_command"];
@@ -294,6 +296,8 @@ const HIDDEN_CHARACTERS: &str = "hidden characters";
 /// Announced when any text of what runs was redacted: what is hidden is never judged.
 const HIDDEN_COMMAND_TEXT: &str =
     "hidden text that may contain another command - read the exact command";
+/// Announced when a lone UTF-16 surrogate, which no text can hold, was replaced to read the request.
+const ALTERED_TEXT: &str = "altered text: broken characters replaced";
 /// Announced when a file filter or a command value was too complex or too many to be rated.
 const NOT_CHECKED: &str = "filter or command not fully checked";
 const MAX_ANNOUNCED_NAME_BYTES: usize = 32;
@@ -312,6 +316,16 @@ pub enum HookAgent {
 }
 
 impl HookAgent {
+    /// How long to wait for an answer when no timeout is given: it must end before the agent
+    /// stops the hook. Claude Code and Codex give 600 s by default.
+    #[must_use]
+    pub const fn default_timeout_ms(self) -> u64 {
+        match self {
+            Self::Agy => AGY_HOOK_TIMEOUT_MS,
+            Self::Claude | Self::Codex | Self::Generic => DEFAULT_HOOK_TIMEOUT_MS,
+        }
+    }
+
     /// Returns the canonical lowercase protocol tag for this agent.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -602,6 +616,8 @@ struct Omissions {
     hidden_raises: bool,
     /// Set when a part of the request could not be rated.
     not_checked: bool,
+    /// Set when the request could only be read with some of its characters replaced.
+    altered_text: bool,
     /// Set when the summary is an argument of a tool that is not a known one, so its text is what
     /// runs.
     summary_is_argument: bool,
@@ -629,6 +645,7 @@ impl Omissions {
             || self.hidden_characters
             || self.hidden_command_text
             || self.not_checked
+            || self.altered_text
             || !self.conflicting.is_empty()
             || self.dirs.len() > 1
     }
@@ -688,21 +705,107 @@ impl fmt::Debug for ExtractedPayload {
     }
 }
 
-/// Reads raw hook bytes from `reader`, failing closed without allocating past `max_bytes + 1`.
+/// Reads raw hook bytes from `reader`, keeping at most `max_bytes + 1`: a result longer than
+/// `max_bytes` is a payload over the limit. The rest is read and dropped, so the agent's write does
+/// not fail before it reads the answer.
 pub fn read_bounded_stdin<R: Read>(
-    reader: R,
+    mut reader: R,
     max_bytes: usize,
 ) -> Result<Vec<u8>, HookPayloadError> {
+    let failed = |err: io::Error| HookPayloadError::StdinIo(err.kind());
     let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     reader
+        .by_ref()
         .take(cap.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|err| HookPayloadError::StdinIo(err.kind()))?;
-    if buf.len() > max_bytes {
-        return Err(HookPayloadError::StdinTooLarge { max_bytes });
-    }
+        .map_err(failed)?;
+    io::copy(&mut reader, &mut io::sink()).map_err(failed)?;
     Ok(buf)
+}
+
+/// `raw` with the `\u` escape of each lone surrogate replaced by that of U+FFFD, which is as long
+/// and is seen where it stands. `None` when there is none.
+fn mend_surrogates(raw: &[u8]) -> Option<Vec<u8>> {
+    let unit = |at: usize| {
+        let escape = raw.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(escape).ok()?, 16).ok()
+    };
+    let mut mended = None;
+    let mut at = 0;
+    while let Some(&byte) = raw.get(at) {
+        if byte != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => {
+                let copy = mended.get_or_insert_with(|| raw.to_vec());
+                if let Some(escape) = copy.get_mut(at..at + 6) {
+                    escape.copy_from_slice(b"\\ufffd");
+                }
+                6
+            }
+            Some(_) => 6,
+            // Another escape: its second byte starts none.
+            None => 2,
+        };
+    }
+    mended
+}
+
+/// The event named at the root of a payload that may not parse, as far as its bytes go. An ask
+/// wins over another name, so that a repeated key cannot turn an ask into no ask.
+pub(crate) fn sniff_event(raw: &[u8]) -> Option<HookEventKind> {
+    const KEYS: [&[u8]; 3] = [b"hook_event_name", b"hookEventName", b"event"];
+    let mut found: Option<HookEventKind> = None;
+    let mut depth = 0usize;
+    // The last two strings and what stood between them, at the root.
+    let mut key: &[u8] = b"";
+    let mut after_colon = false;
+    let mut at = 0;
+    while let Some(&byte) = raw.get(at) {
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b':' => after_colon = true,
+            b',' => after_colon = false,
+            b'"' => {
+                let start = at + 1;
+                let mut closed = false;
+                at += 1;
+                while let Some(&inner) = raw.get(at) {
+                    match inner {
+                        b'"' => {
+                            closed = true;
+                            break;
+                        }
+                        b'\\' => at += 2,
+                        _ => at += 1,
+                    }
+                }
+                // A string that does not end: what was named before it still stands.
+                let Some(text) = raw.get(start..at).filter(|_| closed) else {
+                    break;
+                };
+                if depth == 1 {
+                    if !after_colon {
+                        key = text;
+                    } else if KEYS.contains(&key) {
+                        let name = HookEventKind::parse(&String::from_utf8_lossy(text));
+                        if name.requires_approval() {
+                            return Some(name);
+                        }
+                        found = Some(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
 }
 
 /// Computes the immutable canonical SHA-256 digest of the raw hook stdin bytes BEFORE redaction,
@@ -990,9 +1093,10 @@ pub(crate) fn prepare_with_detail(
     redactor: &Redactor,
     classifier: &RiskClassifier,
 ) -> Result<(PreparedHook, HookDetail), HookPayloadError> {
+    let mended = mend_surrogates(raw_stdin);
     let prepare = |read_command_line| {
         prepare_reading(
-            raw_stdin,
+            (raw_stdin, mended.as_deref()),
             agent,
             event_override,
             pane_id,
@@ -1027,7 +1131,7 @@ struct Reading {
 }
 
 fn prepare_reading(
-    raw_stdin: &[u8],
+    (raw_stdin, mended): (&[u8], Option<&[u8]>),
     agent: HookAgent,
     event_override: Option<&HookEventKind>,
     pane_id: Option<PaneId>,
@@ -1042,8 +1146,9 @@ fn prepare_reading(
     }
 
     let payload_sha256 = compute_payload_sha256(raw_stdin);
+    let text = mended.unwrap_or(raw_stdin);
     let root_value: Value =
-        serde_json::from_slice(raw_stdin).map_err(|_| HookPayloadError::InvalidJson)?;
+        serde_json::from_slice(text).map_err(|_| HookPayloadError::InvalidJson)?;
     let root = root_value
         .as_object()
         .ok_or(HookPayloadError::NotJsonObject)?;
@@ -1059,15 +1164,28 @@ fn prepare_reading(
     {
         extracted.omissions.hide("CommandLine");
     }
-    if serde_json::from_slice::<RepeatedKeys>(raw_stdin).is_ok_and(|found| found.0) {
+    let repeated_keys = serde_json::from_slice::<RepeatedKeys>(text).is_ok_and(|found| found.0);
+    if repeated_keys {
         extracted.omissions.hide("duplicate keys");
     }
+    extracted.omissions.altered_text = mended.is_some();
     let event = match event_override {
         Some(ev) => ev.clone(),
-        None => match extracted.json_event_name.as_deref() {
-            Some(name) if !name.is_empty() => HookEventKind::parse(name),
-            _ => HookEventKind::PermissionRequest,
-        },
+        None => {
+            let parsed = match extracted.json_event_name.as_deref() {
+                Some(name) if !name.is_empty() => HookEventKind::parse(name),
+                _ => HookEventKind::PermissionRequest,
+            };
+            // The parser keeps the last of a repeated key, which must not turn an ask into none.
+            match sniff_event(text) {
+                Some(held)
+                    if repeated_keys && !parsed.requires_approval() && held.requires_approval() =>
+                {
+                    held
+                }
+                _ => parsed,
+            }
+        }
     };
 
     // The command text with nothing dropped, cut or announced. Rated below if the sent one differs,
@@ -2978,6 +3096,7 @@ fn announcement(
     for (set, text) in [
         (omissions.not_checked, NOT_CHECKED),
         (omissions.hidden_command_text, HIDDEN_COMMAND_TEXT),
+        (omissions.altered_text, ALTERED_TEXT),
     ] {
         if set {
             let after = ordered.partition_point(|name| is_command_line_key(name));
