@@ -25,6 +25,7 @@ mod terminal_font;
 mod terminal_menu;
 mod text_keys;
 mod update_flow;
+mod window_effects;
 mod window_state;
 mod workspace_close;
 
@@ -77,6 +78,9 @@ use self::settings_screen::SettingsScreen;
 use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
+use self::window_effects::{
+    Connection, PlaneChange, ResumeAnswer, Spawned, WindowEffect, change_connection,
+};
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
 use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _};
@@ -158,7 +162,7 @@ use crate::monitor_bridge::{MonitorBridge, MonitorState};
 use crate::runtime::{
     DAEMON_VERSION_UNKNOWN, DaemonBridge, DaemonBuild, DaemonStamp, DaemonUiEvent,
     RESTART_DAEMON_FAILED, ResumedPane, SIDEBAR_TOGGLE_RESIZE_SETTLE, SpawnPurpose,
-    TokioRuntimeGlobal, same_daemon,
+    TokioRuntimeGlobal,
 };
 use crate::state_persist::{
     Choice, LatestLayout, PersistedUiState, SavedSwitch, StatePersistError, UiStateSaver,
@@ -743,6 +747,8 @@ impl WorkspaceView {
         }
 
         let daemon_pump = cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
+            // Kept from batch to batch, so that a frame of output allocates nothing for it.
+            let mut effects = Vec::new();
             while let Ok(first) = daemon_rx.recv().await {
                 let mut batch = Vec::with_capacity(MAX_DAEMON_EVENT_BATCH);
                 batch.push(first);
@@ -759,10 +765,9 @@ impl WorkspaceView {
                     entity.update(app, |view, cx| {
                         for ev in batch {
                             view.watch_awaited_dialog(|view| {
-                                view.handle_daemon_event(ev, window, cx)
+                                view.take_daemon_event(ev, &mut effects, window, cx)
                             });
                         }
-                        cx.notify();
                     });
                     true
                 });
@@ -3238,13 +3243,8 @@ impl WorkspaceView {
         self.shared.daemon.reconnect();
     }
 
-    fn set_daemon_build(
-        &mut self,
-        build: DaemonBuild,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.shared.daemon_build = build;
+    /// After `daemon_build` was set for a new or lost connection.
+    fn apply_daemon_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.win.palette.offer_daemon_restart = self.shared.daemon_build.offers_restart();
         // A confirmation never carries over to another connection.
         self.dismiss_on_connection_change(cx);
@@ -3783,7 +3783,8 @@ impl WorkspaceView {
             return;
         }
         self.shared.daemon_state = DaemonConnectionState::Reconnecting;
-        self.set_daemon_build(DaemonBuild::Current, window, cx);
+        self.shared.daemon_build = DaemonBuild::Current;
+        self.apply_daemon_build(window, cx);
         self.win.notices.retry_restart();
         self.cancel_asks_hub_deny_reason_editing();
         self.win.asks_hub_action_guard_until = None;
@@ -4095,10 +4096,12 @@ impl WorkspaceView {
         self.shared.daemon.send_input_async(pane_id, bytes);
     }
 
+    /// Takes a daemon event into the shared state and lists, in order, what it asks of the
+    /// window. It takes no window: [`Self::apply_window_effects`] does that part.
     fn handle_daemon_event(
         &mut self,
         event: DaemonUiEvent,
-        window: &mut Window,
+        effects: &mut Vec<WindowEffect>,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -4124,120 +4127,24 @@ impl WorkspaceView {
                 self.shared.daemon_state = DaemonConnectionState::Connected;
                 self.shared.daemon_embedded = embedded;
                 self.shared.daemon_error = None;
-                self.set_daemon_build(daemon_build, window, cx);
-                self.win.notices.connected();
-                self.cancel_asks_hub_deny_reason_editing();
-                self.win.asks_hub_action_guard_until = None;
+                self.shared.daemon_build = daemon_build;
                 self.shared.truncated_ask_ids.clear();
-                self.win.agent_view_expanded_ask_id = None;
-                self.win.expanded_timeline_events.clear();
-                self.shared
-                    .control_plane
-                    .on_connected(connection_generation);
+                effects.push(change_connection(
+                    &mut self.shared.control_plane,
+                    PlaneChange::Connected(connection_generation),
+                ));
                 self.shared.mthop_notice.questions.reconnected();
                 // A wait that went on while disconnected has no known start.
                 self.shared.waiting_seen_ms.clear();
                 self.shared.agent_bar.panes.forget_reports();
-                self.refresh_hook_inspector_rows();
-                self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.reset_quota();
-                let changed = !same_daemon(self.shared.layout_daemon, daemon, restarted);
-                let none_live = existing_panes.is_empty();
-                // A tree with live terminals on the same daemon is kept as it is, and unsaved:
-                // another window may have written a newer layout since.
-                let rebuild = changed || none_live || !self.shared.persisted_hydrated;
-                let previous = self
-                    .win
-                    .workspace
-                    .active_project()
-                    .map(|p| (p.name.clone(), p.root_path.clone()));
-                let was_bare =
-                    Selection::held(&self.win.workspace).is_some_and(|selected| selected.bare);
-                let reloaded = rebuild.then(|| self.reload_layout(daemon, restarted, window, cx));
-                // A failed read or a dropped layout is no reason to write: another window's file
-                // may be, or is, newer.
-                let unread = matches!(reloaded, Some(Err(_)));
-                let (saved, hold_save) = match reloaded {
-                    Some(Ok(latest)) => (latest.state, latest.superseded),
-                    Some(Err(err)) => {
-                        tracing::warn!(
-                            kind = err.kind(),
-                            "could not read workspace-ui.json; keeping the layout in memory"
-                        );
-                        (None, true)
-                    }
-                    None => (None, false),
-                };
-                if rebuild {
-                    self.shared.hold_autosave.set(hold_save);
-                }
-                self.shared.layout_daemon = daemon;
-                // Set aside while the terminals are listed: a reconcile here would judge the
-                // draft against a half-built tree.
-                let pinned = self.win.agent_composer_target.take();
-                let live: HashSet<PaneId> = existing_panes.iter().map(|p| p.pane_id).collect();
-                self.shared.resume.set_tags(pane_tags);
-                self.shared.resume.retry_failed();
-                if !rebuild {
-                    self.follow_file(|pane| live.contains(&pane));
-                }
-                self.sync_existing_panes(existing_panes, window, cx);
-                if !unread && self.shared.resume.opens_tabs() {
-                    // Read in this window's turn, the file is the newest there is, and it must
-                    // say what is opened from now on.
-                    self.shared.hold_autosave.set(false);
-                }
-                self.drop_dead_pane_status(&live, cx);
-                if rebuild {
-                    let reselected =
-                        previous.is_some_and(|(name, root)| self.reselect_workspace(&name, &root));
-                    if !reselected && !changed {
-                        self.select_workspace_with_tabs();
-                    }
-                    if was_bare && reselected {
-                        self.win.keyless_pane = self.win.workspace.active_pane();
-                    }
-                    self.sync_focus(window, cx);
-                }
-                let prev_pane = self.win.workspace.active_pane();
-                self.carry_agent_composer_draft(pinned, !changed, &live);
-                if self.win.workspace.active_pane() != prev_pane {
-                    self.sync_find_after_pane_switch(prev_pane, cx);
-                    self.sync_focus(window, cx);
-                }
-                // No workspace at all: `sync_existing_panes` asked for the first terminal.
-                let mut auto_spawn = none_live && self.win.workspace.projects().is_empty();
-                // Saved tabs come back, and then no other terminal is needed.
-                self.resume_recall(cx);
-                if (changed || none_live)
-                    && let Some(project) = self.win.workspace.active_project()
-                    && project.tabs.is_empty()
-                    && !self.shared.resume.has_recall(project.id)
-                {
-                    let project_id = project.id;
-                    self.spawn_tab_in_project(project_id, cx);
-                    auto_spawn = true;
-                }
-                self.shared.hold_spawn_save = hold_save && auto_spawn;
-                let unsaved = self
-                    .ui_state_saver
-                    .as_deref()
-                    .is_some_and(UiStateSaver::has_unsaved);
-                if rebuild
-                    && !hold_save
-                    && !self.win.workspace.projects().is_empty()
-                    && (unsaved || self.layout_snapshot() != saved)
-                {
-                    self.schedule_ui_state_save();
-                }
-                self.save_if_due();
-                self.shared.daemon.list_pane_pids();
-                self.sync_control_plane_active();
-                // The list above may be older than the pane a lost resume opened.
-                if std::mem::take(&mut self.shared.resume_unheard) {
-                    self.find_unheard_resume();
-                }
+                effects.push(WindowEffect::Connected(Box::new(Connection {
+                    existing_panes,
+                    pane_tags,
+                    daemon,
+                    restarted,
+                })));
             }
             DaemonUiEvent::ConnectionFailed {
                 connection_generation,
@@ -4254,26 +4161,21 @@ impl WorkspaceView {
                 }
                 self.shared.daemon_state = DaemonConnectionState::Disconnected;
                 self.shared.daemon_embedded = false;
-                self.set_daemon_build(DaemonBuild::Current, window, cx);
-                self.cancel_asks_hub_deny_reason_editing();
-                self.win.asks_hub_action_guard_until = None;
+                self.shared.daemon_build = DaemonBuild::Current;
                 self.shared.truncated_ask_ids.clear();
-                self.win.agent_view_expanded_ask_id = None;
-                self.blur_agent_composer();
-                self.win.expanded_timeline_events.clear();
                 self.shared.daemon_error = Some(self.sanitize(&message));
-                if self
+                let change = if self
                     .shared
                     .control_plane
                     .accepts_generation(connection_generation)
                 {
-                    self.shared.control_plane.on_disconnected();
                     self.shared.question_texts.clear();
-                    self.refresh_hook_inspector_rows();
-                }
-                self.sync_all_pane_attention(cx);
+                    PlaneChange::Lost
+                } else {
+                    PlaneChange::Stale
+                };
+                effects.push(change_connection(&mut self.shared.control_plane, change));
                 self.reset_connection_tracking(cx);
-                self.find_disconnected(cx);
                 if retry {
                     self.shared.daemon.wait_for_daemon(connection_generation);
                 }
@@ -4290,21 +4192,16 @@ impl WorkspaceView {
                 }
                 self.shared.daemon_state = DaemonConnectionState::Disconnected;
                 self.shared.daemon_embedded = false;
-                self.set_daemon_build(DaemonBuild::Current, window, cx);
-                self.cancel_asks_hub_deny_reason_editing();
-                self.win.asks_hub_action_guard_until = None;
+                self.shared.daemon_build = DaemonBuild::Current;
                 self.shared.truncated_ask_ids.clear();
-                self.win.agent_view_expanded_ask_id = None;
-                self.blur_agent_composer();
-                self.win.expanded_timeline_events.clear();
-                self.shared.control_plane.on_disconnected();
+                effects.push(change_connection(
+                    &mut self.shared.control_plane,
+                    PlaneChange::Lost,
+                ));
                 self.shared.resume.connection_lost();
                 self.shared.question_texts.clear();
-                self.refresh_hook_inspector_rows();
-                self.sync_all_pane_attention(cx);
                 self.reset_connection_tracking(cx);
                 self.reset_quota();
-                self.find_disconnected(cx);
                 self.shared.daemon.wait_for_daemon(connection_generation);
             }
             DaemonUiEvent::Find {
@@ -4317,7 +4214,7 @@ impl WorkspaceView {
                     .daemon
                     .is_accepted_generation(connection_generation)
                 {
-                    self.find_answered(ticket, reply, cx);
+                    effects.push(WindowEffect::FindAnswered { ticket, reply });
                 }
             }
             DaemonUiEvent::AgentReports {
@@ -4355,22 +4252,7 @@ impl WorkspaceView {
                     .map(|pane| pane.pane_id)
                     .collect();
                 self.shared.resume.set_tags(pane_tags);
-                self.follow_file(|pane| live.contains(&pane));
-                // Asked for to find panes that have no tab; the others stay as they are.
-                let missing: Vec<PaneSummary> = panes
-                    .into_iter()
-                    .filter(|pane| !self.win.workspace.contains_pane(pane.pane_id))
-                    .collect();
-                // An empty list would ask for a first terminal.
-                if missing.is_empty() {
-                    self.adopt_recorded(&HashMap::new());
-                } else {
-                    self.sync_existing_panes(missing, window, cx);
-                    self.shared.daemon.list_pane_pids();
-                    self.autosave_layout();
-                }
-                self.save_if_due();
-                self.spawn_next_recall(cx);
+                effects.push(WindowEffect::ListedPanes { panes, live });
             }
             DaemonUiEvent::PanePids {
                 daemon_pid,
@@ -4403,7 +4285,12 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                self.on_pane_spawned(pane_id, purpose, initial_size, initial_cwd, window, cx);
+                effects.push(WindowEffect::OpenSpawned(Box::new(Spawned {
+                    pane_id,
+                    purpose,
+                    initial_size,
+                    initial_cwd,
+                })));
             }
             DaemonUiEvent::RecallFailed {
                 connection_generation,
@@ -4425,7 +4312,7 @@ impl WorkspaceView {
                     .daemon
                     .is_accepted_generation(connection_generation)
                 {
-                    self.replace_gone(pane_id, cx);
+                    effects.push(WindowEffect::ReplaceGone(pane_id));
                 }
             }
             DaemonUiEvent::PaneAttached {
@@ -4439,95 +4326,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                let pane_id = attached.pane_id;
-                if !self.win.workspace.contains_pane(pane_id) {
-                    tracing::debug!(
-                        %pane_id,
-                        "ignoring PaneAttached for pane no longer present in workspace"
-                    );
-                    self.shared.daemon.detach_pane(pane_id);
-                    return;
-                }
-                self.shared.resume.pane_shown(pane_id);
-                let seq = attached.seq;
-                let cols = attached.frame.cols.max(1);
-                let rows = attached.frame.rows.max(1);
-                let status = attached.summary.status;
-                let (canvas_to_update, needs_kitty_resync, is_stale_seq) =
-                    if let Some(entry) = self.ensure_pane_entry(pane_id, cols, rows, window, cx) {
-                        let canvas = entry.canvas.clone();
-                        let needs_resync = canvas.read(cx).viewport().needs_kitty_resync();
-                        let stale_seq = entry.last_applied_seq.is_some_and(|prev| seq <= prev);
-                        if stale_seq && !needs_resync {
-                            self.find_pane_attached(pane_id, cx);
-                            if self.win.workspace.active_pane() == Some(pane_id)
-                                && !self.has_modal_or_inline_focus()
-                                && matches!(
-                                    self.shared.control_plane.surface_mode,
-                                    SurfaceMode::Terminal
-                                )
-                            {
-                                self.focus_active_canvas(window, cx);
-                            }
-                            return;
-                        }
-                        if !stale_seq {
-                            entry.status = status;
-                            entry.title = attached.summary.title.clone();
-                            if attached.summary.cwd.is_some() {
-                                entry.cwd = attached.summary.cwd.clone();
-                            }
-                            entry.last_applied_seq = Some(seq);
-                        }
-                        (Some(canvas), needs_resync, stale_seq)
-                    } else {
-                        (None, false, false)
-                    };
-                let effective_status = self.effective_pane_status(pane_id);
-                if let Some(canvas) = canvas_to_update {
-                    canvas.update(cx, |canvas, cx| {
-                        if !is_stale_seq {
-                            if let Err(err) = canvas.apply_delta_with_modes(
-                                &attached.frame,
-                                attached.key_mode,
-                                cx,
-                            ) {
-                                tracing::debug!(
-                                    %pane_id,
-                                    error = %err,
-                                    "failed to apply initial viewport snapshot"
-                                );
-                            }
-                            canvas.set_pane_status(effective_status, cx);
-                        }
-                        if needs_kitty_resync {
-                            canvas.apply_kitty_resync(&attached.frame.kitty, cx);
-                        }
-                    });
-                }
-                if let Some(cwd) = attached.summary.cwd.as_deref() {
-                    self.watch_path(Path::new(cwd));
-                }
-                self.refresh_tab_metadata_for_pane(pane_id);
-                self.shared.daemon.frame_ack(pane_id, seq);
-                if !is_stale_seq
-                    && let Some(&live_size) = self.shared.last_reported_sizes.get(&pane_id)
-                    && (live_size != attached.summary.size
-                        || live_size.cols != attached.frame.cols
-                        || live_size.rows != attached.frame.rows)
-                {
-                    self.shared.daemon.resize_pane(pane_id, live_size, true);
-                }
-                if self.win.workspace.active_pane() == Some(pane_id)
-                    && !self.has_modal_or_inline_focus()
-                    && matches!(
-                        self.shared.control_plane.surface_mode,
-                        SurfaceMode::Terminal
-                    )
-                {
-                    self.focus_active_canvas(window, cx);
-                }
-                self.find_pane_attached(pane_id, cx);
+                effects.push(WindowEffect::ShowAttached(attached));
             }
             DaemonUiEvent::RenderDelta {
                 pane_id,
@@ -4561,7 +4360,7 @@ impl WorkspaceView {
                     }
                 });
                 self.shared.daemon.frame_ack(pane_id, seq);
-                self.sync_find_summary_from_active_canvas(pane_id, cx);
+                effects.push(WindowEffect::ShowOutput(pane_id));
             }
             DaemonUiEvent::KeyModeChanged {
                 pane_id,
@@ -4608,29 +4407,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                let prev_pane = self.win.workspace.active_pane();
-                self.cancel_or_commit_rename_before_close(None, None, Some(pane_id), window, cx);
-                if let Some(removed) = self.shared.panes.remove(&pane_id) {
-                    removed
-                        .canvas
-                        .update(cx, |canvas, cx| canvas.evict_images_with_window(window, cx));
-                }
-                self.shared.last_reported_sizes.remove(&pane_id);
-                let close_outcome = self.win.workspace.close_pane(pane_id);
-                self.cleanup_closed_pane_control_plane(pane_id);
-                if let Ok(ClosePaneOutcome::Promoted {
-                    new_active_pane, ..
-                }) = close_outcome
-                {
-                    self.refresh_tab_metadata_for_pane(new_active_pane);
-                }
-                self.prune_stale_overlays();
-                self.evict_hidden_tab_images(Some(window), cx);
-                self.resync_visible_kitty_images(cx);
-                self.sync_find_after_pane_switch(prev_pane, cx);
-                self.sync_focus(window, cx);
-                self.shared.daemon.list_pane_pids();
-                self.autosave_layout();
+                effects.push(WindowEffect::DropPane(pane_id));
             }
             DaemonUiEvent::ApprovalRequest {
                 request,
@@ -4644,9 +4421,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                let before_blocking = self
-                    .is_approval_surface_visible()
-                    .then(|| self.blocking_ask_order());
+                let before = self.blocking_ask_order();
                 let raw_detail_len = match (
                     request.redacted_command.is_empty(),
                     request.reason.is_empty(),
@@ -4688,14 +4463,12 @@ impl WorkspaceView {
                             .insert(format!("approval-{}", request.approval_id.0));
                     }
                     self.prune_truncated_ask_ids();
-                    self.prune_agent_view_expanded_ask();
-                    self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
-                    let _ = self.sync_asks_hub_deny_reason_editing();
+                    effects.push(WindowEffect::AsksChanged { before });
                     if let Some(pane_id) = target_pane {
                         if !was_waiting {
                             self.note_waiting_started(pane_id);
                         }
-                        self.sync_pane_attention(pane_id, cx);
+                        effects.push(WindowEffect::PaneAttention(Some(pane_id)));
                     }
                 }
             }
@@ -4706,7 +4479,7 @@ impl WorkspaceView {
                 connection_generation,
             } => {
                 if self.shared.daemon.accept_connection(connection_generation) {
-                    self.apply_clipboard_write(pane_id, text, window, cx);
+                    effects.push(WindowEffect::WriteClipboard { pane_id, text });
                 }
             }
             DaemonUiEvent::DropLeftOut {
@@ -4714,11 +4487,10 @@ impl WorkspaceView {
                 total,
                 program,
             } => {
-                self.win.notices.daemon_failed(DaemonNotice {
+                effects.push(WindowEffect::Notice(DaemonNotice {
                     text: path_drop::left_out_notice(left_out, total, program.as_deref()),
                     important: false,
-                });
-                cx.notify();
+                }));
             }
             DaemonUiEvent::PaneText {
                 outcome,
@@ -4726,7 +4498,7 @@ impl WorkspaceView {
                 ..
             } => {
                 if self.shared.daemon.accept_connection(connection_generation) {
-                    self.apply_pane_text(outcome, cx);
+                    effects.push(WindowEffect::CopyText(outcome));
                 }
             }
             DaemonUiEvent::HookEventNotice { .. } => {}
@@ -4744,9 +4516,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                let before_blocking = self
-                    .is_approval_surface_visible()
-                    .then(|| self.blocking_ask_order());
+                let before = self.blocking_ask_order();
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.shared.control_plane.pane_for_approval(approval_id);
                 self.shared.control_plane.on_approval_resolved(
@@ -4757,14 +4527,8 @@ impl WorkspaceView {
                 );
                 self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
-                self.prune_agent_view_expanded_ask();
-                self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
-                let _ = self.sync_asks_hub_deny_reason_editing();
-                if let Some(pane_id) = affected_pane {
-                    self.sync_pane_attention(pane_id, cx);
-                } else {
-                    self.sync_all_pane_attention(cx);
-                }
+                effects.push(WindowEffect::AsksChanged { before });
+                effects.push(WindowEffect::PaneAttention(affected_pane));
             }
             DaemonUiEvent::PendingAsksSnapshot {
                 mut asks,
@@ -4778,9 +4542,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                let before_blocking = self
-                    .is_approval_surface_visible()
-                    .then(|| self.blocking_ask_order());
+                let before = self.blocking_ask_order();
                 let mut snapshot_truncated_ids: HashSet<String> = HashSet::new();
                 for ask in &mut asks {
                     let raw_truncated = ask.detail.len() >= PAYLOAD_TRUNCATION_BYTE_THRESHOLD;
@@ -4799,12 +4561,10 @@ impl WorkspaceView {
                 if self.shared.control_plane.snapshot_generation != prev_gen {
                     self.shared.truncated_ask_ids.extend(snapshot_truncated_ids);
                     self.prune_truncated_ask_ids();
-                    self.prune_agent_view_expanded_ask();
-                    self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
-                    let _ = self.sync_asks_hub_deny_reason_editing();
-                    self.sync_all_pane_attention(cx);
+                    effects.push(WindowEffect::AsksChanged { before });
+                    effects.push(WindowEffect::PaneAttention(None));
                     self.refresh_question_texts();
-                    self.observe_mthop_questions(window, cx);
+                    effects.push(WindowEffect::SeeQuestions);
                 }
             }
             DaemonUiEvent::MthopPeersSnapshot {
@@ -4840,10 +4600,9 @@ impl WorkspaceView {
                 self.shared.control_plane.mthop_accounts = accounts;
                 self.shared.control_plane.mthop_can_forget = can_forget;
                 // The card follows the sessions as soon as they are known.
-                self.observe_mthop_questions(window, cx);
-                self.expire_peer_notice(cx);
+                effects.push(WindowEffect::SeeQuestions);
+                effects.push(WindowEffect::PeersRead);
                 self.observe_sessions();
-                cx.notify();
             }
             DaemonUiEvent::MthopResumeSlow {
                 connection_generation,
@@ -4852,17 +4611,10 @@ impl WorkspaceView {
                     .shared
                     .daemon
                     .is_accepted_generation(connection_generation)
+                    // Said where the account was chosen, with that sheet open.
+                    && !self.shared.quota.say_slow(STILL_RESUMING)
                 {
-                    if self.shared.quota.say_slow(STILL_RESUMING) {
-                        // Said where the account was chosen.
-                    } else if matches!(
-                        self.shared.control_plane.surface_mode,
-                        SurfaceMode::AgentView
-                    ) {
-                        self.say_about_resume(STILL_RESUMING);
-                    } else {
-                        self.win.notices.resume_slow = true;
-                    }
+                    effects.push(WindowEffect::ResumeSlow);
                 }
             }
             DaemonUiEvent::MthopResumeFinished {
@@ -4873,27 +4625,16 @@ impl WorkspaceView {
                 let Some(pending) = self.shared.peer_resume.take() else {
                     return;
                 };
-                self.win.notices.resume_slow = false;
-                self.win
-                    .peer_notice
-                    .take_if(|notice| notice.text.as_ref() == STILL_RESUMING);
-                if self
+                let current = self
                     .shared
                     .daemon
-                    .is_accepted_generation(connection_generation)
-                {
-                    match pending.slot {
-                        Some(slot) => {
-                            self.finish_slot_resume(pending, slot, outcome, pane, window, cx);
-                        }
-                        None => {
-                            self.finish_row_resume(pending, outcome, pane, window, cx);
-                            self.resume_next(cx);
-                        }
-                    }
-                } else {
-                    self.find_unheard_resume();
-                }
+                    .is_accepted_generation(connection_generation);
+                effects.push(WindowEffect::ResumeAnswered(Box::new(ResumeAnswer {
+                    pending,
+                    outcome,
+                    pane,
+                    current,
+                })));
             }
             DaemonUiEvent::MthopQuotaRead {
                 quota,
@@ -4908,15 +4649,7 @@ impl WorkspaceView {
                 }
             }
             DaemonUiEvent::MthopForgetFinished { reply } => {
-                if let Some(plan) = self.win.peer_forget.running.take() {
-                    let report = plan.report(&reply, |raw| self.sanitize(raw));
-                    self.win.peer_forget.leaving = report
-                        .leaves_by_itself()
-                        .then(|| self.dismiss_peer_report_later(window, cx));
-                    self.win.peer_forget.report = Some(report);
-                    // Forgetting also deletes messages, which may have been open questions.
-                    self.shared.daemon.list_mthop_peers_and_asks();
-                }
+                effects.push(WindowEffect::ForgetFinished(Box::new(reply)));
             }
             DaemonUiEvent::TimelineSnapshot {
                 pane_id,
@@ -4935,7 +4668,7 @@ impl WorkspaceView {
                     ev.summary = self.sanitize_control_plane_multiline(&ev.summary);
                 }
                 self.shared.control_plane.apply_timeline(pane_id, events);
-                self.prune_expanded_timeline_events();
+                effects.push(WindowEffect::TimelineChanged);
             }
             DaemonUiEvent::HookHistorySnapshot {
                 update,
@@ -4963,7 +4696,7 @@ impl WorkspaceView {
                 }
                 self.shared.control_plane.apply_decisions(decisions);
                 if self.shared.control_plane.apply_hook_history(update) {
-                    self.refresh_hook_inspector_rows();
+                    effects.push(WindowEffect::HookRows);
                 }
             }
             DaemonUiEvent::HookEventsFailed {
@@ -4992,9 +4725,7 @@ impl WorkspaceView {
                 {
                     return;
                 }
-                let before_blocking = self
-                    .is_approval_surface_visible()
-                    .then(|| self.blocking_ask_order());
+                let before = self.blocking_ask_order();
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.shared.control_plane.pane_for_approval(approval_id);
                 self.shared.control_plane.on_approval_resolution_outcome(
@@ -5005,18 +4736,11 @@ impl WorkspaceView {
                 );
                 self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
-                self.prune_agent_view_expanded_ask();
-                self.arm_asks_hub_action_guard_if_shifted(before_blocking.as_deref());
-                let _ = self.sync_asks_hub_deny_reason_editing();
-                if let Some(pane_id) = affected_pane {
-                    self.sync_pane_attention(pane_id, cx);
-                } else {
-                    self.sync_all_pane_attention(cx);
-                }
+                effects.push(WindowEffect::AsksChanged { before });
+                effects.push(WindowEffect::PaneAttention(affected_pane));
             }
             DaemonUiEvent::ExactCommand { target, reply } => {
-                self.win.exact_view.apply(target, reply);
-                cx.notify();
+                effects.push(WindowEffect::ShowExactCommand { target, reply });
             }
             DaemonUiEvent::Error {
                 context,
@@ -5033,10 +4757,22 @@ impl WorkspaceView {
                     text: daemon_error_notice(context, reason),
                     important: context == "restart_daemon",
                 };
-                self.win.notices.daemon_failed(notice);
-                cx.notify();
+                effects.push(WindowEffect::Notice(notice));
             }
         }
+    }
+
+    /// One event, whole: the next one is judged against what this one did to the window.
+    fn take_daemon_event(
+        &mut self,
+        event: DaemonUiEvent,
+        effects: &mut Vec<WindowEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_daemon_event(event, effects, cx);
+        effects.push(WindowEffect::Redraw);
+        self.apply_window_effects(effects, window, cx);
         self.open_clicked_notification(window, cx);
         self.sync_notifications(cx);
     }
