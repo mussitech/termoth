@@ -665,7 +665,8 @@ pub fn footer_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pix
 }
 
 /// Returns `true` for Unicode Bidi overrides/isolates/marks, invisible/format spoofing
-/// characters, tag characters, and Unicode line/paragraph separators.
+/// characters, letters that draw as a blank, tag characters, and Unicode line/paragraph
+/// separators. Variation selectors stay: an emoji in a name needs them.
 #[must_use]
 pub const fn is_unsafe_unicode_format_char(ch: char) -> bool {
     matches!(
@@ -673,12 +674,16 @@ pub const fn is_unsafe_unicode_format_char(ch: char) -> bool {
         '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E007F}'
     )

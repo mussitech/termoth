@@ -46,9 +46,9 @@ fn marked_kind(ch: char) -> Option<MarkedKind> {
         | '\u{202A}'..='\u{202E}'
         | '\u{2066}'..='\u{2069}' => Some(MarkedKind::Bidi),
         _ if ch.is_control() => Some(MarkedKind::Control),
-        // U+2800 is the blank braille pattern, U+1D159 the empty musical notehead.
+        // U+1D159 is the empty musical notehead.
         _ if is_unsafe_invisible_or_control(ch)
-            || matches!(ch, '\u{2800}' | '\u{1D159}')
+            || ch == '\u{1D159}'
             || ch != ' ' && ch.is_whitespace() =>
         {
             Some(MarkedKind::Invisible)
