@@ -3,6 +3,7 @@
 use gpui::SharedString;
 use termoth_protocol::ApprovalLevel;
 use termoth_ui::MONO_FONT_FAMILY;
+use termoth_ui::icon;
 
 use super::{AttentionCommand, SettingsCommand};
 use crate::ask_before_closing::AskBeforeClosing;
@@ -74,19 +75,19 @@ impl SettingsSection {
         }
     }
 
-    /// The symbol of its line in the menu, from the bundled Nerd Font.
+    /// The icon of its line in the menu.
     #[must_use]
     pub const fn icon(self) -> &'static str {
         match self {
-            Self::General => "\u{f1de}",
-            Self::Appearance => "\u{f1fc}",
-            Self::WindowsTabs => "\u{f2d2}",
-            Self::Terminal => "\u{f120}",
-            Self::Keyboard => "\u{f11c}",
-            Self::Agents => "\u{f132}",
-            Self::Notifications => "\u{f0f3}",
-            Self::Privacy => "\u{f023}",
-            Self::About => "\u{f05a}",
+            Self::General => icon::GENERAL,
+            Self::Appearance => icon::APPEARANCE,
+            Self::WindowsTabs => icon::WINDOWS,
+            Self::Terminal => icon::TERMINAL,
+            Self::Keyboard => icon::KEYBOARD,
+            Self::Agents => icon::AGENTS,
+            Self::Notifications => icon::NOTIFICATIONS,
+            Self::Privacy => icon::PRIVACY,
+            Self::About => icon::ABOUT,
         }
     }
 
@@ -214,7 +215,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "settings-start-folder",
         section: SettingsSection::General,
         name: "New terminals start in",
-        sentence: "The folder a new tab or workspace opens in; a split keeps its folder.",
+        sentence: "Where a new tab or workspace opens. A split keeps its folder.",
         words: "start directory cwd home workspace focused",
         kind: SettingKind::Segmented,
         card: Card::Joined,
@@ -285,8 +286,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "settings-ask-before-closing",
         section: SettingsSection::WindowsTabs,
         name: "Ask before closing",
-        sentence: "Whether closing and quitting ask first. With Never, everything that runs ends \
-                   without a question.",
+        sentence: "With Never, closing ends what runs without asking.",
         words: "close quit exit confirm warn running",
         kind: SettingKind::Segmented,
         card: Card::Joined,
@@ -299,7 +299,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "settings-font",
         section: SettingsSection::Appearance,
         name: "Font",
-        sentence: "The monospaced font the terminals draw with, from those installed here.",
+        sentence: "Monospaced fonts installed on this computer.",
         words: "typeface family typography monospace",
         kind: SettingKind::Select,
         card: Card::Joined,
@@ -323,10 +323,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "settings-motion",
         section: SettingsSection::Appearance,
         name: "Reduced motion",
-        sentence: "Turns off transitions and the sidebar's glide.",
+        sentence: "Turns off the app's animations.",
         words: "animation accessibility effects",
         kind: SettingKind::Segmented,
-        card: Card::New,
+        card: Card::Joined,
         default: Some(SettingsCommand::Attention(AttentionCommand::Motion(
             MotionChoice::System,
         ))),
@@ -336,7 +336,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "settings-history",
         section: SettingsSection::Terminal,
         name: "History of each terminal",
-        sentence: "How much output each new terminal keeps in memory.",
+        sentence: "Output each new terminal keeps in memory.",
         words: "scrollback lines buffer size memory",
         kind: SettingKind::Segmented,
         card: Card::Joined,
@@ -395,8 +395,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "settings-approval-wait",
         section: SettingsSection::Agents,
         name: "Approvals wait for an answer",
-        sentence: "How long a hook's request waits for you; when the time ends nothing is \
-                   approved.",
+        sentence: "When the time ends, nothing is approved. An agent may stop sooner.",
         words: "timeout permission ask hook",
         kind: SettingKind::Segmented,
         card: Card::New,

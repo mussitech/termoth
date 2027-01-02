@@ -9,7 +9,7 @@ use gpui::{
     IntoElement, MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
     Styled, div, ease_out_quint, point, px,
 };
-use termoth_ui::{TermothTheme, ui_font};
+use termoth_ui::{TermothTheme, icon, icon_svg, ui_font};
 
 use super::registry::Setting;
 use super::{RowState, SettingsCommand};
@@ -24,19 +24,23 @@ pub(super) fn detail_color(theme: &TermothTheme, chosen: bool) -> Hsla {
     }
 }
 
-/// A ring that is always there, so that focus moves nothing.
+/// A ring that is always there, so that focus moves nothing. It lies over the edge and takes no
+/// room, so that every control ends on the card's own line.
 pub(super) fn focus_ring(theme: &TermothTheme, focused: bool, radius: f32) -> Div {
-    // The negative margin gives back what the ring takes, so that a row stays its own height.
-    div()
-        .m(px(-2.0))
-        .p(px(1.0))
+    let ring = div()
+        .absolute()
+        .top(px(-2.0))
+        .left(px(-2.0))
+        .right(px(-2.0))
+        .bottom(px(-2.0))
         .border_1()
         .rounded(px(radius + 2.0))
         .border_color(if focused {
             theme.colors.asa
         } else {
             theme.colors.asa.alpha(0.0)
-        })
+        });
+    div().relative().flex().justify_end().child(ring)
 }
 
 /// The recessed track segments and steps sit in.
@@ -164,7 +168,8 @@ pub(super) fn segmented(
             .cursor_pointer()
             .child(option.label.clone());
         let segment = if state.selected == Some(index) {
-            raised(theme, segment)
+            // Hover stays registered, so gpui forgets the pointer once it leaves (see nav.rs).
+            raised(theme, segment).hover(move |s| s.text_color(hover_fg))
         } else {
             segment
                 .text_color(theme.colors.apagado)
@@ -220,9 +225,11 @@ pub(super) fn stepper(
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .text_size(px(15.0))
-            .line_height(px(18.0))
-            .child(option.label.clone());
+            .child(icon_svg(
+                if index == 0 { icon::MINUS } else { icon::PLUS },
+                15.0,
+                theme.colors.papel,
+            ));
         match option.command.clone() {
             Some(command) => {
                 let hover_bg = theme.colors.linha.alpha(0.8);

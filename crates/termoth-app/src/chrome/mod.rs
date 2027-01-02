@@ -44,7 +44,7 @@ use termoth_protocol::{PaneId, PaneStatus};
 use termoth_redact::{Redactor, sha256_prefix4};
 use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
-use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
+use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, icon_svg, mono_font, ui_font};
 
 use crate::monitor_bridge::TelemetrySeverity;
 
@@ -1450,27 +1450,24 @@ fn badge_disc(
         .child(glyph)
 }
 
-/// The quiet disc of a row that is not a session: a glyph and no status dot.
-pub(crate) fn quiet_glyph_badge(
+/// The quiet disc of a row that is not a session: an icon and no status dot.
+pub(crate) fn quiet_icon_badge(
     theme: &TermothTheme,
-    glyph: &'static str,
+    icon: &'static str,
     ring_bg: Hsla,
     size_px: f32,
     fg: Hsla,
 ) -> Div {
-    let fill = blend_hsla(ring_bg, theme.colors.papel, BADGE_DISC_LIFT);
     div()
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
-        .child(badge_disc(
-            theme,
-            glyph,
-            size_px * 0.52,
-            fill,
-            gpui::transparent_black(),
-            fg,
-        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme.geometry.radius_pill)
+        .bg(blend_hsla(ring_bg, theme.colors.papel, BADGE_DISC_LIFT))
+        .child(icon_svg(icon, size_px * 0.6, fg))
 }
 
 /// Formats a compact 1..=9 tab shortcut hint (`⌘1`..`⌘9` on macOS, `Ctrl+1`..`Ctrl+9` elsewhere).

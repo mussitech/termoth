@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use termoth_protocol::PendingAskPriority;
-use termoth_ui::{TermothTheme, mono_font, ui_font};
+use termoth_ui::{TermothTheme, icon, icon_svg, mono_font, ui_font};
 
 use crate::chrome::update_pill::render_update_pill;
 use crate::chrome::{
@@ -644,6 +644,7 @@ pub fn render_titlebar(
     let tool_fg = theme.colors.papel.alpha(0.62);
 
     // `None` is a dimmed button that does nothing.
+    let papel = theme.colors.papel;
     let tool_btn =
         |id: &'static str, glyph: &'static str, active: bool, handler: Option<UiAction>| {
             let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
@@ -664,7 +665,20 @@ pub fn render_titlebar(
                     cx.stop_propagation();
                     on_dismiss(window, cx);
                 })
-                .child(glyph);
+                .group(id);
+            // An svg takes no colour from its parent: it is told its own.
+            btn = if glyph == icon::GENERAL {
+                let glyph = icon_svg(
+                    glyph,
+                    15.0,
+                    if active { theme.colors.papel } else { tool_fg },
+                );
+                btn.child(glyph.group_hover(id, move |s| {
+                    s.text_color(if active { papel } else { tool_hover_fg })
+                }))
+            } else {
+                btn.child(glyph)
+            };
             let Some(handler) = handler else {
                 return btn.text_color(theme.colors.papel.alpha(0.24));
             };
@@ -845,7 +859,7 @@ pub fn render_titlebar(
 
     right_zone = right_zone.child(tool_btn(
         "titlebar-settings",
-        "\u{f013}",
+        icon::GENERAL,
         state.settings_shown,
         Some(on_toggle_settings),
     ));

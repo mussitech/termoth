@@ -97,6 +97,8 @@ pub struct RowState {
     pub highlighted: Option<usize>,
     /// Present while the value differs from the default.
     pub reset: Option<SettingsCommand>,
+    /// Said instead of the setting's sentence, where the value changes what to say.
+    pub note: Option<SharedString>,
     /// A second line under the sentence.
     pub info: Option<SharedString>,
     /// A warning drawn over the sentence.

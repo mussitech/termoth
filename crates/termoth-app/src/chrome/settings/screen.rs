@@ -21,6 +21,7 @@ use crate::chrome::{keycap_badge, ui_body_font, ui_semibold_font};
 
 const PAGE_MAX_WIDTH: f32 = 720.0;
 const CARD_GAP: f32 = 16.0;
+const PAGE_RISE: f32 = 6.0;
 
 /// One thing the search found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +191,27 @@ fn page(
     children
 }
 
+/// A section just chosen rises into place as it fades in; the highlight in the menu slides along.
+fn arriving(theme: &TermothTheme, model: &SettingsScreenModel, page: Stateful<Div>) -> AnyElement {
+    let Some(from) = model.slid_from.filter(|_| !theme.source.reduced_motion) else {
+        return page.into_any_element();
+    };
+    page.relative()
+        .with_animation(
+            SharedString::from(format!(
+                "settings-page-{}-{}",
+                from.title(),
+                model.section.title()
+            )),
+            Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+            |page, t| {
+                page.opacity(t.clamp(0.0, 1.0))
+                    .top(px(PAGE_RISE * (1.0 - t)))
+            },
+        )
+        .into_any_element()
+}
+
 /// Fills the content area. Terminals keep running behind it.
 #[must_use]
 pub fn render_settings_screen(
@@ -240,7 +262,7 @@ pub fn render_settings_screen(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .child(body)
+        .child(arriving(theme, model, body))
         .child(scroll_fade(&model.scroll, theme.colors.noite, px(0.0)));
 
     let screen = div()

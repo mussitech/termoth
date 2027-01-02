@@ -161,9 +161,9 @@ impl WorkspaceView {
                 let model = self.app.model.read(cx);
                 let mib = model.daemon_settings().history();
                 RowState {
-                    info: Some(
+                    note: Some(
                         format!(
-                            "About {} lines at 80 columns, up to {mib} MB of memory.",
+                            "About {} lines per new terminal, up to {mib} MB.",
                             history_lines(mib)
                         )
                         .into(),
@@ -205,11 +205,6 @@ impl WorkspaceView {
                 let model = self.app.model.read(cx);
                 let now = model.daemon_settings().approval_wait();
                 RowState {
-                    info: Some(
-                        "For hooks with no --timeout-ms. An agent's own time limit can end it \
-                         sooner; Antigravity waits 25 s at most."
-                            .into(),
-                    ),
                     ..self.daemon_state_of(
                         one_of(&APPROVAL_WAITS, now, wait_label, |secs| {
                             SettingsCommand::Daemon(DaemonSettingsCommand::ApprovalWait(secs))
@@ -384,14 +379,13 @@ impl WorkspaceView {
     fn motion_state(&self) -> RowState {
         let system = self.win.reduced_motion.system;
         let shown = MotionChoice::shown(self.win.reduced_motion.saved.choice, system);
-        let info = match (shown, system) {
-            (MotionChoice::System, Some(true)) => Some("Follows the system, where it is on."),
-            (MotionChoice::System, _) => Some("Follows the system, where it is off."),
-            (_, Some(_)) => Some("Chosen here, whatever the system says."),
-            (_, None) => None,
+        let note = match (shown, system) {
+            (MotionChoice::System, Some(true)) => Some("Turns off animations. The system: on."),
+            (MotionChoice::System, _) => Some("Turns off animations. The system: off."),
+            _ => None,
         };
         RowState {
-            info: info.map(SharedString::from),
+            note: note.map(SharedString::from),
             problem: self.unsaved(Choice::ReducedMotion),
             ..one_of(
                 MotionChoice::options(system),

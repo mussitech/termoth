@@ -4,12 +4,13 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::svg;
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Div, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, ease_out_quint, point, px,
 };
-use termoth_ui::{TermothTheme, mono_font, ui_font};
+use termoth_ui::{TermothTheme, icon, icon_svg, mono_font, ui_font};
 
 use super::registry::SettingsSection;
 use super::{SettingsActions, SettingsScreenModel};
@@ -140,14 +141,7 @@ pub(super) fn search_field(
             cx.stop_propagation();
             on_search(window, cx);
         })
-        .child(
-            div()
-                .flex_shrink_0()
-                .font(mono_font(FontWeight::NORMAL))
-                .text_size(px(13.0))
-                .text_color(theme.colors.apagado)
-                .child("\u{f002}"),
-        )
+        .child(icon_svg(icon::SEARCH, 15.0, theme.colors.apagado))
         .child(field)
         .child(
             div()
@@ -184,17 +178,23 @@ fn item(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
-        .font(mono_font(FontWeight::NORMAL))
-        .text_size(px(14.0))
-        .line_height(px(16.0))
-        .child(section.icon());
+        .rounded(px(8.0));
+    // An svg takes no colour from its parent: it is told its own, and the group's hover.
+    let glyph = svg()
+        .path(section.icon())
+        .w(px(15.0))
+        .h(px(15.0))
+        .text_color(if chosen {
+            theme.colors.luz
+        } else {
+            theme.colors.apagado
+        });
     tile = if chosen {
-        tile.bg(theme.colors.asa.alpha(0.15))
-            .text_color(theme.colors.luz)
+        tile.bg(theme.colors.asa.alpha(0.15)).child(glyph)
     } else {
         tile.bg(theme.colors.papel.alpha(0.04))
-            .group_hover(section.title(), move |s| s.bg(hover_tile).text_color(papel))
+            .group_hover(section.title(), move |s| s.bg(hover_tile))
+            .child(glyph.group_hover(section.title(), move |s| s.text_color(papel)))
     };
     let mut line = div()
         .id(section.title())
@@ -231,12 +231,15 @@ fn item(
                 .child(section.title()),
         );
     }
-    if chosen {
-        line.text_color(theme.colors.papel)
+    // The chosen item keeps a hover style too: gpui only forgets that the pointer left
+    // while one is registered, and a stale one would leave the title bright later.
+    let (ink, wash) = if chosen {
+        (papel, hover_bg.alpha(0.0))
     } else {
-        line.text_color(theme.colors.apagado)
-            .hover(move |s| s.bg(hover_bg).text_color(papel))
-    }
+        (theme.colors.apagado, hover_bg)
+    };
+    line.text_color(ink)
+        .hover(move |s| s.bg(wash).text_color(papel))
 }
 
 /// The raised surface behind the open section.

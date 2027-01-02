@@ -5,7 +5,7 @@ use gpui::{
     Styled, div, px,
 };
 use termoth_protocol::ApprovalLevel;
-use termoth_ui::{TermothTheme, mono_font, ui_font};
+use termoth_ui::{TermothTheme, icon, icon_svg, ui_font};
 
 use super::controls::{asks, focus_ring};
 use super::registry::Setting;
@@ -39,10 +39,7 @@ fn level_card(
         .rounded(theme.geometry.radius_pill);
     let mark = if chosen {
         mark.bg(theme.colors.asa)
-            .font(mono_font(FontWeight::NORMAL))
-            .text_size(px(10.0))
-            .text_color(theme.colors.noite)
-            .child("\u{f00c}")
+            .child(icon_svg(icon::CHECK_BOLD, 10.0, theme.colors.noite))
     } else {
         mark.border_1().border_color(theme.colors.linha)
     };

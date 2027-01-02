@@ -316,7 +316,13 @@ pub(super) fn setting_row(
         theme,
         setting.name,
         reset,
-        Some((setting.sentence.into(), theme.colors.apagado)),
+        Some((
+            state
+                .note
+                .clone()
+                .unwrap_or_else(|| setting.sentence.into()),
+            theme.colors.apagado,
+        )),
         over,
         [warning, info],
     )

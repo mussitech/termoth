@@ -8,7 +8,7 @@ use gpui::{
     IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle, Stateful,
     StatefulInteractiveElement, Styled, anchored, canvas, deferred, div, ease_out_quint, px,
 };
-use termoth_ui::{TermothTheme, mono_font, terminal_font, ui_font};
+use termoth_ui::{TermothTheme, icon, icon_svg, mono_font, terminal_font, ui_font};
 
 use super::controls::{asks, detail_color, focus_ring};
 use super::registry::Setting;
@@ -43,10 +43,7 @@ fn line(
     let mark = div()
         .w(px(14.0))
         .flex_shrink_0()
-        .font(mono_font(FontWeight::NORMAL))
-        .text_size(px(11.0))
-        .text_color(theme.colors.luz)
-        .children(chosen.then_some("\u{f00c}"));
+        .children(chosen.then(|| icon_svg(icon::CHECK, 14.0, theme.colors.luz)));
     let mut line = div()
         .id((setting.key, index))
         .w_full()
@@ -226,14 +223,7 @@ pub(super) fn dropdown(
                 .text_color(theme.colors.papel)
                 .children(shown.map(|option| option.label.clone())),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .font(mono_font(FontWeight::NORMAL))
-                .text_size(px(10.0))
-                .text_color(theme.colors.apagado)
-                .child("\u{f078}"),
-        );
+        .child(icon_svg(icon::CHEVRON_DOWN, 13.0, theme.colors.apagado));
     let floating = state.open.then(|| {
         // Hangs from the field's lower right corner, above whatever follows it.
         div()
