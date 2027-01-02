@@ -13,7 +13,13 @@ use super::workspace_close::CloseTarget;
 pub fn request_quit(cx: &mut App) {
     // Deferred: a caller may be inside an update of the window.
     cx.defer(|cx| {
-        let window = workspace_window(cx);
+        // One quit question at a time: the window that has it gets the request.
+        let pending = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<WorkspaceView>())
+            .find(|window| window.read(cx).is_ok_and(WorkspaceView::is_quit_pending));
+        let window = pending.or_else(|| workspace_window(cx));
         let asked = window.is_some_and(|window| {
             window
                 .update(cx, |view, window, cx| {
@@ -67,20 +73,23 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Saves the layout and quits. With `end_terminals`, they and the daemon end first, unless
-    /// another app uses it.
+    /// Saves the layout of every window and quits. With `end_terminals`, they and the daemon end
+    /// first, unless another app uses it.
     pub(super) fn leave(&mut self, end_terminals: bool, cx: &mut Context<Self>) {
-        self.shared.update(cx, |shared, _| shared.leaving = true);
         self.win.workspace_close = None;
         self.win.workspace_close_check = None;
         self.autosave_layout(cx);
-        self.save_before_quit(cx);
+        self.save_waiting(cx);
+        // From here on terminals end and windows go, and none of that may reach the file. The
+        // saver stays, for the write's last try when the app quits.
+        self.shared.update(cx, |shared, _| shared.leaving = true);
+        if let Some(saver) = self.ui_state_saver.as_deref() {
+            saver.hurry();
+        }
         if !end_terminals {
             cx.quit();
             return;
         }
-        // The terminals end from here on, and the saved layout must keep their tabs.
-        self.ui_state_saver = None;
         // Bounded: a daemon that does not answer holds the quit for a moment only.
         let ended = self.shared.read(cx).daemon.end_everything();
         cx.spawn(async move |_, cx| {

@@ -78,6 +78,8 @@ pub(super) enum WindowEffect {
         /// `false` for a failed attempt of a connection that was never the active one.
         reset: bool,
     },
+    /// The terminals are about to be dropped: take the layout of every window first.
+    KeepLayout,
     /// The terminals a window held are of a daemon that is gone.
     DropTree,
     /// The saved layout and the live terminals become the tree.
@@ -169,9 +171,9 @@ impl WindowEffect {
             // The first window drops its own while it rebuilds.
             Self::DropTree => Audience::AllButFirst,
             // Handled once: the first window places what other windows do not hold.
-            // shortcut: it alone rebuilds from the saved layout, autosaves and opens saved
-            // tabs; step 4c does that for every window.
-            Self::Connected(_)
+            // It rebuilds from the saved layout for every window.
+            Self::KeepLayout
+            | Self::Connected(_)
             | Self::ListedPanes { .. }
             | Self::Autosave
             | Self::SpawnNextRecall
@@ -230,7 +232,8 @@ impl WindowEffect {
             Self::TimelineChanged => Self::TimelineChanged,
             Self::HookRows => Self::HookRows,
             Self::Redraw => Self::Redraw,
-            Self::Connected(_)
+            Self::KeepLayout
+            | Self::Connected(_)
             | Self::ListedPanes { .. }
             | Self::OpenSpawned(_)
             | Self::ReplaceGone(_)
@@ -317,6 +320,7 @@ impl WorkspaceView {
                     self.find_disconnected(cx);
                 }
             }
+            WindowEffect::KeepLayout => self.keep_layout(cx),
             WindowEffect::DropTree => self.drop_tree(window, cx),
             WindowEffect::Connected(connection) => self.show_connection(*connection, window, cx),
             WindowEffect::ListedPanes { panes, live } => {
@@ -482,7 +486,7 @@ impl WorkspaceView {
             self.sync_focus(window, cx);
         }
         // No workspace at all: `sync_existing_panes` asked for the first terminal.
-        let mut auto_spawn = none_live && self.tree(cx).projects().is_empty();
+        let mut auto_spawn = none_live && self.no_workspaces(cx);
         // Saved tabs come back, and then no other terminal is needed.
         self.resume_recall(cx);
         if (changed || none_live)

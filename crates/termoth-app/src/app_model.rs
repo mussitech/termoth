@@ -144,6 +144,9 @@ pub enum ModelEvent {
     Show { window: WindowKey, pane: PaneId },
     /// A terminal went from one window to another.
     PaneMoved,
+    /// Saved tabs of the window `window` are ready to be shown; `listed` once a list of
+    /// terminals has shown them all alive.
+    Recalls { window: WindowKey, listed: bool },
 }
 
 pub struct AppModel {
@@ -291,6 +294,10 @@ impl AppModel {
             // model, and a daemon that runs in this process must be ended.
             self.connected = None;
         }
+    }
+
+    pub(crate) fn forget_left_windows(&mut self) {
+        self.windows.forget_left();
     }
 
     pub(crate) fn window_activated(&mut self, key: WindowKey) {

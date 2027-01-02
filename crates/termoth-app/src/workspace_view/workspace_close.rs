@@ -123,9 +123,11 @@ impl WorkspaceView {
     /// The terminals of a workspace.
     fn terminals_of(&self, project_id: ProjectId, cx: &App) -> Vec<Terminal> {
         let mut panes: Vec<Terminal> = self
-            .tree(cx)
+            .app
+            .model
+            .read(cx)
+            .windows()
             .projects()
-            .iter()
             .filter(|project| project.id == project_id)
             .flat_map(|project| project.tabs.iter())
             .flat_map(|tab| tab.root.pane_ids())
@@ -156,9 +158,11 @@ impl WorkspaceView {
             CloseTarget::Workspace(project) => self.terminals_of(project, cx),
             CloseTarget::Quit => {
                 let mut all: Vec<Terminal> = self
-                    .tree(cx)
+                    .app
+                    .model
+                    .read(cx)
+                    .windows()
                     .projects()
-                    .iter()
                     .flat_map(|project| self.terminals_of(project.id, cx))
                     .collect();
                 let known: BTreeSet<PaneId> = all.iter().map(|&(pane, _)| pane).collect();
@@ -448,9 +452,11 @@ impl WorkspaceView {
 
     /// The workspace of a terminal, as a person knows it.
     fn workspace_name_of(&self, pane: PaneId, cx: &App) -> Option<SharedString> {
-        self.tree(cx)
+        self.app
+            .model
+            .read(cx)
+            .windows()
             .projects()
-            .iter()
             .find(|project| {
                 self.terminals_of(project.id, cx)
                     .iter()

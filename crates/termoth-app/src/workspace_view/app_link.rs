@@ -81,6 +81,14 @@ impl WorkspaceView {
                 }
             }
             ModelEvent::PaneMoved => self.release_moved_canvases(window, cx),
+            ModelEvent::Recalls {
+                window: home,
+                listed,
+            } => {
+                if *home == self.win.key {
+                    self.show_own_recalls(*listed, window, cx);
+                }
+            }
             ModelEvent::Asks { from, before } => self.follow_asks(*from, before, cx),
             ModelEvent::ConnectionReset { from } => self.follow_connection_reset(*from, window, cx),
             ModelEvent::Monitor => {
@@ -128,13 +136,14 @@ impl WorkspaceView {
     /// [`Self::add_workspace`] with no tab yet.
     pub(super) fn add_empty_workspace(
         &mut self,
+        key: WindowKey,
         name: &str,
         root: PathBuf,
         cx: &mut App,
     ) -> Option<ProjectId> {
         loop {
             let project = self.alloc_project_id();
-            match self.edit_tree(cx, |tree| {
+            match self.edit_tree_of(key, cx, |tree| {
                 tree.add_empty_project(project, name, root.clone())
             }) {
                 Ok(()) => return Some(project),

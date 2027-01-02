@@ -104,7 +104,6 @@ impl WorkspaceView {
         self.release_agent_composer_target();
         self.win.keyless_pane = None;
         self.win.resumed_behind = None;
-        self.win.resume.standing_in.clear();
         self.win.section_motion.clear();
         self.win.hovered_sidebar_project = None;
         self.win.hovered_sidebar_tab = None;

@@ -67,6 +67,7 @@ impl SharedState {
                 // Before the rest, as another daemon may give the same ids to other terminals.
                 if existing_panes.is_empty() || !same_daemon(self.layout_daemon, daemon, restarted)
                 {
+                    effects.push(WindowEffect::KeepLayout);
                     effects.push(WindowEffect::DropTree);
                 }
                 effects.push(WindowEffect::Connected(Box::new(Connection {
