@@ -3,7 +3,7 @@
 use gpui::{ClipboardItem, Context, Modifiers, Window};
 use termoth_protocol::{MAX_PANE_TEXT_BYTES, PaneId};
 
-use crate::chrome::footer::NOTICE_SEPARATOR;
+use crate::chrome::footer::NoticeKind;
 use crate::state_persist::Choice;
 
 use super::{
@@ -91,8 +91,9 @@ impl WorkspaceView {
             let pane = self
                 .pane_display_title(pane_id)
                 .replace('"', "'")
-                .replace(NOTICE_SEPARATOR, " - ");
-            self.notices.clipboard = Some(format!("Copied {size} to clipboard from \"{pane}\""));
+                .replace('\u{b7}', "-");
+            let said = format!("Copied {size} to clipboard from \"{pane}\"");
+            self.notices.clipboard = Some((NoticeKind::Information, said));
             cx.notify();
         }
     }
@@ -115,10 +116,11 @@ impl WorkspaceView {
             Ok(Some((text, truncated))) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.notices.clipboard = truncated.then(|| {
-                    format!(
+                    let said = format!(
                         "Copied the newest {}. Older lines were left out.",
                         size_text(MAX_PANE_TEXT_BYTES)
-                    )
+                    );
+                    (NoticeKind::Error, said)
                 });
                 cx.notify();
             }

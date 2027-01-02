@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use termoth_monitor::{format_bytes_compact, format_cpu_compact};
 use termoth_protocol::PaneStatus;
@@ -17,8 +17,41 @@ use crate::chrome::{
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
 
-/// Between two notices in `error_notice`.
-pub(crate) const NOTICE_SEPARATOR: &str = " \u{b7} ";
+/// Between two notices that a wide window shows together.
+const NOTICE_SEPARATOR: &str = " \u{b7} ";
+
+/// Errors sort first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NoticeKind {
+    /// Something was lost or failed.
+    Error,
+    Information,
+}
+
+/// Where a notice comes from, which its `\u{d7}` clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeSlot {
+    Resume,
+    Update,
+    Restart,
+    Daemon,
+    Offline,
+    Layout,
+    ResumeSlow,
+    Kept,
+    Clipboard,
+}
+
+/// One thing the footer says until its `\u{d7}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub slot: NoticeSlot,
+    pub kind: NoticeKind,
+    pub text: SharedString,
+}
+
+/// Dismisses the notices that were on screen.
+pub type DismissAction = Rc<dyn Fn(&[Notice], &mut Window, &mut App)>;
 
 /// Daemon link state rendered on the left side of the status footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +91,8 @@ pub struct FooterModel {
     pub resumed_behind: bool,
     /// A confirmation is open: no tooltip from behind shows.
     pub dialog_open: bool,
-    /// Latest daemon error, shown in place of the working directory until dismissed.
-    pub error_notice: Option<SharedString>,
-    /// `error_notice` says something that failed, not only what happened.
-    pub notice_is_error: bool,
+    /// In the order they are said, errors first.
+    pub notices: Vec<Notice>,
 }
 
 /// Responsive viewport state passed into [`render_footer`].
@@ -76,7 +107,7 @@ pub struct FooterActions {
     pub on_reconnect: UiAction,
     pub on_toggle_monitor: UiAction,
     pub on_restart_daemon: UiAction,
-    pub on_dismiss_error: UiAction,
+    pub on_dismiss_error: DismissAction,
     pub on_go_to_resumed: UiAction,
 }
 
@@ -134,7 +165,7 @@ pub fn render_footer(
     let on_reconnect = Rc::clone(&actions.on_reconnect);
     // A narrow window gives a notice the room of the terminal size, and of the connection's word
     // while connected: what happened must be readable. Any other word says that keys are dropped.
-    let noticed = compact_chrome && model.error_notice.is_some();
+    let noticed = compact_chrome && !model.notices.is_empty();
     // No room for all of the daemon notice, the resumed tab and an error: its words give way.
     let crowded = noticed && model.daemon_restart_offered && model.resumed_behind;
 
@@ -240,13 +271,18 @@ pub fn render_footer(
         );
     }
 
-    if let Some(error) = model.error_notice.as_ref() {
-        // A narrow window shows the first notice, errors coming before information, rather than a
-        // cut second one. The tooltip holds them all.
-        let shown = match error.split_once(NOTICE_SEPARATOR) {
-            Some((first, _)) if compact_chrome => SharedString::from(first.to_owned()),
-            _ => error.clone(),
+    if let Some(first) = model.notices.first() {
+        // A narrow window shows one whole notice and counts the rest, so that the `\u{d7}` never
+        // clears what was not shown. The tooltip holds them all.
+        let on_screen = if compact_chrome {
+            1
+        } else {
+            model.notices.len()
         };
+        let (shown, waiting) = model.notices.split_at(on_screen);
+        let said: Vec<&str> = shown.iter().map(|notice| notice.text.as_ref()).collect();
+        let said = SharedString::from(said.join(NOTICE_SEPARATOR));
+        let shown = shown.to_vec();
         let on_dismiss = Rc::clone(&actions.on_dismiss_error);
         let hover_fg = theme.colors.papel;
         let mut segment = div()
@@ -257,12 +293,16 @@ pub fn render_footer(
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .text_color(if model.notice_is_error {
-                theme.colors.erro
-            } else {
-                theme.colors.papel
+            .text_color(match first.kind {
+                NoticeKind::Error => theme.colors.erro,
+                NoticeKind::Information => theme.colors.papel,
             })
-            .child(div().min_w(px(0.0)).truncate().child(shown))
+            .child(div().min_w(px(0.0)).truncate().child(said))
+            .children((!waiting.is_empty()).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .child(SharedString::from(format!("+{}", waiting.len())))
+            }))
             .child(
                 // Only this dismisses: a click on a cut error must not lose it.
                 div()
@@ -273,13 +313,14 @@ pub fn render_footer(
                     .hover(move |s| s.text_color(hover_fg))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        on_dismiss(window, cx);
+                        on_dismiss(&shown, window, cx);
                     })
                     .child("×"),
             );
         if !model.dialog_open {
             let height = theme.geometry.footer_height;
-            segment = segment.tooltip(text_tooltip_above(theme, vec![error.clone()], height));
+            let all = model.notices.iter().map(|notice| notice.text.clone());
+            segment = segment.tooltip(text_tooltip_above(theme, all.collect(), height));
         }
         left = left.child(sep()).child(segment);
     } else if !compact_chrome && !model.cwd_display.is_empty() {
@@ -299,7 +340,7 @@ pub fn render_footer(
     let git = model
         .git
         .as_ref()
-        .filter(|_| !compact_chrome || model.error_notice.is_none());
+        .filter(|_| !compact_chrome || model.notices.is_empty());
     if let Some(git) = git {
         left = left.child(sep());
         let mut git_seg = div()

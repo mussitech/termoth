@@ -12,6 +12,7 @@ mod held_keys;
 mod local_files;
 mod mthop_notice;
 mod new_terminals;
+mod notices;
 mod paste;
 mod path_drop;
 mod quota;
@@ -67,6 +68,7 @@ use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
+use self::notices::{DaemonNotice, FooterNotices};
 use self::notifications::Notifications;
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
@@ -448,98 +450,6 @@ impl fmt::Debug for LiveDragState {
             .field("kind", &self.kind)
             .field("mutated", &self.mutated)
             .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DaemonNotice {
-    text: String,
-    important: bool,
-}
-
-/// What the footer says until its `×`. Each kind has its own slot, so that none replaces another.
-#[derive(Default)]
-struct FooterNotices {
-    /// What a resume answered.
-    resume: Option<String>,
-    /// Why the layout is not being saved.
-    layout: Option<&'static str>,
-    /// The reason closed with the `×`, not said again while it lasts.
-    layout_closed: Option<&'static str>,
-    /// Where an earlier layout went when saving went on.
-    kept: Option<String>,
-    /// A resume is taking long; not true once it is answered.
-    resume_slow: bool,
-    /// Why a restart to update did not happen.
-    update: Option<String>,
-    /// A restart that failed.
-    restart: Option<DaemonNotice>,
-    /// Latest other daemon error; one slot, so repeats never pile up.
-    daemon: Option<DaemonNotice>,
-    /// An action was refused for lack of a daemon; not true once one answers.
-    offline: bool,
-    /// What happened to the clipboard; not an error.
-    clipboard: Option<String>,
-}
-
-impl FooterNotices {
-    /// The `×`.
-    fn dismiss(&mut self) {
-        *self = Self {
-            layout_closed: self.layout.or(self.layout_closed),
-            ..Self::default()
-        };
-    }
-
-    /// Takes why the layout is not being saved; `true` when what is said changed.
-    fn layout_held(&mut self, held: Option<&'static str>) -> bool {
-        self.layout_closed = self.layout_closed.filter(|closed| held == Some(*closed));
-        let said = held.filter(|_| self.layout_closed.is_none());
-        std::mem::replace(&mut self.layout, said) != said
-    }
-
-    /// A failed restart and a later error are both said.
-    fn daemon_failed(&mut self, notice: DaemonNotice) {
-        if notice.important {
-            self.restart = Some(notice);
-        } else {
-            self.daemon = Some(notice);
-        }
-    }
-
-    /// Errors stay across a lost connection.
-    fn connected(&mut self) {
-        self.offline = false;
-    }
-
-    /// Only the failure of the restart being retried goes.
-    fn retry_restart(&mut self) {
-        self.restart = None;
-    }
-
-    fn has_error(&self) -> bool {
-        self.resume.is_some()
-            || self.resume_slow
-            || self.update.is_some()
-            || self.restart.is_some()
-            || self.daemon.is_some()
-            || self.offline
-    }
-
-    fn text(&self) -> Option<String> {
-        let said = [
-            self.layout,
-            self.kept.as_deref(),
-            self.resume.as_deref(),
-            self.resume_slow.then_some(STILL_RESUMING),
-            self.update.as_deref(),
-            self.restart.as_ref().map(|notice| notice.text.as_str()),
-            self.daemon.as_ref().map(|notice| notice.text.as_str()),
-            self.offline.then_some(NOT_CONNECTED_NOTICE),
-            self.clipboard.as_deref(),
-        ];
-        let said: Vec<&str> = said.into_iter().flatten().collect();
-        (!said.is_empty()).then(|| said.join(" · "))
     }
 }
 
@@ -7820,8 +7730,7 @@ impl WorkspaceView {
                 || self.update.dialog_open()
                 || self.workspace_close.is_some()
                 || self.quota.sheet_open(),
-            error_notice: self.notices.text().map(SharedString::from),
-            notice_is_error: self.notices.has_error(),
+            notices: self.notices.list(),
         }
     }
 
@@ -9178,9 +9087,9 @@ impl Render for WorkspaceView {
             },
             on_dismiss_error: {
                 let view = view.clone();
-                Rc::new(move |_, cx| {
+                Rc::new(move |shown, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.notices.dismiss();
+                        this.notices.dismiss(shown);
                         cx.notify();
                     });
                 })
@@ -10472,25 +10381,6 @@ mod tests {
         let held = Selection::held(&tree).ok_or("no selection")?;
         assert_eq!(held.restore(&mut tree), None);
         Ok(())
-    }
-
-    #[test]
-    fn footer_errors_stay_until_dismissed_while_the_missing_daemon_does_not() {
-        let failed = |text: &str| super::DaemonNotice {
-            text: text.to_owned(),
-            important: false,
-        };
-        let mut notices = super::FooterNotices {
-            resume: Some("refused".to_owned()),
-            offline: true,
-            ..super::FooterNotices::default()
-        };
-        notices.daemon_failed(failed("spawn failed"));
-        notices.connected();
-        assert_eq!(notices.text().as_deref(), Some("refused · spawn failed"));
-        // A later error takes the daemon's slot, never the resume's.
-        notices.daemon_failed(failed("split failed"));
-        assert_eq!(notices.text().as_deref(), Some("refused · split failed"));
     }
 
     #[test]
