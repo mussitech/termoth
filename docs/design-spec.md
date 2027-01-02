@@ -283,6 +283,7 @@ The `26px` status footer hosts a right-aligned `tabular-nums` CPU/RAM telemetry 
 - **Workspace sections:** Reorderable across sidebar positions with clamped index bounds (`reorder_project`); closing a workspace collects and terminates all panes across its tabs (`close_project`).
 - **Tabs (intra- and cross-workspace):** Tabs drag within a workspace or across workspace sections (`reorder_tab`). Moving the final tab out of a source workspace keeps the customized workspace section alive; moving the active tab shifts workspace focus to the destination workspace and tab.
 - **Pinned-first invariant:** Pinned tabs remain strictly contiguous at indices `0..pinned_count` within their workspace (`toggle_pin_tab`). Pinning moves a tab to the end of the pinned range; unpinning moves it to the start of the unpinned range; drag drops clamp pinned tabs to `0..=pinned_count` and unpinned tabs to `pinned_count..=len`.
+- **Narrow pane headers:** as a split pane narrows, its header loses split down, split right, zoom and the drag grip, in that order, so that nothing overlaps; the close button always stays, and all of them are in the pane menu.
 - **Split panes:** Dragging one split pane header onto another atomically swaps leaf positions (`swap_panes`), clearing zoom if an affected pane was zoomed. Creating or closing splits clears stale zoom state automatically.
 
 ## 13. Brand Icon & Cross-Platform OS Identity
@@ -382,7 +383,7 @@ When the daemon is gone (Termoth opened again, the daemon crashed or was restart
 A terminal that was running an mthop session also offers to bring it back. It is a state of the pane header of §2, with the same height, padding, glyph size and type, never a floating layer. A lone pane shows the header only while it has something to offer, without the split controls.
 
 - Content: tool glyph, "`name` was running here", `Resume`, and `×` to stop offering. With two or more to bring back, the first also has `Resume all`, which starts them one after another.
-- In a narrow header these give way, in order: the split controls, "was running here", `Resume all`, then the end of the name. `Resume` and `×` always stay, and so does the start of the name (`48px`): a refusal, an error or "used since" gives way before it. The tooltip has the whole line.
+- In a narrow header these give way, in order: the split controls, "was running here", `Resume all`, then the end of the name. `Resume` and `×` always stay, and so does the start of the name (`48px`): a refusal, an error or "used since" gives way before it. In a split too narrow for that beside the close button, the `×` of the offer goes, then the name. The tooltip has the whole line.
 - A session whose tool is another, or last used over 10 minutes after it was last seen here, reads "`name`: used since". So does one whose saved tool or last use is not known, or whose tool mthop does not say. It has `Resume`, and `Resume all` leaves it out.
 - The header comes with its tab when the sessions are already known. The resumed session keeps the terminal's size: the agent header takes the offer's place.
 - No session starts without a click. The same actions are in the command palette.

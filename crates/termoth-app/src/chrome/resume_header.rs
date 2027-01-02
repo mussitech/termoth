@@ -40,19 +40,60 @@ pub struct ResumeHeader {
 
 /// Logical pixels one character of the header's `12px` label takes, rounded up.
 const CHAR_WIDTH: f32 = 6.6;
-/// Padding, tool glyph, its gap, and the `×` button with its gap.
-const ALWAYS_SHOWN_WIDTH: f32 = 16.0 + 18.0 + 6.0 + 29.0;
+/// Padding, tool glyph and its gap.
+const ALWAYS_SHOWN_WIDTH: f32 = 16.0 + 18.0 + 6.0;
 pub(crate) const GRIP_WIDTH: f32 = 16.0;
-pub(crate) const SPLIT_CONTROLS_WIDTH: f32 = 103.0;
+/// One split or zoom button and the gap before it.
+const CONTROL_WIDTH: f32 = 25.0;
+/// The close button and the gap before the buttons.
+pub(crate) const CLOSE_WIDTH: f32 = 28.0;
+/// The `×` that stops the offer, and its gap.
+const DISMISS_WIDTH: f32 = 29.0;
 /// Under this a name says nothing. The detail gives way before it.
 const MIN_NAME_WIDTH: f32 = 48.0;
 
+/// What a header of a split pane shows besides its close button, which always stays. As the
+/// pane narrows they give way in order: split down, split right, zoom, the grip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaneControls {
+    pub grip: bool,
+    pub zoom: bool,
+    pub split_right: bool,
+    pub split_down: bool,
+}
+
+impl PaneControls {
+    /// For the width `spare` once the text and the close button have their room.
+    #[must_use]
+    pub fn fit(spare: f32) -> Self {
+        let grip = spare >= GRIP_WIDTH;
+        let buttons = |count: f32| spare >= GRIP_WIDTH + count * CONTROL_WIDTH;
+        Self {
+            grip,
+            zoom: buttons(1.0),
+            split_right: buttons(2.0),
+            split_down: buttons(3.0),
+        }
+    }
+
+    /// What they take of the header.
+    #[must_use]
+    pub fn width(self) -> f32 {
+        let buttons = [self.zoom, self.split_right, self.split_down];
+        let count = buttons.into_iter().filter(|shown| *shown).count() as f32;
+        count * CONTROL_WIDTH + if self.grip { GRIP_WIDTH } else { 0.0 }
+    }
+}
+
 /// What a [`ResumeHeader`] shows in the width it has. The tooltip always has the whole line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResumeFit {
-    pub split_controls: bool,
+    pub controls: PaneControls,
     detail: bool,
     resume_all: bool,
+    dismiss: bool,
+    /// The least width of the name.
+    name_min: f32,
 }
 
 fn text_width(text: &str) -> f32 {
@@ -74,14 +115,18 @@ impl ResumeHeader {
     }
 
     /// What fits in a header `width` wide. What gives way, in order: the split controls, a detail
-    /// that only words the offer, `Resume all` (also in the palette), and the end of the name.
+    /// that only words the offer, `Resume all` (also in the palette), the end of the name, and,
+    /// in a split too narrow even for that, the `×` of the offer and then the name.
     /// `lone` is a terminal without split controls.
     #[must_use]
     pub fn fit(&self, width: f32, lone: bool) -> ResumeFit {
-        let room = width
+        let base = width
             - ALWAYS_SHOWN_WIDTH
-            - if lone { 0.0 } else { GRIP_WIDTH }
+            - DISMISS_WIDTH
+            - if lone { 0.0 } else { CLOSE_WIDTH }
             - self.resume_label().map_or(0.0, button_width);
+        let grip = !lone && base - GRIP_WIDTH >= MIN_NAME_WIDTH;
+        let room = base - if grip { GRIP_WIDTH } else { 0.0 };
         let name = text_width(&self.name);
         let detail = text_width(&self.detail) + 6.0;
         let all = if self.resume_all {
@@ -91,11 +136,21 @@ impl ResumeHeader {
         };
         let whole = name + detail + all;
         let show_detail = self.detail_matters || room >= whole;
+        let controls = if grip {
+            PaneControls::fit(room - whole + GRIP_WIDTH)
+        } else {
+            PaneControls::default()
+        };
+        // The close button of a split stays, so the offer's own gives way to it.
+        let dismiss = lone || base >= 0.0;
+        let name_room = room + if dismiss { 0.0 } else { DISMISS_WIDTH };
         ResumeFit {
-            split_controls: room >= whole + SPLIT_CONTROLS_WIDTH,
+            controls,
             detail: show_detail,
             resume_all: self.resume_all
                 && room >= name + all + if show_detail { detail } else { 0.0 },
+            dismiss,
+            name_min: name.min(MIN_NAME_WIDTH).min(name_room.max(0.0)),
         }
     }
 }
@@ -168,6 +223,7 @@ pub fn render_resume_items(
         .flex_1()
         .min_w(px(0.0))
         .h(px(20.0))
+        .overflow_hidden()
         .flex()
         .flex_row()
         .items_center()
@@ -191,7 +247,7 @@ pub fn render_resume_items(
                 .child(
                     // Down to its least width, the name gives way before a detail beside it.
                     div()
-                        .min_w(px(text_width(&header.name).min(MIN_NAME_WIDTH)))
+                        .min_w(px(fit.name_min))
                         .flex_shrink(100.0)
                         .truncate()
                         .child(header.name.clone()),
@@ -228,13 +284,15 @@ pub fn render_resume_items(
             Some(&actions.on_resume_all),
         ));
     }
-    row.child(button(
-        theme,
-        format!("resume-dismiss-{id}"),
-        "×",
-        "Stop offering this session",
-        pane_id,
-        Some(&actions.on_dismiss),
-    ))
+    row.children(fit.dismiss.then(|| {
+        button(
+            theme,
+            format!("resume-dismiss-{id}"),
+            "×",
+            "Stop offering this session",
+            pane_id,
+            Some(&actions.on_dismiss),
+        )
+    }))
     .into_any_element()
 }

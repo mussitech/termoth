@@ -13,7 +13,7 @@ use termoth_theme::CursorState;
 use termoth_ui::{SessionBadgeKind, TermothTheme};
 
 use crate::agent_panes::AgentState;
-use crate::chrome::resume_header::{GRIP_WIDTH, SPLIT_CONTROLS_WIDTH};
+use crate::chrome::resume_header::{CLOSE_WIDTH, PaneControls};
 use crate::chrome::sidebar::waiting_chip;
 use crate::chrome::{UiCallback, mono_metric_font, text_tooltip, ui_label_font};
 use crate::workspace_view::unix_now_ms;
@@ -125,8 +125,7 @@ const WIDEST_SHORT_STATE: f32 = 8.0 * SMALL_CHAR_WIDTH + 12.0 + GAP;
 /// What an [`AgentHeader`] shows in the width it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentFit {
-    pub split_controls: bool,
-    pub grip: bool,
+    pub controls: PaneControls,
     tool: bool,
     clock: bool,
     wording: Wording,
@@ -149,16 +148,14 @@ impl AgentHeader {
     #[must_use]
     pub fn fit(&self, width: f32, lone: bool) -> AgentFit {
         let room = width - ALWAYS_SHOWN_WIDTH;
-        let split_controls = !lone
-            && room - GRIP_WIDTH >= MIN_NAME_WIDTH + WIDEST_SHORT_STATE + SPLIT_CONTROLS_WIDTH;
-        let grip = !lone && room - GRIP_WIDTH >= MIN_NAME_WIDTH + WIDEST_SHORT_STATE;
-        let room = room
-            - if grip { GRIP_WIDTH } else { 0.0 }
-            - if split_controls {
-                SPLIT_CONTROLS_WIDTH
-            } else {
-                0.0
-            };
+        let (controls, taken) = if lone {
+            (PaneControls::default(), 0.0)
+        } else {
+            let spare = room - MIN_NAME_WIDTH - WIDEST_SHORT_STATE - CLOSE_WIDTH;
+            let controls = PaneControls::fit(spare);
+            (controls, CLOSE_WIDTH + controls.width())
+        };
+        let room = room - taken;
         let wording = [Wording::Full, Wording::Short]
             .into_iter()
             .find(|&wording| room >= MIN_NAME_WIDTH + self.state_width(wording))
@@ -171,8 +168,7 @@ impl AgentHeader {
         let clock = self.clock.is_some() && room >= used;
         let tool = room >= used + self.kind.label().len() as f32 * SMALL_CHAR_WIDTH + GAP;
         AgentFit {
-            split_controls,
-            grip,
+            controls,
             tool,
             clock,
             wording,
@@ -213,6 +209,7 @@ pub fn render_agent_items(
         .flex_1()
         .min_w(px(0.0))
         .h(px(20.0))
+        .overflow_hidden()
         .flex()
         .flex_row()
         .items_center()
