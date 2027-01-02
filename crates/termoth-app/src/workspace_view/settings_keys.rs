@@ -48,7 +48,11 @@ impl WorkspaceView {
             return true;
         }
         if key == "escape" {
-            if self.win.settings.query.is_empty() {
+            if self.win.settings.open_list.is_some() {
+                self.show_list(None, cx);
+                // Held, it must not go on to leave Settings.
+                self.take_press(key, cx);
+            } else if self.win.settings.query.is_empty() {
                 self.leave_settings(window, cx);
             } else {
                 self.win.settings.clear_search();
@@ -74,6 +78,8 @@ impl WorkspaceView {
             || is_palette_shortcut(&mods, key)
             || (key == "tab" && mods.control && !mods.platform && !mods.alt)
         {
+            // A list floats above everything, so it must not stay under what opens.
+            self.show_list(None, cx);
             return false;
         }
         if primary && key.eq_ignore_ascii_case("f") {
@@ -203,6 +209,7 @@ impl WorkspaceView {
         };
         self.win.settings.focus = next.map(|&(_, id)| id);
         self.win.settings.option_cursor = None;
+        self.win.settings.open_list = None;
         // The page starts with its title.
         let item = next.map_or(0, |&(index, _)| index + 1);
         self.win.settings.scroll.scroll_to_item(item);
@@ -242,11 +249,21 @@ impl WorkspaceView {
             (SettingKind::Stepper, "left" | "down" | "-") => self.run_optional(step(0), cx),
             (SettingKind::Stepper, "right" | "up" | "+" | "=") => self.run_optional(step(2), cx),
             (SettingKind::Stepper, "0") => self.run_optional(state.reset.clone(), cx),
-            (SettingKind::Select, "up" | "down" | "home" | "end") => {
-                self.step_list(&state, key, cx);
+            (SettingKind::Select, "up" | "down" | "home" | "end" | "enter" | "space")
+                if self.win.settings.open_list != Some(id) =>
+            {
+                self.show_list(Some(id), cx);
             }
-            (SettingKind::Select, "enter") if id == SettingId::Font => {
-                self.apply_highlighted_font(cx);
+            (SettingKind::Select, "up" | "down" | "home" | "end") => {
+                self.step_list(id, &state, key, cx);
+            }
+            (SettingKind::Select, "enter" | "space") => {
+                if id == SettingId::Font {
+                    self.apply_highlighted_font(cx);
+                } else if let Some(at) = self.win.settings.option_cursor {
+                    self.run_optional(step(at), cx);
+                }
+                self.show_list(None, cx);
             }
             _ => return false,
         }
@@ -259,24 +276,28 @@ impl WorkspaceView {
         }
     }
 
-    fn step_list(&mut self, state: &RowState, key: &str, cx: &mut Context<Self>) {
+    /// Moves in an open list. A font is tried on the way; anything else waits for `Enter`.
+    fn step_list(&mut self, id: SettingId, state: &RowState, key: &str, cx: &mut Context<Self>) {
         // Without the list an arrow would only drop the saved choice.
         if state.loading.is_some() || state.options.len() < 2 {
             return;
         }
-        let next = next_option(key, state.selected, state.options.len());
-        if state.selected == Some(next) {
-            return;
-        }
+        let at = match id {
+            SettingId::Font => state.selected,
+            _ => self.win.settings.option_cursor.or(state.selected),
+        };
+        let next = next_option(key, at, state.options.len());
         if let Some(list) = &state.list_scroll {
             list.scroll_to_item(next);
         }
         match state.options.get(next).and_then(|o| o.command.clone()) {
             // A font is loaded and saved once the keys rest.
             Some(SettingsCommand::Font(FontCommand::Pick(family))) => {
-                self.highlight_font(family, cx);
+                if state.selected != Some(next) {
+                    self.highlight_font(family, cx);
+                }
             }
-            command => self.run_optional(command, cx),
+            _ => self.win.settings.option_cursor = Some(next),
         }
     }
 }

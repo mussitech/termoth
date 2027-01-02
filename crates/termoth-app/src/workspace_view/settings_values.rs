@@ -25,9 +25,6 @@ use crate::state_persist::{Choice, default_ui_state_path};
 use crate::system::Permission;
 use crate::terminal_font::{FontCommand, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE};
 
-/// How many lines a list shows at most.
-const LIST_ROWS: usize = 5;
-
 const UNSAVED: &str = "Could not save. Holds in this window; trying again.";
 const NOWHERE: &str = "No folder to save to. Lasts until you quit.";
 const OLD_DAEMON: &str = "Needs a restart of the daemon, which closes every terminal.";
@@ -117,6 +114,17 @@ impl WorkspaceView {
         }
     }
 
+    /// A state that depends on the daemon being there.
+    fn status(&self, value: &'static str) -> RowState {
+        RowState {
+            healthy: Some(matches!(
+                self.shared.daemon_state,
+                DaemonConnectionState::Connected
+            )),
+            ..only(value)
+        }
+    }
+
     /// The row of `setting`. `Reset` is offered while what it shows is not the default.
     pub(super) fn setting_state(&self, setting: &Setting, cx: &App) -> RowState {
         let mut state = match setting.id {
@@ -132,14 +140,14 @@ impl WorkspaceView {
                     .map(SharedString::from),
                 ..on_off(self.update_checks_enabled(cx), SettingsCommand::Updates)
             },
-            SettingId::DaemonConnection => only(match self.shared.daemon_state {
+            SettingId::DaemonConnection => self.status(match self.shared.daemon_state {
                 DaemonConnectionState::Connected if self.shared.daemon_embedded => "Embedded",
                 DaemonConnectionState::Connected => "Connected",
                 DaemonConnectionState::Connecting => "Connecting",
                 DaemonConnectionState::Reconnecting => "Reconnecting",
                 DaemonConnectionState::Disconnected => "Disconnected",
             }),
-            SettingId::ShellIntegration | SettingId::AgentEnv => only(
+            SettingId::ShellIntegration | SettingId::AgentEnv => self.status(
                 if matches!(self.shared.daemon_state, DaemonConnectionState::Connected) {
                     "Active"
                 } else {
@@ -303,7 +311,7 @@ impl WorkspaceView {
                 .map(|at| at + 1),
         };
         RowState {
-            list_rows: options.len().min(LIST_ROWS),
+            highlighted: self.win.settings.option_cursor,
             list_scroll: Some(rows.scroll.clone()),
             warning: missing.map(|path| {
                 format!(
@@ -345,8 +353,6 @@ impl WorkspaceView {
                 format!("{missing} is not installed. Using {MONO_FONT_FAMILY}.").into()
             }),
             problem: self.unsaved(Choice::FontFamily),
-            // The list keeps this height while it loads, so that nothing moves.
-            list_rows: LIST_ROWS,
             list_scroll: Some(font.scroll.clone()),
             ..RowState::default()
         }

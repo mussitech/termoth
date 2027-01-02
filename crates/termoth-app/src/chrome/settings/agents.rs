@@ -7,9 +7,9 @@ use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
-use termoth_ui::{TermothTheme, mono_font, ui_font};
+use termoth_ui::{TermothTheme, mono_font};
 
-use super::row::card;
+use super::row::{card, card_title};
 use super::{SettingsActions, SettingsScreenModel};
 use crate::chrome::hook_inspector::HOOK_INSPECTOR_KEY;
 use crate::chrome::{
@@ -112,8 +112,8 @@ fn setup_card(theme: &TermothTheme, model: &SettingsScreenModel, actions: &Setti
     let (metric_font, _, _) = mono_metric_font(theme);
     let on_copy = Rc::clone(&actions.on_copy_hook_command);
     card(theme)
-        .p(px(12.0))
-        .gap(px(8.0))
+        .p(px(16.0))
+        .gap(px(12.0))
         .child(
             div()
                 .flex()
@@ -150,11 +150,11 @@ fn setup_card(theme: &TermothTheme, model: &SettingsScreenModel, actions: &Setti
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(28.0))
-                        .px(px(8.0))
+                        .h(px(32.0))
+                        .px(px(10.0))
                         .flex()
                         .items_center()
-                        .rounded(px(6.0))
+                        .rounded(px(8.0))
                         .bg(theme.colors.noite)
                         .border_1()
                         .border_color(chrome_hairline(theme))
@@ -181,7 +181,7 @@ fn stream_button(theme: &TermothTheme, id: &'static str) -> Stateful<Div> {
     let hover_fg = theme.colors.papel;
     div()
         .id(id)
-        .h(px(22.0))
+        .h(px(26.0))
         .px(px(8.0))
         .flex_shrink_0()
         .flex()
@@ -207,11 +207,6 @@ fn stream_header(
     model: &SettingsScreenModel,
     actions: &SettingsActions,
 ) -> Div {
-    let (_, cap_size, cap_lh) = caption_font(theme);
-    let cap_tabular_font = ui_font(
-        TermothTheme::resolve_font_weight(theme.source.typography.caption.weight),
-        true,
-    );
     let on_refresh = Rc::clone(&actions.on_refresh_hooks);
     let on_open_inspector = Rc::clone(&actions.on_open_inspector);
     div()
@@ -224,17 +219,10 @@ fn stream_header(
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .child(
-            div()
-                .font(cap_tabular_font)
-                .text_size(cap_size)
-                .line_height(cap_lh)
-                .text_color(theme.colors.apagado)
-                .child(SharedString::from(format!(
-                    "RECENT HOOK EVENTS ({})",
-                    model.hook_events.len()
-                ))),
-        )
+        .child(card_title(
+            theme,
+            format!("Recent hook events ({})", model.hook_events.len()),
+        ))
         .child(
             div()
                 .flex()
@@ -348,13 +336,9 @@ fn event_row(theme: &TermothTheme, ev: &SettingsHookEventItem) -> Stateful<Div> 
             ev.hook_event_id
         )))
         .w_full()
-        .px(px(10.0))
-        .py(px(7.0))
+        .px(px(16.0))
+        .py(px(10.0))
         .flex_shrink_0()
-        .rounded(px(7.0))
-        .bg(theme.colors.carvao)
-        .border_1()
-        .border_color(chrome_hairline(theme))
         .flex()
         .flex_col()
         .gap(px(3.0))
@@ -397,18 +381,31 @@ pub(super) fn blocks(
     model: &SettingsScreenModel,
     actions: &SettingsActions,
 ) -> Vec<AnyElement> {
-    let mut blocks = vec![
-        setup_card(theme, model, actions).into_any_element(),
-        stream_header(theme, model, actions).into_any_element(),
-    ];
-    if model.hook_events.is_empty() {
-        blocks.push(no_events(theme).into_any_element());
-    }
-    blocks.extend(
+    let events = if model.hook_events.is_empty() {
+        no_events(theme)
+    } else {
         model
             .hook_events
             .iter()
-            .map(|event| event_row(theme, event).into_any_element()),
-    );
-    blocks
+            .enumerate()
+            .fold(card(theme), |card, (index, event)| {
+                let row = event_row(theme, event);
+                card.child(if index == 0 {
+                    row
+                } else {
+                    row.border_t_1().border_color(chrome_hairline(theme))
+                })
+            })
+    };
+    vec![
+        setup_card(theme, model, actions).into_any_element(),
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(stream_header(theme, model, actions))
+            .child(events)
+            .into_any_element(),
+    ]
 }

@@ -58,6 +58,52 @@ impl SettingsSection {
         }
     }
 
+    /// The sentence under the title of the page.
+    #[must_use]
+    pub const fn sentence(self) -> &'static str {
+        match self {
+            Self::General => "How new terminals open, and how Termoth stays up to date.",
+            Self::Appearance => "How terminal text looks, and how much the app moves.",
+            Self::WindowsTabs => "What happens when you close them.",
+            Self::Terminal => "What each terminal keeps, copies and pastes.",
+            Self::Keyboard => "Every shortcut Termoth answers to.",
+            Self::Agents => "Choose what your agents do alone, and what waits for you.",
+            Self::Notifications => "When Termoth tells you that an agent is waiting.",
+            Self::Privacy => "What is kept on this computer, and what leaves it.",
+            Self::About => "Which version runs here, and what it is built upon.",
+        }
+    }
+
+    /// The symbol of its line in the menu, from the bundled Nerd Font.
+    #[must_use]
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::General => "\u{f1de}",
+            Self::Appearance => "\u{f1fc}",
+            Self::WindowsTabs => "\u{f2d2}",
+            Self::Terminal => "\u{f120}",
+            Self::Keyboard => "\u{f11c}",
+            Self::Agents => "\u{f132}",
+            Self::Notifications => "\u{f0f3}",
+            Self::Privacy => "\u{f023}",
+            Self::About => "\u{f05a}",
+        }
+    }
+
+    /// The part of the menu it is listed in.
+    #[must_use]
+    pub const fn group(self) -> &'static str {
+        match self {
+            Self::General
+            | Self::Appearance
+            | Self::WindowsTabs
+            | Self::Terminal
+            | Self::Keyboard => "Terminal",
+            Self::Agents | Self::Notifications => "Agents",
+            Self::Privacy | Self::About => "Termoth",
+        }
+    }
+
     /// The sections with something to show.
     pub fn listed() -> impl Iterator<Item = Self> {
         Self::ALL.into_iter().filter(|&section| {
@@ -115,6 +161,16 @@ pub enum SettingKind {
     ReadOnly,
 }
 
+/// Where a row sits among the cards of its page. The first row of a page always starts one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Card {
+    /// With the row above it.
+    Joined,
+    New,
+    /// A new card with a title over it.
+    Titled(&'static str),
+}
+
 #[derive(Debug)]
 pub struct Setting {
     pub id: SettingId,
@@ -126,6 +182,7 @@ pub struct Setting {
     /// Other words the search finds it by.
     pub words: &'static str,
     pub kind: SettingKind,
+    pub card: Card,
     /// What `Reset` asks for; `None` for what cannot be changed.
     pub default: Option<SettingsCommand>,
 }
@@ -160,6 +217,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The folder a new tab or workspace opens in; a split keeps its folder.",
         words: "start directory cwd home workspace focused",
         kind: SettingKind::Segmented,
+        card: Card::Joined,
         default: Some(SettingsCommand::NewTerminal(NewTerminalCommand::Folder(
             StartFolder::Focused,
         ))),
@@ -172,6 +230,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The program that terminals opened from now on run.",
         words: "bash zsh fish powershell cmd login program",
         kind: SettingKind::Select,
+        card: Card::Joined,
         default: Some(SettingsCommand::NewTerminal(NewTerminalCommand::Shell(
             ShellChoice::System,
         ))),
@@ -185,6 +244,7 @@ pub const SETTINGS: &[Setting] = &[
                    downloads nothing.",
         words: "version upgrade network release",
         kind: SettingKind::Switch,
+        card: Card::New,
         default: Some(SettingsCommand::Updates(true)),
     },
     Setting {
@@ -195,6 +255,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The background process that runs the terminals.",
         words: "status termothd connected",
         kind: SettingKind::ReadOnly,
+        card: Card::Titled("Status"),
         default: None,
     },
     Setting {
@@ -205,6 +266,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "Follows prompts, commands and the current folder (OSC\u{a0}133 and OSC\u{a0}7).",
         words: "status osc prompt folder",
         kind: SettingKind::ReadOnly,
+        card: Card::Joined,
         default: None,
     },
     Setting {
@@ -215,6 +277,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "New shells do not inherit another agent session's variables.",
         words: "status env variables",
         kind: SettingKind::ReadOnly,
+        card: Card::Joined,
         default: None,
     },
     Setting {
@@ -226,6 +289,7 @@ pub const SETTINGS: &[Setting] = &[
                    without a question.",
         words: "close quit exit confirm warn running",
         kind: SettingKind::Segmented,
+        card: Card::Joined,
         default: Some(SettingsCommand::AskBeforeClosing(
             AskBeforeClosing::WhenRunning,
         )),
@@ -238,6 +302,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The monospaced font the terminals draw with, from those installed here.",
         words: "typeface family typography monospace",
         kind: SettingKind::Select,
+        card: Card::Joined,
         default: Some(SettingsCommand::Font(FontCommand::Pick(
             SharedString::new_static(MONO_FONT_FAMILY),
         ))),
@@ -250,6 +315,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The size of terminal text, in pixels.",
         words: "font zoom bigger smaller",
         kind: SettingKind::Stepper,
+        card: Card::Joined,
         default: Some(SettingsCommand::Font(FontCommand::DefaultSize)),
     },
     Setting {
@@ -260,6 +326,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "Turns off transitions and the sidebar's glide.",
         words: "animation accessibility effects",
         kind: SettingKind::Segmented,
+        card: Card::New,
         default: Some(SettingsCommand::Attention(AttentionCommand::Motion(
             MotionChoice::System,
         ))),
@@ -272,6 +339,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "How much output each new terminal keeps in memory.",
         words: "scrollback lines buffer size memory",
         kind: SettingKind::Segmented,
+        card: Card::Joined,
         default: Some(SettingsCommand::Daemon(DaemonSettingsCommand::History(
             DEFAULT_HISTORY,
         ))),
@@ -285,6 +353,7 @@ pub const SETTINGS: &[Setting] = &[
                    run.",
         words: "multiline confirm ask enter safety",
         kind: SettingKind::Switch,
+        card: Card::New,
         default: Some(SettingsCommand::PasteWarning(PASTE_WARNING_DEFAULT)),
     },
     Setting {
@@ -295,6 +364,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "Copies text as soon as you let go of a selection.",
         words: "clipboard mouse highlight automatic",
         kind: SettingKind::Switch,
+        card: Card::Joined,
         default: Some(SettingsCommand::CopyOnSelect(COPY_ON_SELECT_DEFAULT)),
     },
     Setting {
@@ -306,6 +376,7 @@ pub const SETTINGS: &[Setting] = &[
                    read it.",
         words: "osc 52 copy paste permission allow security",
         kind: SettingKind::Switch,
+        card: Card::Joined,
         default: Some(SettingsCommand::ClipboardWrite(CLIPBOARD_WRITE_DEFAULT)),
     },
     Setting {
@@ -316,6 +387,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "What runs alone and what waits for you.",
         words: "approve permission automation auto allow risky",
         kind: SettingKind::Choices,
+        card: Card::Joined,
         default: Some(SettingsCommand::ApprovalLevel(ApprovalLevel::RiskyOnly)),
     },
     Setting {
@@ -327,6 +399,7 @@ pub const SETTINGS: &[Setting] = &[
                    approved.",
         words: "timeout permission ask hook",
         kind: SettingKind::Segmented,
+        card: Card::Joined,
         default: Some(SettingsCommand::Daemon(
             DaemonSettingsCommand::ApprovalWait(DEFAULT_APPROVAL_WAIT),
         )),
@@ -339,6 +412,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "The age the Forget confirmation starts at; nothing is forgotten by itself.",
         words: "history delete old peers mthop",
         kind: SettingKind::Segmented,
+        card: Card::New,
         default: Some(SettingsCommand::ForgetAge(ForgetAge::Week)),
     },
     Setting {
@@ -349,6 +423,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "While Termoth is not in front, naming only the agent and the workspace.",
         words: "alerts system notification waiting approval",
         kind: SettingKind::Switch,
+        card: Card::Joined,
         default: Some(SettingsCommand::Attention(AttentionCommand::Notify(false))),
     },
     Setting {
@@ -360,6 +435,7 @@ pub const SETTINGS: &[Setting] = &[
                    commands or screen text.",
         words: "stored files where workspace-ui.json",
         kind: SettingKind::ReadOnly,
+        card: Card::Joined,
         default: None,
     },
     Setting {
@@ -370,6 +446,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "Approval decisions, hook events and terminal activity, in state.db.",
         words: "stored database where log",
         kind: SettingKind::ReadOnly,
+        card: Card::Joined,
         default: None,
     },
     Setting {
@@ -380,6 +457,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "Commands, arguments and paths that agents send are never written to disk.",
         words: "privacy secrets stored",
         kind: SettingKind::ReadOnly,
+        card: Card::Joined,
         default: None,
     },
     Setting {
@@ -390,6 +468,7 @@ pub const SETTINGS: &[Setting] = &[
         sentence: "No telemetry: the update check is the only request Termoth makes.",
         words: "privacy internet tracking",
         kind: SettingKind::ReadOnly,
+        card: Card::New,
         default: None,
     },
 ];

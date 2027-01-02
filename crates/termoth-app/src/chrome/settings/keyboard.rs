@@ -75,10 +75,10 @@ pub fn shortcut_groups() -> [(&'static str, Vec<Shortcut>); 4] {
         ("Close Settings", format_primary_shortcut("W")),
     ];
     [
-        ("WORKSPACE", workspace),
-        ("PANE FOCUS", focus),
-        ("HISTORY", history),
-        ("IN SETTINGS", settings),
+        ("Workspace", workspace),
+        ("Pane focus", focus),
+        ("History", history),
+        ("In Settings", settings),
     ]
 }
 

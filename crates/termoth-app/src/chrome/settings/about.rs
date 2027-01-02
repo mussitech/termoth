@@ -256,7 +256,7 @@ pub(super) fn blocks(
     };
     let build = settings_section(
         theme,
-        "THIS BUILD",
+        "This build",
         vec![
             settings_row(
                 theme,
@@ -315,7 +315,7 @@ pub(super) fn blocks(
             let on_open = Rc::clone(&actions.on_open_link);
             let shown = url.trim_start_matches("https://");
             settings_row(theme, title, Some((shown.into(), theme.colors.apagado))).child(
-                row_button(theme, id, "Open", false)
+                row_button(theme, id, "Open")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -330,8 +330,8 @@ pub(super) fn blocks(
     vec![
         identity.into_any_element(),
         build.into_any_element(),
-        settings_section(theme, "CREDITS", credits).into_any_element(),
-        settings_section(theme, "LINKS", links).into_any_element(),
+        settings_section(theme, "Credits", credits).into_any_element(),
+        settings_section(theme, "Links", links).into_any_element(),
     ]
 }
 
