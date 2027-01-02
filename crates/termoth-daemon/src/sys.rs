@@ -5,7 +5,7 @@
 //! - Unix: `geteuid(2)` for verifying owner-only socket directories, socket files, and peer UIDs.
 //! - Windows: current process token SID lookup, SDDL-to-`SecurityDescriptor` conversion for
 //!   owner-only Named Pipe DACLs (`D:P(A;;GA;;;<user-sid>)`), and client-side pipe owner/DACL
-//!   verification via `GetSecurityInfo`.
+//!   verification via `GetSecurityInfo`, and the named mutex that marks whose a pipe is.
 //! - [`volumes`]: the mount table (`getfsstat(2)` on macOS, drive types on Windows), which says
 //!   which volumes are on this machine without touching any of them.
 
@@ -149,7 +149,9 @@ pub(crate) mod win {
     use std::ffi::c_void;
     use std::io;
     use std::mem::{offset_of, size_of};
-    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    use std::os::windows::io::{
+        AsHandle as _, AsRawHandle, BorrowedHandle, FromRawHandle as _, OwnedHandle,
+    };
     use std::ptr;
 
     use interprocess::os::windows::security_descriptor::{
@@ -167,10 +169,14 @@ pub(crate) mod win {
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetTokenInformation,
         IsValidSecurityDescriptor, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        PSID, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+        TokenOwner, TokenUser,
     };
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
     use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, OpenMutexW, OpenProcessToken,
+    };
     use windows_sys::core::PWSTR;
 
     const MAX_SID_UTF16_LEN: usize = 1024;
@@ -410,6 +416,50 @@ pub(crate) mod win {
         borrowed.to_owned_sd()
     }
 
+    /// The mutex that goes with the pipe `name`. `Global`, because pipe names are machine-wide.
+    fn marker_name(name: &str) -> Vec<u16> {
+        format!(r"Global\{name}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Creates, or opens, the owner-only named mutex that marks the pipe `name` as this user's.
+    /// It is never locked: it exists for as long as the handle.
+    pub(crate) fn create_owner_marker(name: &str) -> io::Result<OwnedHandle> {
+        let descriptor = current_user_owner_only_sd()?;
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+                .map_err(|_| io::Error::other("SECURITY_ATTRIBUTES size overflow"))?,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: 0,
+        };
+        descriptor.write_to_security_attributes(&mut attributes);
+        let wide = marker_name(name);
+        // SAFETY: `attributes` points at `descriptor`, and `wide` is NUL-terminated; both outlive
+        // the call.
+        let handle = unsafe { CreateMutexW(&attributes, 0, wide.as_ptr()) };
+        if !is_valid_handle(handle) {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `CreateMutexW` returned a new handle that nothing else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// Whether the marker of the pipe `name` exists and passes the pipe's owner and DACL check.
+    /// Another user can create the name first, but not with this user as its owner.
+    pub(crate) fn owner_marker_is_ours(name: &str) -> bool {
+        let wide = marker_name(name);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        let handle = unsafe { OpenMutexW(READ_CONTROL, 0, wide.as_ptr()) };
+        if !is_valid_handle(handle) {
+            return false;
+        }
+        // SAFETY: `OpenMutexW` returned a new handle that nothing else owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        verify_pipe_owner_and_dacl(handle.as_handle()).is_ok()
+    }
+
     /// Returns `true` when `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE` failed because
     /// an instance of the pipe already exists.
     pub(crate) fn is_pipe_already_running_error(err: &io::Error) -> bool {
@@ -423,7 +473,7 @@ pub(crate) mod win {
             })
     }
 
-    /// Verifies that a connected Windows named pipe handle is owned by the current user (or the
+    /// Verifies that a connected Windows named pipe handle (or the marker's) is owned by the current user (or the
     /// current process's default `TokenOwner`, e.g., elevated Administrators) and has a non-null
     /// DACL whose ACEs are exclusively `ACCESS_ALLOWED_ACE_TYPE` entries authorizing the current
     /// process token user SID.
@@ -438,7 +488,7 @@ pub(crate) mod win {
         let mut pipe_dacl: *mut ACL = ptr::null_mut();
         let mut raw_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
 
-        // SAFETY: `handle` is an open named pipe handle with `READ_CONTROL` (included in
+        // SAFETY: `handle` is an open pipe or mutex handle with `READ_CONTROL` (included in
         // `GENERIC_READ`); out-pointers for owner, DACL, and security descriptor are valid, and
         // `raw_sd` is immediately wrapped in `LocalFreeGuard` on `ERROR_SUCCESS`.
         let status = unsafe {
