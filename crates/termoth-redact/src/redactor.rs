@@ -1022,17 +1022,27 @@ impl Redactor {
         };
 
         let (has_collapsed_controls, collapsed_len, report_collapsed_findings) = {
-            let collapsed = build_collapsed_view(&pre_cleaned, false);
+            let collapsed = build_collapsed_view(&pre_cleaned, Collapse::Controls);
             let has_controls = matches!(collapsed, Cow::Owned(_));
             let len = collapsed.len();
             let findings = self.redact_collapsed_with_report(&collapsed).findings;
             (has_controls, len, findings)
         };
 
+        // A pass of its own, so that it can only add to what the others hide.
+        let (joined_len, report_joined_findings) = if pre_cleaned.contains("\\\n") {
+            let joined = build_collapsed_view(&pre_cleaned, Collapse::ContinuedLines);
+            let findings = self.redact_collapsed_with_report(&joined).findings;
+            (joined.len(), findings)
+        } else {
+            (0, Vec::new())
+        };
+
         let total_findings = report_raw.findings.len()
             + report_pre_findings.len()
             + report_boundary_findings.len()
-            + report_collapsed_findings.len();
+            + report_collapsed_findings.len()
+            + report_joined_findings.len();
         if total_findings == 0 {
             return (
                 finalize_clean_text(&pre_cleaned, max_bytes, single_line, has_collapsed_controls),
@@ -1077,9 +1087,17 @@ impl Redactor {
         push_collapsed_findings(
             &pre_cleaned,
             collapsed_len,
-            false,
+            Collapse::Controls,
             report_collapsed_findings,
             3,
+            &mut intervals,
+        );
+        push_collapsed_findings(
+            &pre_cleaned,
+            joined_len,
+            Collapse::ContinuedLines,
+            report_joined_findings,
+            4,
             &mut intervals,
         );
 
@@ -1213,7 +1231,7 @@ impl Redactor {
         };
 
         let (intra_collapsed_len, report_intra_collapsed) = {
-            let collapsed = build_collapsed_view(&lf_clean, true);
+            let collapsed = build_collapsed_view(&lf_clean, Collapse::ControlsButLineFeed);
             let findings = self.redact_collapsed_with_report(&collapsed).findings;
             (collapsed.len(), findings)
         };
@@ -1282,7 +1300,7 @@ impl Redactor {
         push_collapsed_findings(
             &lf_clean,
             intra_collapsed_len,
-            true,
+            Collapse::ControlsButLineFeed,
             report_intra_collapsed,
             4,
             &mut intervals,
@@ -1740,33 +1758,45 @@ fn build_boundary_to_pre_offsets(raw: &str, boundary_len: usize) -> Vec<usize> {
     map
 }
 
-fn is_collapsed_control(ch: char, keep_lf: bool) -> bool {
-    is_unsafe_invisible_or_control(ch) && (!keep_lf || ch != '\n')
+/// What a collapsed view leaves out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collapse {
+    /// Every control and invisible character.
+    Controls,
+    /// The same, but `\n` stays as the boundary between document lines.
+    ControlsButLineFeed,
+    /// `Controls`, and the `\` that continues a shell line, so that the two halves meet.
+    ContinuedLines,
 }
 
-fn build_collapsed_view(pre: &str, keep_lf: bool) -> Cow<'_, str> {
-    if pre.chars().any(|ch| is_collapsed_control(ch, keep_lf)) {
-        Cow::Owned(
-            pre.chars()
-                .filter(|&ch| !is_collapsed_control(ch, keep_lf))
-                .collect(),
-        )
-    } else {
+/// The characters of `pre` that `collapse` keeps, each with its byte offset.
+fn collapsed_chars(pre: &str, collapse: Collapse) -> impl Iterator<Item = (usize, char)> {
+    pre.char_indices().filter(move |&(at, ch)| match ch {
+        '\n' if collapse == Collapse::ControlsButLineFeed => true,
+        '\\' if collapse == Collapse::ContinuedLines => pre.as_bytes().get(at + 1) != Some(&b'\n'),
+        _ => !is_unsafe_invisible_or_control(ch),
+    })
+}
+
+fn build_collapsed_view(pre: &str, collapse: Collapse) -> Cow<'_, str> {
+    let kept: usize = collapsed_chars(pre, collapse)
+        .map(|(_, ch)| ch.len_utf8())
+        .sum();
+    if kept == pre.len() {
         Cow::Borrowed(pre)
+    } else {
+        Cow::Owned(collapsed_chars(pre, collapse).map(|(_, ch)| ch).collect())
     }
 }
 
 fn build_collapsed_to_pre_maps(
     pre_cleaned: &str,
     collapsed_len: usize,
-    keep_lf: bool,
+    collapse: Collapse,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut to_pre_start = Vec::with_capacity(collapsed_len);
     let mut to_pre_end = Vec::with_capacity(collapsed_len);
-    for (pre_start, ch) in pre_cleaned.char_indices() {
-        if is_collapsed_control(ch, keep_lf) {
-            continue;
-        }
+    for (pre_start, ch) in collapsed_chars(pre_cleaned, collapse) {
         let ch_len = ch.len_utf8();
         let pre_end = pre_start + ch_len;
         for _ in 0..ch_len {
@@ -1835,7 +1865,7 @@ fn push_direct_findings(
 fn map_collapsed_findings(
     pre_cleaned: &str,
     collapsed_len: usize,
-    keep_lf: bool,
+    collapse: Collapse,
     findings: Vec<RedactionFinding>,
     mut on_span: impl FnMut(usize, usize, String),
 ) {
@@ -1844,7 +1874,7 @@ fn map_collapsed_findings(
     }
     let max_pre = pre_cleaned.len();
     let (collapsed_to_pre_start, collapsed_to_pre_end) =
-        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len, keep_lf);
+        build_collapsed_to_pre_maps(pre_cleaned, collapsed_len, collapse);
     for finding in findings {
         if finding.byte_range.is_empty() {
             continue;
@@ -1869,7 +1899,7 @@ fn map_collapsed_findings(
 fn push_collapsed_findings(
     pre_cleaned: &str,
     collapsed_len: usize,
-    keep_lf: bool,
+    collapse: Collapse,
     findings: Vec<RedactionFinding>,
     priority: u8,
     intervals: &mut Vec<(usize, usize, u8, String)>,
@@ -1884,7 +1914,7 @@ fn push_collapsed_findings(
     map_collapsed_findings(
         pre_cleaned,
         collapsed_len,
-        keep_lf,
+        collapse,
         findings,
         |start, end, kind| intervals.push((start, end, priority, kind)),
     );
@@ -2329,6 +2359,17 @@ mod tests {
                 assert_eq!(out, lf_expected, "{input:?} single_line={single_line}");
                 assert!(!out.contains(&aws_left));
                 assert!(!out.contains(aws_right));
+            }
+        }
+
+        // A shell joins a line ending in `\` to the next one, so a secret cut there is one secret.
+        for (head, tail) in [("echo ", ""), ("API_KEY=", " done")] {
+            for line_end in ["\n", "\r\n"] {
+                let input = format!("{head}{aws_left}\\{line_end}{aws_right}{tail}");
+                let out = redactor.redact_and_sanitize(&input, false, 1024);
+                assert!(out.starts_with(&format!("{head}[REDACTED:")), "{out:?}");
+                assert!(out.ends_with(&format!("]{tail}")), "{out:?}");
+                assert!(!out.contains(&aws_left) && !out.contains(aws_right));
             }
         }
 
