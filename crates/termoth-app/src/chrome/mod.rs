@@ -43,7 +43,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 use termoth_protocol::{PaneId, PaneStatus};
-use termoth_redact::{Redactor, sha256_prefix4};
+use termoth_redact::{Redactor, is_unsafe_invisible_or_control, sha256_prefix4};
 use termoth_theme::{CursorState, WorkspaceColor};
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, ProjectId, TabId};
 use termoth_ui::{MAX_PASTE_BYTES, SessionBadgeKind, TermothTheme, mono_font, ui_font};
@@ -664,24 +664,12 @@ pub fn footer_font(theme: &TermothTheme) -> (gpui::Font, gpui::Pixels, gpui::Pix
     (ui_font(weight, style.tabular_nums), size, line_height)
 }
 
-/// Returns `true` for Unicode Bidi overrides/isolates/marks, invisible/format spoofing
-/// characters, tag characters, and Unicode line/paragraph separators.
+/// Returns `true` for the invisible and format characters `termoth-redact` strips, controls left
+/// out, and for the Unicode line and paragraph separators.
 #[must_use]
-pub const fn is_unsafe_unicode_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
+pub fn is_unsafe_unicode_format_char(ch: char) -> bool {
+    matches!(ch, '\u{2028}' | '\u{2029}')
+        || (!ch.is_control() && is_unsafe_invisible_or_control(ch))
 }
 
 /// Returns `true` for characters disallowed in single-line chrome labels and query inputs.
