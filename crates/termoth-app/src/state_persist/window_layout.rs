@@ -280,7 +280,9 @@ mod tests {
     }
 
     /// What one window holds: a workspace for each name, the first selected.
-    fn captured(names: &[&str]) -> PersistedUiState {
+    fn captured(
+        names: &[&str],
+    ) -> Result<PersistedUiState, crate::state_persist::StatePersistError> {
         let mut tree = WorkspaceTree::new();
         for (id, name) in (1..).zip(names) {
             let added =
@@ -288,20 +290,21 @@ mod tests {
             assert!(added.is_ok(), "{added:?}");
         }
         assert!(tree.select_project(ProjectId(1)).is_ok());
-        PersistedUiState::capture(&tree, None)
+        let redactor = crate::state_persist::shared_redactor()?;
+        Ok(PersistedUiState::capture(&tree, Some(redactor)))
     }
 
     #[test]
     fn one_window_is_written_as_before_and_two_are_read_back()
     -> Result<(), crate::state_persist::StatePersistError> {
-        let alone = captured(&["a", "b"]);
+        let alone = captured(&["a", "b"])?;
         let one = PersistedUiState::of_windows(vec![(Some((1, 0)), alone.clone())]);
         assert_eq!(serde_json::to_vec(&one)?, serde_json::to_vec(&alone)?);
 
         // The second window is in front.
         let two = PersistedUiState::of_windows(vec![
-            (Some((1, 1)), captured(&["a", "b"])),
-            (Some((2, 0)), captured(&["c"])),
+            (Some((1, 1)), captured(&["a", "b"])?),
+            (Some((2, 0)), captured(&["c"])?),
         ]);
         let read = parse_ui_state(&serde_json::to_vec(&two)?)?;
         assert_eq!(read, two);
