@@ -67,7 +67,7 @@ impl Panel {
     }
 }
 
-/// Widths chosen by dragging, as saved in `workspace-ui.json`. `None` is the default width.
+/// Widths chosen by dragging. `None` is the default width.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelWidths {
     #[serde(

@@ -13,6 +13,7 @@ use super::WorkspaceView;
 use crate::chrome::scroll_hint::FADE_DEPTH_PX;
 use crate::chrome::terminal_font_rows::{FontCommand, TerminalControl, TerminalFontModel};
 use crate::control_plane_state::SettingsSection;
+use crate::state_persist::Choice;
 use crate::terminal_font::{
     DEFAULT_TERMINAL_TEXT_SIZE, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEXT_SIZE, SavedTerminalFont,
     TerminalFontChoice, is_font_installed, monospaced_families,
@@ -157,11 +158,11 @@ impl WorkspaceView {
         if family == self.terminal_font.family && self.terminal_font.missing.is_none() {
             return;
         }
-        let unsaved = self.layout_pending();
+        let family = String::from(family);
+        let unsaved = self.save_choice(Choice::FontFamily, &family);
         self.terminal_font
             .saved
-            .choose(|choice| choice.font_family = Some(family.into()), unsaved);
-        self.schedule_ui_state_save();
+            .choose(|choice| choice.font_family = Some(family), unsaved);
     }
 
     /// Resolves the saved choice again and hands it to every terminal. The runtime debounces the
@@ -186,7 +187,6 @@ impl WorkspaceView {
 
     pub(super) fn run_font_command(&mut self, command: FontCommand, cx: &mut Context<Self>) {
         let size = self.terminal_font.saved.choice.size();
-        let unsaved = self.layout_pending();
         let next_size = match command {
             FontCommand::Bigger => size.saturating_add(1),
             FontCommand::Smaller => size.saturating_sub(1),
@@ -196,11 +196,12 @@ impl WorkspaceView {
                 if family == self.terminal_font.family && self.terminal_font.missing.is_none() {
                     return;
                 }
+                let family = String::from(family);
+                let unsaved = self.save_choice(Choice::FontFamily, &family);
                 self.terminal_font
                     .saved
-                    .choose(|choice| choice.font_family = Some(family.into()), unsaved);
+                    .choose(|choice| choice.font_family = Some(family), unsaved);
                 self.apply_terminal_font(cx);
-                self.schedule_ui_state_save();
                 return;
             }
         }
@@ -208,11 +209,11 @@ impl WorkspaceView {
         if next_size == size {
             return;
         }
+        let unsaved = self.save_choice(Choice::FontSize, &next_size);
         self.terminal_font
             .saved
             .choose(|choice| choice.font_size = Some(next_size), unsaved);
         self.apply_terminal_font(cx);
-        self.schedule_ui_state_save();
     }
 
     /// Brings the rows of `control` into view: the font ones are the first of the tab, the shell

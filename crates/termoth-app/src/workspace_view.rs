@@ -151,7 +151,7 @@ use crate::runtime::{
     TokioRuntimeGlobal, same_daemon,
 };
 use crate::state_persist::{
-    LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
+    Choice, LatestLayout, PersistedUiState, StatePersistError, UiStateSaver, default_ui_state_path,
     layout_for_connection, load_ui_state_or_default,
 };
 use crate::tab_recall::{add_split_tab, split_of};
@@ -806,7 +806,11 @@ impl WorkspaceView {
             }
         };
 
-        let reduced_motion = Motion::new(persisted_ui.reduced_motion, cx);
+        let choices = ui_state_saver.as_ref().map_or_else(
+            || persisted_ui.clone(),
+            |saver| saver.with_choices(&persisted_ui),
+        );
+        let reduced_motion = Motion::new(choices.reduced_motion, cx);
 
         let (git, git_pump) = match GitBridge::start() {
             Ok((git, git_rx)) => {
@@ -997,12 +1001,12 @@ impl WorkspaceView {
             monitor_modal_open: false,
             monitor_modal_generation: 0,
             ui_state_saver,
-            panels: PanelResize::new(persisted_ui.panels),
-            forget_age: SavedForgetAge::new(persisted_ui.forget_age),
+            panels: PanelResize::new(choices.panels),
+            forget_age: SavedForgetAge::new(choices.forget_age),
             reduced_motion,
             notifications: Notifications::new(),
-            terminal_font: TerminalFont::new(persisted_ui.terminal_font.clone(), cx),
-            new_terminals: NewTerminals::new(persisted_ui.new_terminals.clone()),
+            terminal_font: TerminalFont::new(choices.terminal_font, cx),
+            new_terminals: NewTerminals::new(choices.new_terminals),
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
@@ -1058,11 +1062,7 @@ impl WorkspaceView {
         let redactor = self.redactor.as_ref()?;
         let mut snapshot = PersistedUiState::capture(&self.workspace, Some(redactor));
         snapshot.set_daemon_stamp(self.layout_daemon);
-        snapshot.panels = self.panels.widths;
-        snapshot.forget_age = self.forget_age.age;
-        snapshot.reduced_motion = self.reduced_motion.saved.choice;
-        snapshot.terminal_font = self.terminal_font.saved.choice.clone();
-        snapshot.new_terminals = self.new_terminals.saved.choice.clone();
+        snapshot.keep_choices_of(&self.persisted_ui);
         self.write_sessions(&mut snapshot);
         Some(snapshot)
     }
@@ -1091,6 +1091,13 @@ impl WorkspaceView {
         if let Some(snapshot) = self.layout_snapshot() {
             saver.schedule(snapshot);
         }
+    }
+
+    /// Saves one preference. `true` when only this window holds it.
+    fn save_choice(&self, choice: Choice, value: &impl serde::Serialize) -> bool {
+        self.ui_state_saver
+            .as_ref()
+            .is_none_or(|saver| !saver.save_choice(choice, value))
     }
 
     fn sanitize(&self, raw: &str) -> String {
@@ -2126,11 +2133,15 @@ impl WorkspaceView {
         }
     }
 
-    fn save_panel_widths(&mut self) {
-        if self.layout_pending() {
+    fn save_panel_width(&mut self, panel: Panel) {
+        let widths = self.panels.widths;
+        let (choice, width) = match panel {
+            Panel::Sidebar => (Choice::SidebarWidth, widths.sidebar_width),
+            Panel::AgentRoster => (Choice::AgentRosterWidth, widths.agent_roster_width),
+        };
+        if self.save_choice(choice, &width) {
             self.panels.keep_over_load();
         }
-        self.schedule_ui_state_save();
     }
 
     /// Saves the age chosen in Settings or in the open confirmation, which follows it.
@@ -2143,18 +2154,17 @@ impl WorkspaceView {
                 .set_offset(gpui::point(px(0.0), px(0.0)));
         }
         self.forget_age.age = age;
-        if self.layout_pending() {
+        if self.save_choice(Choice::ForgetAge, &age) {
             self.forget_age.keep_over_load();
         }
-        self.schedule_ui_state_save();
     }
 
     /// Ends a border drag that no button-up is going to end.
     fn end_panel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panels.dragged().is_some() {
+        if let Some(panel) = self.panels.dragged() {
             cx.stop_active_drag(window);
             if self.panels.finish() {
-                self.save_panel_widths();
+                self.save_panel_width(panel);
             }
         }
     }
@@ -3823,11 +3833,7 @@ impl WorkspaceView {
             self.write_sessions(&mut mine);
             mine
         };
-        mine.panels = self.panels.widths;
-        mine.forget_age = self.forget_age.age;
-        mine.reduced_motion = self.reduced_motion.saved.choice;
-        mine.terminal_font = self.terminal_font.saved.choice.clone();
-        mine.new_terminals = self.new_terminals.saved.choice.clone();
+        mine.keep_choices_of(&self.persisted_ui);
         // Before reading, so that no other window goes on from what is read here.
         let has_turn = self.resume.take_claim(self.ui_state_saver.as_ref());
         let saved = self.ui_state_saver.as_ref().map_or(
@@ -3839,20 +3845,16 @@ impl WorkspaceView {
         );
         let file = saved.as_ref().ok().and_then(|latest| latest.state.as_ref());
         self.persisted_ui = layout_for_connection(mine, file, daemon, restarted);
-        self.persisted_ui.panels = self.panels.load(self.persisted_ui.panels);
-        self.persisted_ui.forget_age = self.forget_age.load(self.persisted_ui.forget_age);
-        self.persisted_ui.reduced_motion = self
-            .reduced_motion
-            .load(self.persisted_ui.reduced_motion, cx);
-        self.persisted_ui.terminal_font = self
-            .terminal_font
-            .saved
-            .load(&self.persisted_ui.terminal_font);
+        // Without a file this window's choices are the only ones.
+        if let Some(saver) = self.ui_state_saver.as_ref() {
+            let choices = saver.with_choices(&self.persisted_ui);
+            self.panels.load(choices.panels);
+            self.forget_age.load(choices.forget_age);
+            self.reduced_motion.load(choices.reduced_motion, cx);
+            self.terminal_font.saved.load(&choices.terminal_font);
+            self.new_terminals.saved.load(&choices.new_terminals);
+        }
         self.apply_terminal_font(cx);
-        self.persisted_ui.new_terminals = self
-            .new_terminals
-            .saved
-            .load(&self.persisted_ui.new_terminals);
         self.persisted_hydrated = false;
         for (_, removed) in std::mem::take(&mut self.panes) {
             removed
@@ -8531,8 +8533,11 @@ impl Render for WorkspaceView {
             }
         }
 
-        if !cx.has_active_drag() && self.panels.finish() {
-            self.save_panel_widths();
+        if !cx.has_active_drag()
+            && let Some(panel) = self.panels.dragged()
+            && self.panels.finish()
+        {
+            self.save_panel_width(panel);
         }
 
         let mut theme = cx.global::<TermothTheme>().clone();
@@ -8559,7 +8564,7 @@ impl Render for WorkspaceView {
                 Rc::new(move |panel, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.panels.reset(panel) {
-                            this.save_panel_widths();
+                            this.save_panel_width(panel);
                             cx.notify();
                         }
                     });

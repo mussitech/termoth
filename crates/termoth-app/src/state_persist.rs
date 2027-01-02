@@ -411,6 +411,15 @@ impl PersistedUiState {
         }
     }
 
+    /// Takes the preferences `other` holds, leaving the layout.
+    pub fn keep_choices_of(&mut self, other: &Self) {
+        self.panels = other.panels;
+        self.forget_age = other.forget_age;
+        self.reduced_motion = other.reduced_motion;
+        self.terminal_font.clone_from(&other.terminal_font);
+        self.new_terminals.clone_from(&other.new_terminals);
+    }
+
     /// The daemon the saved pane ids belong to.
     #[must_use]
     pub fn daemon_stamp(&self) -> DaemonStamp {
@@ -527,6 +536,51 @@ impl PersistedUiState {
     pub fn find_workspace_by_root(&self, root_path: &Path) -> Option<&PersistedWorkspace> {
         let key = root_path.to_string_lossy();
         self.workspaces.iter().find(|ws| ws.root_path == key)
+    }
+}
+
+/// A preference saved in a file of its own, so that a window writes only what was changed in it.
+/// The layout file only carries on what it held before, for those never changed since.
+#[derive(Debug, Clone, Copy)]
+pub enum Choice {
+    SidebarWidth,
+    AgentRosterWidth,
+    ForgetAge,
+    ReducedMotion,
+    FontSize,
+    FontFamily,
+    TerminalShell,
+    StartFolder,
+}
+
+impl Choice {
+    const ALL: [Self; 8] = [
+        Self::SidebarWidth,
+        Self::AgentRosterWidth,
+        Self::ForgetAge,
+        Self::ReducedMotion,
+        Self::FontSize,
+        Self::FontFamily,
+        Self::TerminalShell,
+        Self::StartFolder,
+    ];
+
+    /// Its field in the layout file.
+    fn key(self) -> &'static str {
+        match self {
+            Self::SidebarWidth => "sidebar_width",
+            Self::AgentRosterWidth => "agent_roster_width",
+            Self::ForgetAge => "forget_age",
+            Self::ReducedMotion => "reduced_motion",
+            Self::FontSize => "font_size",
+            Self::FontFamily => "font_family",
+            Self::TerminalShell => "terminal_shell",
+            Self::StartFolder => "start_folder",
+        }
+    }
+
+    fn path(self, ui_state_path: &Path) -> PathBuf {
+        ui_state_path.with_file_name(format!("choice-{}", self.key()))
     }
 }
 
@@ -1128,6 +1182,43 @@ impl UiStateSaver {
             Err(fs::TryLockError::WouldBlock) => None,
             Ok(()) | Err(fs::TryLockError::Error(_)) => Some(RecallClaim { _lock: Some(file) }),
         }
+    }
+
+    /// The preferences of `layout`, each taken from its own file when it has one. A file that
+    /// cannot be read leaves that one preference as `layout` has it. The result holds no
+    /// workspaces.
+    #[must_use]
+    pub fn with_choices(&self, layout: &PersistedUiState) -> PersistedUiState {
+        let mut only = PersistedUiState::default();
+        only.keep_choices_of(layout);
+        let merged = serde_json::to_value(&only).and_then(|mut merged| {
+            for choice in Choice::ALL {
+                match read_state_file_if_present(&choice.path(&self.path)) {
+                    Ok(Some(raw)) => match serde_json::from_slice(&raw) {
+                        Ok(value) => merged[choice.key()] = value,
+                        Err(_) => tracing::warn!(name = choice.key(), "ignoring a saved choice"),
+                    },
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(kind = err.kind(), "could not read a saved choice")
+                    }
+                }
+            }
+            serde_json::from_value(merged)
+        });
+        merged.unwrap_or(only)
+    }
+
+    /// Writes the one preference that changed, at once. `false` when it could not be saved.
+    pub fn save_choice(&self, choice: Choice, value: &impl Serialize) -> bool {
+        // shortcut: a few bytes written on the UI thread, move off it if a slow disk shows.
+        let written = serde_json::to_vec(value)
+            .map_err(StatePersistError::from)
+            .and_then(|payload| write_private_file(&choice.path(&self.path), &payload));
+        if let Err(err) = &written {
+            tracing::warn!(kind = err.kind(), "failed to save a choice");
+        }
+        written.is_ok()
     }
 
     /// Whether a scheduled layout is not on disk yet.
