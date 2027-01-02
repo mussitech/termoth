@@ -3,6 +3,7 @@
 use gpui::{ClipboardItem, Context, Modifiers, Window};
 use termoth_protocol::{MAX_PANE_TEXT_BYTES, PaneId};
 
+use crate::chrome::footer::NOTICE_SEPARATOR;
 use crate::state_persist::Choice;
 
 use super::{
@@ -86,8 +87,12 @@ impl WorkspaceView {
         {
             let size = size_text(text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            let pane = self.pane_display_title(pane_id);
-            self.notices.clipboard = Some(format!("Copied {size} to clipboard from {pane}"));
+            // The title is a program's to set: quoted, and never read as a second notice.
+            let pane = self
+                .pane_display_title(pane_id)
+                .replace('"', "'")
+                .replace(NOTICE_SEPARATOR, " - ");
+            self.notices.clipboard = Some(format!("Copied {size} to clipboard from \"{pane}\""));
             cx.notify();
         }
     }

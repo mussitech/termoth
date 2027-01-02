@@ -17,6 +17,9 @@ use crate::chrome::{
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
 
+/// Between two notices in `error_notice`.
+pub(crate) const NOTICE_SEPARATOR: &str = " \u{b7} ";
+
 /// Daemon link state rendered on the left side of the status footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonConnectionState {
@@ -129,8 +132,8 @@ pub fn render_footer(
     };
 
     let on_reconnect = Rc::clone(&actions.on_reconnect);
-    // A narrow window gives a notice the room of the connection's word and of the terminal size:
-    // what happened must be readable.
+    // A narrow window gives a notice the room of the terminal size, and of the connection's word
+    // while connected: what happened must be readable. Any other word says that keys are dropped.
     let noticed = compact_chrome && model.error_notice.is_some();
     // No room for all of the daemon notice, the resumed tab and an error: its words give way.
     let crowded = noticed && model.daemon_restart_offered && model.resumed_behind;
@@ -149,15 +152,17 @@ pub fn render_footer(
                 .rounded(theme.geometry.radius_pill)
                 .bg(daemon_dot_color),
         )
-        .children((!noticed || can_reconnect).then(|| {
-            div()
-                .text_color(if can_reconnect {
-                    theme.colors.papel
-                } else {
-                    theme.colors.texto
-                })
-                .child(daemon_label)
-        }));
+        .children(
+            (!noticed || model.daemon_state != DaemonConnectionState::Connected).then(|| {
+                div()
+                    .text_color(if can_reconnect {
+                        theme.colors.papel
+                    } else {
+                        theme.colors.texto
+                    })
+                    .child(daemon_label)
+            }),
+        );
 
     if can_reconnect {
         daemon_chip = daemon_chip.cursor_pointer().on_click(move |_, window, cx| {
@@ -236,6 +241,12 @@ pub fn render_footer(
     }
 
     if let Some(error) = model.error_notice.as_ref() {
+        // A narrow window shows the first notice, errors coming before information, rather than a
+        // cut second one. The tooltip holds them all.
+        let shown = match error.split_once(NOTICE_SEPARATOR) {
+            Some((first, _)) if compact_chrome => SharedString::from(first.to_owned()),
+            _ => error.clone(),
+        };
         let on_dismiss = Rc::clone(&actions.on_dismiss_error);
         let hover_fg = theme.colors.papel;
         let mut segment = div()
@@ -251,7 +262,7 @@ pub fn render_footer(
             } else {
                 theme.colors.papel
             })
-            .child(div().min_w(px(0.0)).truncate().child(error.clone()))
+            .child(div().min_w(px(0.0)).truncate().child(shown))
             .child(
                 // Only this dismisses: a click on a cut error must not lose it.
                 div()

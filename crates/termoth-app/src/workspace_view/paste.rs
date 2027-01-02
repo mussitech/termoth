@@ -128,8 +128,11 @@ impl WorkspaceView {
             return;
         };
         // The program stopped taking bracketed paste: line breaks would now work as Enter, which
-        // the question on screen did not say.
-        if dialog.bracketed && !canvas.read(cx).viewport().key_mode_state().bracketed_paste {
+        // the question on screen did not say. Without one the question stays the same.
+        if dialog.bracketed
+            && line_breaks(&dialog.text) > 0
+            && !canvas.read(cx).viewport().key_mode_state().bracketed_paste
+        {
             self.ask_paste(&canvas, &dialog.text, window, cx);
             return;
         }
