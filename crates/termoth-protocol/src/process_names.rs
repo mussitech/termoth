@@ -157,11 +157,12 @@ pub fn reads_dropped_paths(name: &str) -> bool {
 /// program's name wins, as a thread may rename itself, unless `comm` is that of an agent: a script
 /// run through its shebang (`aider` under `python3`) is only named there. A shell, `busybox` or a way
 /// to another place is never taken for an agent, and neither is a `comm` of 15 bytes, which the
-/// kernel may have cut.
+/// kernel may have cut. With no program to read, an agent's `comm` names nothing: anything may
+/// have set it.
 #[must_use]
 pub fn linux_process_name(program: Option<String>, comm: Option<String>) -> Option<String> {
     let Some(program) = program else {
-        return comm;
+        return comm.filter(|comm| !reads_dropped_paths(comm));
     };
     // `busybox` is every program it is linked as, `sh` among them.
     let busybox = program == "busybox";
@@ -227,7 +228,8 @@ mod tests {
             (Some("busybox"), None, None),
             (Some("helper"), Some("codex-x86_64-un"), Some("helper")),
             (Some("vim"), None, Some("vim")),
-            (None, Some("aider"), Some("aider")),
+            (None, Some("aider"), None),
+            (None, Some("vim"), Some("vim")),
         ] {
             let told = linux_process_name(program.map(str::to_owned), comm.map(str::to_owned));
             assert_eq!(told.as_deref(), name, "{program:?} {comm:?}");

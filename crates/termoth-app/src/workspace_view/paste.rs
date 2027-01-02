@@ -124,9 +124,16 @@ impl WorkspaceView {
         };
         self.sync_focus(window, cx);
         // A terminal that was closed or rebuilt since gets nothing.
-        if let Some(canvas) = dialog.canvas.upgrade() {
-            canvas.update(cx, |canvas, cx| canvas.send_paste(&dialog.text, cx));
+        let Some(canvas) = dialog.canvas.upgrade() else {
+            return;
+        };
+        // The program stopped taking bracketed paste: line breaks would now work as Enter, which
+        // the question on screen did not say.
+        if dialog.bracketed && !canvas.read(cx).viewport().key_mode_state().bracketed_paste {
+            self.ask_paste(&canvas, &dialog.text, window, cx);
+            return;
         }
+        canvas.update(cx, |canvas, cx| canvas.send_paste(&dialog.text, cx));
     }
 
     pub(super) fn render_paste_warning(

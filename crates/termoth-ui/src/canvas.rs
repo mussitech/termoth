@@ -1326,6 +1326,10 @@ impl TerminalCanvas {
             return;
         }
 
+        if std::mem::take(&mut self.all) {
+            cx.notify();
+        }
+
         // A modified click on a link that may be opened (never from the padding gutter) does not
         // start a selection. It opens on release, and only the link whose card is on screen, so
         // output that swaps the text just before the click opens nothing.
@@ -1348,10 +1352,6 @@ impl TerminalCanvas {
             }
             cx.stop_propagation();
             return;
-        }
-
-        if std::mem::take(&mut self.all) {
-            cx.notify();
         }
 
         if self.program_owns_mouse(event.modifiers) {
