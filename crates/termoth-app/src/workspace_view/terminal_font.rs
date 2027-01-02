@@ -117,6 +117,7 @@ impl WorkspaceView {
     pub(super) fn open_terminal_font_rows(&mut self, cx: &mut Context<Self>) {
         self.terminal_font.focus = None;
         self.terminal_font.scroll = ScrollHandle::new();
+        self.open_attention_rows(cx);
         if self.control_plane.settings_section != SettingsSection::General {
             return;
         }

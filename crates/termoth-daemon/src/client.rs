@@ -13,9 +13,10 @@ use termoth_protocol::{
     MTHOP_RESUME_MIN_MINOR, MTHOP_SESSION_ACCOUNTS_MIN_MINOR, MouseInput, MthopBusState,
     MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
-    MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR, PackSummary,
-    PaneId, PanePidInfo, PaneSummary, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo,
-    SpawnPaneRequest, SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
+    MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR,
+    PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary, PaneWait,
+    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
+    TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -559,14 +560,24 @@ impl DaemonClient {
         }
     }
 
-    /// What each pane's program says it is doing. `None` from a daemon too old to say.
-    pub async fn agent_reports(&self) -> Result<Option<Vec<AgentReport>>, DaemonError> {
-        if self.daemon_minor().await? < AGENT_REPORTS_MIN_MINOR {
+    /// What each pane's program says it is doing, and since when each pane that waits has.
+    /// `None` from a daemon too old to say either, no waits from one too old to say those.
+    pub async fn agent_states(
+        &self,
+    ) -> Result<Option<(Vec<AgentReport>, Vec<PaneWait>)>, DaemonError> {
+        let minor = self.daemon_minor().await?;
+        if minor < AGENT_REPORTS_MIN_MINOR {
             return Ok(None);
         }
-        match self.request(ClientMessage::ReadAgentReports).await? {
-            DaemonMessage::AgentReports { reports } => Ok(Some(reports)),
-            other => Err(unexpected_reply("AgentReports", &other)),
+        if minor < PANE_WAITS_MIN_MINOR {
+            return match self.request(ClientMessage::ReadAgentReports).await? {
+                DaemonMessage::AgentReports { reports } => Ok(Some((reports, Vec::new()))),
+                other => Err(unexpected_reply("AgentReports", &other)),
+            };
+        }
+        match self.request(ClientMessage::ReadAgentStates).await? {
+            DaemonMessage::AgentStates { reports, waits } => Ok(Some((reports, waits))),
+            other => Err(unexpected_reply("AgentStates", &other)),
         }
     }
 
@@ -1073,6 +1084,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::MthopQuestionsDismissed { .. }
         | DaemonMessage::PaneTags { .. }
         | DaemonMessage::AgentReports { .. }
+        | DaemonMessage::AgentStates { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
         | DaemonMessage::DaemonSettings(_) => None,
@@ -1116,6 +1128,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::MthopQuota { .. } => "MthopQuota",
         DaemonMessage::PaneTags { .. } => "PaneTags",
         DaemonMessage::AgentReports { .. } => "AgentReports",
+        DaemonMessage::AgentStates { .. } => "AgentStates",
         DaemonMessage::MthopSessionAccounts { .. } => "MthopSessionAccounts",
         DaemonMessage::FindResult { .. } => "FindResult",
         DaemonMessage::DaemonSettings(_) => "DaemonSettings",

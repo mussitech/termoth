@@ -9,7 +9,8 @@ use termoth_ui::TermothTheme;
 use termoth_ui::layout::{ProjectId, TabState};
 
 use super::{JumpTrigger, WorkspaceView, unix_now_ms};
-use crate::attention::{Waiting, next_waiting, pane_waiting};
+use crate::agent_panes::Reported;
+use crate::attention::{WaitReason, Waiting, next_waiting, pane_waiting};
 use crate::chrome::UNKNOWN_EXIT;
 use crate::chrome::sidebar::{SidebarProjectItem, SidebarWaiting, reveal_pane_row};
 use crate::control_plane_state::SurfaceMode;
@@ -20,6 +21,18 @@ impl WorkspaceView {
     pub fn pane_waiting(&self, pane_id: PaneId) -> Option<Waiting> {
         let status = self.panes.get(&pane_id)?.status;
         self.waiting_with_status(pane_id, status)
+    }
+
+    /// [`Self::pane_waiting`], or a wait known only from what the agent reports.
+    pub(super) fn pane_needs_you(&self, pane_id: PaneId) -> Option<Waiting> {
+        self.pane_waiting(pane_id).or_else(|| {
+            let reported = self.agent_kind(pane_id).is_some()
+                && self.agent_bar.panes.reported(pane_id) == Some(Reported::Waiting);
+            reported.then_some(Waiting {
+                reason: WaitReason::Attention,
+                since_ms: None,
+            })
+        })
     }
 
     /// The wait a pending ask makes, leaving out the pane status, which a task inside an agent
@@ -109,7 +122,10 @@ impl WorkspaceView {
             .filter(|project| project_id.is_none_or(|id| project.id == id))
             .flat_map(|project| project.tabs.iter())
             .flat_map(|tab| tab.root.pane_ids())
-            .filter_map(|pane_id| self.pane_waiting(pane_id).map(|waiting| (pane_id, waiting)))
+            .filter_map(|pane_id| {
+                self.pane_needs_you(pane_id)
+                    .map(|waiting| (pane_id, waiting))
+            })
             .collect();
         let current = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
             .then(|| self.workspace.active_pane())
