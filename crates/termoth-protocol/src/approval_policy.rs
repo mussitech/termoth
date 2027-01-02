@@ -25,6 +25,20 @@ impl ApprovalLevel {
     /// Every level, in the order a settings screen lists them.
     pub const ALL: [Self; 3] = [Self::AskMe, Self::RiskyOnly, Self::Full];
 
+    /// One sentence on what the level does, to show under its label.
+    #[must_use]
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::AskMe => "Every request waits for you, in the app.",
+            Self::RiskyOnly => {
+                "Reading goes through, another agent may approve other normal requests, and anything risky or unclear waits for you."
+            }
+            Self::Full => {
+                "Every request is approved at once; a question an agent asks you still waits."
+            }
+        }
+    }
+
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -53,7 +67,7 @@ impl ApprovalDecider {
     pub fn label(self) -> String {
         match self {
             Self::Person => "you, in the app".to_owned(),
-            Self::ReadOnlyCommand => "Termoth: read-only command".to_owned(),
+            Self::ReadOnlyCommand => "Termoth: only reads".to_owned(),
             Self::FullAutomation => "Termoth: full automation".to_owned(),
             Self::AgentInPane(pane) => format!("agent in {pane}"),
             Self::CommandLine => "command line outside the terminals".to_owned(),

@@ -193,7 +193,7 @@ fn is_number(word: &str) -> bool {
 
 /// A path inside the folder the command runs in that names nothing hidden or secret. `:` splits
 /// too, as in git's `HEAD:path`.
-fn is_open_path(path: &str, classifier: &RiskClassifier) -> bool {
+pub(crate) fn is_open_path(path: &str, classifier: &RiskClassifier) -> bool {
     !path.starts_with('/')
         && path
             .split(['/', ':'])

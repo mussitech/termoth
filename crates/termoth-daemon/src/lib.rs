@@ -39,6 +39,7 @@ mod pane_start;
 mod peer_pane;
 mod program_turn;
 mod read_only;
+mod read_tools;
 mod scan_monitor;
 mod server;
 mod settings;

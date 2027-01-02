@@ -29,16 +29,19 @@ On Windows, Termoth cannot resume or forget [mthop](https://www.npmjs.com/packag
 
   Replace `/path/to/termoth` with your clone (on Windows the file is `termoth-hook.exe`). `--agent` accepts `claude`, `codex`, `agy` and `generic`.
 - **Approval levels.** The daemon applies one of three levels to each new request:
-  - **Ask me**: you decide, in the app. `asks approve` is refused; `asks deny` always works.
-  - **Ask me only when risky** (the app's default): a command Termoth knows only reads is approved at once. Everything else waits for you, or for `asks approve` run outside the terminal that asked, which another agent may do. Known read-only are single commands such as `ls`, `cat src/main.rs`, `pwd`, `git status`, `git log` and `git diff`, without redirection, substitution, chaining, absolute paths or hidden files. A command the rating does not flag is not enough: `rm notes.txt` or `python3 x.py` wait. A repository's own git configuration can run programs during `git diff` or `git status`.
-  - **Full automation**: every request is approved at once. A question the agent asks you is not answered for you.
+  - **Ask me**: every request waits for you, in the app. `asks approve` is refused; `asks deny` always works.
+  - **Ask me only when risky** (the app's default): reading goes through, another agent may approve other normal requests, and anything risky or unclear waits for you. In detail:
+    - Approved at once: single read-only commands such as `ls`, `cat src/main.rs`, `pwd`, `git status`, `git log` and `git diff`, without redirection, substitution, chaining, absolute paths or hidden files; and the reading tools of Claude Code (`Read`, `Grep`, `Glob`, `LS`) and `agy` (`view_file`, `list_dir`, `grep_search`, `find_by_name`) when every path is inside the folder the agent runs in, with `..` and links resolved, and names nothing hidden or secret. A search that returns matching lines passes on one file only.
+    - Another agent, or `asks approve` outside the terminal that asked: a request rated normal of which Termoth has the whole command, such as `rm notes.txt` or `python3 x.py`.
+    - Only you, in the app: a request rated elevated or critical, or one Termoth does not see whole, which includes file edits and other tools without a command.
+  - **Full automation**: every request is approved at once; a question an agent asks you still waits.
 
-  Only the app changes the level, and requests already waiting keep waiting. A daemon that no app has told the level is at **Ask me**. `termoth hooks` and the Hook Inspector say who decided each request. This guards against a mistaken agent, not against a hostile program: see [SECURITY.md](SECURITY.md).
+  Only the app changes the level, and requests already waiting keep waiting. A daemon that no app has told the level is at **Ask me**. `termoth hooks` and the Hook Inspector say who decided each request. A repository's own git configuration can run programs during `git diff` or `git status`. This guards against a mistaken agent, not against a hostile program: see [SECURITY.md](SECURITY.md).
 - **Workflow pack checks.** `termoth pack check <FILE>` validates a TOML pack, and `termoth pack list` reads the packs directory. Neither needs the daemon. Hooks declared in a pack are listed, never run. While the daemon runs, it also reads the Markdown files a pack watches (`[[watch_files]]`) and lists the decisions pending in them in Pending Asks.
 
 **Check every request in the agent's own terminal before you approve it.** An expanded approval (**Inspect**) shows the exact command above a redacted summary of the request:
 
-- The exact command is not redacted, so it may show secrets. It covers command and argument fields only, not the environment, shell or working folder. A command too long to keep is marked incomplete.
+- The exact command is not redacted, so it may show secrets. It covers command and argument fields only, not the environment, shell or working folder; for a reading tool it is the folder and the paths or patterns it names. A command too long to keep is marked incomplete.
 - There is no exact command when Termoth cannot tell that it has the whole one, such as for a file edit with no command. The screen then says it is not available.
 - `termoth asks` and a collapsed card show only the redacted summary.
 

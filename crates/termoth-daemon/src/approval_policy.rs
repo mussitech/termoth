@@ -38,6 +38,8 @@ pub(crate) struct AskOrigin {
     pub(crate) level: ApprovalLevel,
     /// The pane the ask names, and the one its hook runs in.
     pub(crate) panes: [Option<PaneId>; 2],
+    /// Whether the daemon saw all of what would run: the tool, and its whole input.
+    pub(crate) fully_known: bool,
 }
 
 /// The level in force. Starts at [`ApprovalLevel::AskMe`]: nothing is approved on the person's
@@ -59,6 +61,11 @@ impl LevelCell {
     }
 }
 
+/// Whether the daemon saw all of what would run.
+pub(crate) fn fully_known(hook: Option<&HookDetail>, exact: Option<&ExactCommand>) -> bool {
+    hook.is_some_and(|hook| hook.tool.is_some()) && exact.is_some_and(ExactCommand::is_complete)
+}
+
 /// The rule that approves a new ask at once, `None` when it has to wait. An ask from a hook too
 /// old to say which tool it is about always waits, as does a question to the person.
 pub(crate) fn rule_for(
@@ -67,6 +74,8 @@ pub(crate) fn rule_for(
     hook: Option<&HookDetail>,
     exact: Option<&ExactCommand>,
     classifier: &RiskClassifier,
+    // A reading tool whose every path was found open, from [`crate::read_tools`].
+    reads_open: bool,
 ) -> Option<ApprovalDecider> {
     let tool = hook?.tool.as_deref()?;
     if tool == "AskUserQuestion" {
@@ -75,7 +84,7 @@ pub(crate) fn rule_for(
     match level {
         ApprovalLevel::AskMe => None,
         ApprovalLevel::RiskyOnly => (matches!(risk, ApprovalRiskLevel::Normal)
-            && is_read_only(tool, exact?, classifier))
+            && (reads_open || is_read_only(tool, exact?, classifier)))
         .then_some(ApprovalDecider::ReadOnlyCommand),
         ApprovalLevel::Full => Some(ApprovalDecider::FullAutomation),
     }
@@ -88,6 +97,8 @@ pub(crate) fn authorize(
     decision: ApprovalDecision,
     current: ApprovalLevel,
     origin: Option<AskOrigin>,
+    // The strictest rating the daemon holds for the ask now.
+    risk: ApprovalRiskLevel,
 ) -> Result<ApprovalDecider, &'static str> {
     let approving = matches!(decision, ApprovalDecision::Approve);
     let caller = match resolver {
@@ -106,6 +117,13 @@ pub(crate) fn authorize(
         if level == ApprovalLevel::AskMe {
             return Err(
                 "the approval level is \"Ask me\": approve it in the Termoth app (denying is allowed)",
+            );
+        }
+        if level == ApprovalLevel::RiskyOnly
+            && (risk != ApprovalRiskLevel::Normal || !origin.is_some_and(|o| o.fully_known))
+        {
+            return Err(
+                "this request is rated risky, or Termoth could not see all of it: only you can approve it, in the Termoth app (denying is allowed)",
             );
         }
         if let Caller::InPane(pane) = caller
@@ -135,10 +153,12 @@ mod tests {
             Some(AskOrigin {
                 level,
                 panes: [Some(OWN), None],
+                fully_known: true,
             })
         };
         let approve = |resolver, current, origin| {
-            authorize(resolver, ApprovalDecision::Approve, current, origin).is_ok()
+            let risk = ApprovalRiskLevel::Normal;
+            authorize(resolver, ApprovalDecision::Approve, current, origin, risk).is_ok()
         };
         use ApprovalLevel::{AskMe, Full, RiskyOnly};
 
@@ -161,8 +181,34 @@ mod tests {
         for level in ApprovalLevel::ALL {
             let own = Resolver::Other(Caller::InPane(OWN));
             assert!(!approve(own, level, ask(level)));
-            assert!(authorize(own, ApprovalDecision::Deny, level, ask(level)).is_ok());
+            let risk = ApprovalRiskLevel::Critical;
+            assert!(authorize(own, ApprovalDecision::Deny, level, ask(level), risk).is_ok());
         }
+    }
+
+    #[test]
+    fn a_risky_or_partly_seen_ask_is_the_persons_alone_at_the_middle_level() {
+        use ApprovalRiskLevel::{Critical, Elevated, Normal};
+        let approve = |resolver, level, fully_known, risk| {
+            let origin = Some(AskOrigin {
+                level,
+                panes: [Some(OWN), None],
+                fully_known,
+            });
+            authorize(resolver, ApprovalDecision::Approve, level, origin, risk).is_ok()
+        };
+        let middle = ApprovalLevel::RiskyOnly;
+        for caller in [Caller::Outside, Caller::Unknown, Caller::InPane(OTHER)] {
+            let other = Resolver::Other(caller);
+            // Rated normal when it came, then rated higher: what holds now counts.
+            assert!(!approve(other, middle, true, Critical));
+            assert!(!approve(other, middle, true, Elevated));
+            assert!(!approve(other, middle, false, Normal));
+            assert!(approve(other, middle, true, Normal));
+            assert!(approve(other, ApprovalLevel::Full, false, Critical));
+        }
+        let app = Resolver::App(Caller::Outside);
+        assert!(approve(app, middle, false, Critical));
     }
 
     #[test]
@@ -174,7 +220,8 @@ mod tests {
             tool: Some("Bash".to_owned()),
         };
         let rule = |level, hook: Option<&HookDetail>| {
-            rule_for(level, ApprovalRiskLevel::Normal, hook, None, &classifier)
+            let risk = ApprovalRiskLevel::Normal;
+            rule_for(level, risk, hook, None, &classifier, false)
         };
         assert_eq!(LevelCell::default().get(), ApprovalLevel::AskMe);
         assert_eq!(rule(ApprovalLevel::AskMe, Some(&hook)), None);

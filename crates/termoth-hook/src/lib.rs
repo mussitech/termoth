@@ -19,6 +19,7 @@ pub mod decision;
 mod exact;
 pub mod ipc;
 pub mod payload;
+mod read_input;
 
 use std::time::{Duration, Instant};
 
@@ -255,7 +256,7 @@ fn prepare(raw_stdin: &[u8], options: &HookRunOptions) -> Result<Prepared, HookP
         &classifier,
     )?;
     let exact = matches!(action.0, PreparedHook::Approval { .. })
-        .then(|| exact::exact_command(raw_stdin))
+        .then(|| exact::exact_command(raw_stdin).or_else(|| read_input::read_input(raw_stdin)))
         .flatten();
     Ok(Prepared {
         action,

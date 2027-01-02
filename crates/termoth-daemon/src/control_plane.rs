@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
-use crate::approval_policy::{AskOrigin, LevelCell, Resolver, authorize, rule_for};
+use crate::approval_policy::{AskOrigin, LevelCell, Resolver, authorize, fully_known, rule_for};
+use crate::offload::Offload;
+use crate::read_tools;
 use termoth_adapters::{
     AdapterError, MthopBridge, MthopSession, MthopSnapshot, MthopWalWatcher, PackScan, counted,
     mthop_bus_state, notice_ask, read_decisions_file, scan_packs, validate_real_directory,
@@ -993,6 +995,8 @@ struct TimelineEntryParams<'a> {
 /// and connected-client event broadcaster.
 pub(crate) struct ControlPlane {
     level: LevelCell,
+    /// Looks up the paths a reading tool names, off the async runtime.
+    read_probes: Offload,
     store: StoreHandle,
     redactor: Arc<Redactor>,
     risk_classifier: Arc<RiskClassifier>,
@@ -1056,6 +1060,7 @@ impl ControlPlane {
             risk_classifier,
             submit_lock: Arc::new(AsyncMutex::new(())),
             level: LevelCell::default(),
+            read_probes: read_tools::probes(),
             stopping: watch::Sender::new(false),
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             cleanup_slots: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
@@ -1306,12 +1311,22 @@ impl ControlPlane {
 
         // The level of a new ask is the one in force now, whatever changes while it waits.
         let level = self.level.get();
+        let reads_open = level == ApprovalLevel::RiskyOnly
+            && read_tools::reads_open_paths(
+                &self.read_probes,
+                hook_detail.tool.as_deref(),
+                exact.as_ref(),
+                &self.risk_classifier,
+            )
+            .await;
+        let fully_known = fully_known(Some(&hook_detail), exact.as_ref());
         let rule = rule_for(
             level,
             prepared.risk_level(),
             Some(&hook_detail),
             exact.as_ref(),
             &self.risk_classifier,
+            reads_open,
         );
 
         if *disconnect_rx.borrow() {
@@ -1367,9 +1382,14 @@ impl ControlPlane {
             inner.persisting.insert(approval_id);
             inner.exact.insert(approval_id, exact);
             let panes = [request.pane_id, asker];
-            inner
-                .origins
-                .insert(approval_id, AskOrigin { level, panes });
+            inner.origins.insert(
+                approval_id,
+                AskOrigin {
+                    level,
+                    panes,
+                    fully_known,
+                },
+            );
 
             let new_record = NewApprovalRecord {
                 approval_id: pending.approval_id.0,
@@ -1892,7 +1912,8 @@ impl ControlPlane {
                             .waiters
                             .get(&approval_id)
                             .is_some_and(|tx| !tx.is_closed());
-                        let allowed = authorize(resolver, decision, current, origin);
+                        let allowed =
+                            authorize(resolver, decision, current, origin, entry.risk_level);
                         if let (true, Err(why)) = (has_live_waiter, allowed) {
                             ResolveClaim::Refused(why)
                         } else if let (true, Ok(decider)) = (has_live_waiter, allowed) {
