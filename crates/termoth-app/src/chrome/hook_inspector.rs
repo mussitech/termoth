@@ -1223,6 +1223,20 @@ fn render_detail(
         .max_h(px(max_height))
         .overflow_y_scroll()
         .track_scroll(scroll)
+        // The list under it scrolls only once the detail is at its end.
+        .on_scroll({
+            let scroll = scroll.clone();
+            move |event, window, cx| {
+                let by = event.delta.pixel_delta(window.line_height()).y;
+                // The detail has already moved by now, and is not yet held to its ends.
+                let before = scroll.offset().y - by;
+                if (by < px(0.0) && before > -scroll.max_offset().y)
+                    || (by > px(0.0) && before < px(0.0))
+                {
+                    cx.stop_propagation();
+                }
+            }
+        })
         .px(px(12.0))
         .py(px(8.0))
         .flex()
