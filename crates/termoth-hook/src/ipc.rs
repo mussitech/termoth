@@ -47,6 +47,9 @@ pub enum HookIpcError {
     Disconnected,
     #[error("approval exchange timed out")]
     TimedOut,
+    /// The ask was sent and no answer came in time, unlike a daemon that could not be reached.
+    #[error("no answer to the submitted approval in time")]
+    Unanswered,
     #[error("daemon returned error code `{code}`")]
     Remote { code: String },
     #[error("daemon replied with mismatched request id (expected {expected}, got {actual})")]
@@ -94,7 +97,7 @@ pub async fn submit_approval(
         let maybe_frame =
             tokio::time::timeout_at(deadline, read_framed::<_, DaemonMessage>(&mut stream))
                 .await
-                .map_err(|_| HookIpcError::TimedOut)??;
+                .map_err(|_| HookIpcError::Unanswered)??;
 
         let Some((_lane, env)) = maybe_frame else {
             return Err(HookIpcError::Disconnected);

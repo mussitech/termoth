@@ -8,9 +8,12 @@ use clap::{Parser, error::ErrorKind as ClapErrorKind};
 use termoth_daemon::{IpcEndpoint, PANE_ID_ENV, PANE_INSTANCE_ENV, default_ipc_endpoint};
 use termoth_hook::{
     DEFAULT_HOOK_TIMEOUT_MS, FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind,
-    HookRunOptions, MAX_HOOK_STDIN_BYTES, execute_hook_bytes, pane_of_daemon, read_bounded_stdin,
+    HookRunOptions, MAX_HOOK_STDIN_BYTES, pane_of_daemon, read_bounded_stdin, run_hook_bytes,
 };
 use termoth_protocol::PaneId;
+
+/// The exit code Claude Code and Codex read as "block this".
+const BLOCK_EXIT_CODE: u8 = 2;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -112,9 +115,16 @@ fn main() -> ExitCode {
         endpoint,
     };
 
-    let output = runtime.block_on(execute_hook_bytes(&raw_stdin, &options));
-    write_stdout_line(&output);
-    ExitCode::SUCCESS
+    let answer = runtime.block_on(run_hook_bytes(&raw_stdin, &options));
+    write_stdout_line(&answer.stdout);
+    match answer.block_reason {
+        Some(reason) => {
+            // The exit code blocks whether or not the reason can be written.
+            let _ = writeln!(io::stderr().lock(), "{reason}");
+            ExitCode::from(BLOCK_EXIT_CODE)
+        }
+        None => ExitCode::SUCCESS,
+    }
 }
 
 fn write_stdout_line(output: &str) {

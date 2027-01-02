@@ -13,9 +13,10 @@ use termoth_daemon::{
     read_framed, write_framed,
 };
 use termoth_hook::{
-    FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookEventKind, HookPayloadError, HookRunOptions,
-    MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook, compute_payload_sha256,
-    execute_hook_bytes, format_decision_json, prepare_hook_action, read_bounded_stdin,
+    FAIL_CLOSED_PASSTHROUGH_JSON, HookAgent, HookAnswer, HookEventKind, HookPayloadError,
+    HookRunOptions, MAX_HOOK_STDIN_BYTES, MAX_UNSOLICITED_FRAMES, PreparedHook,
+    compute_payload_sha256, execute_hook_bytes, hook_answer, prepare_hook_action,
+    read_bounded_stdin,
 };
 use termoth_protocol::{
     ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRiskLevel, ClientMessage, ClientRequest,
@@ -260,8 +261,11 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             .map_err(|err| format!("mismatch mock failed: {err}"))?;
     }
 
-    // 5. Timeout expiration while daemon holds stream open -> `{}` (no sleeps in test).
+    // 5. An ask the daemon holds and nobody answers -> Claude is told to ask the person itself
+    // (no sleeps in test). Unlike the missing daemon above, which decides nothing.
     {
+        let held =
+            br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
         let endpoint = IpcEndpoint::from_path(tmp.path().join("t").join("h.sock"));
         let listener = IpcListener::bind(endpoint.clone()).await?;
         let (release_tx, release_rx) = oneshot::channel::<()>();
@@ -277,12 +281,12 @@ async fn fail_closed_guarantees_never_auto_approve() -> Result<(), Box<dyn Error
             agent: HookAgent::Claude,
             event_override: None,
             pane_id: Some(PaneId(5)),
-            timeout_ms: 50,
+            timeout_ms: 500,
             endpoint: Some(endpoint),
         };
         assert_eq!(
-            execute_hook_bytes(payload, &opts).await,
-            FAIL_CLOSED_PASSTHROUGH_JSON
+            execute_hook_bytes(held, &opts).await,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"No answer in Termoth"}}"#
         );
         let _ = release_tx.send(());
         server_task
@@ -2459,135 +2463,92 @@ fn a_command_hidden_by_redaction_is_announced_and_raised() -> Result<(), Box<dyn
 }
 
 #[test]
-fn agent_decision_json_formatter_contracts() -> Result<(), Box<dyn Error>> {
+fn every_agent_gets_the_answer_it_reads() -> Result<(), Box<dyn Error>> {
+    use ApprovalOutcome::{Approved, Denied, Superseded, TimedOut};
+    use HookAgent::{Agy, Claude, Codex, Generic};
+    use HookEventKind::{PermissionRequest, PostToolUse, PreToolUse};
+
+    const NONE: &str = "{}";
+    const PERMISSION_ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
+    const PERMISSION_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no"}}}"#;
+    const TOOL_ALLOW: &str =
+        r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
+    const TOOL_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no"}}"#;
+    const TOOL_ASK: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"No answer in Termoth"}}"#;
+    const ALLOW: &str = r#"{"decision":"allow"}"#;
+    const DENY: &str = r#"{"decision":"deny","reason":"no"}"#;
+    const FORCE_ASK: &str = r#"{"decision":"force_ask","reason":"No answer in Termoth"}"#;
+
+    // Agent, event, outcome, stdout, and whether it also exits 2 with the reason on stderr.
+    let table = [
+        (Claude, PermissionRequest, Approved, PERMISSION_ALLOW, false),
+        (Claude, PermissionRequest, Denied, PERMISSION_DENY, false),
+        (Claude, PermissionRequest, TimedOut, NONE, false),
+        (Claude, PreToolUse, Approved, TOOL_ALLOW, false),
+        (Claude, PreToolUse, Denied, TOOL_DENY, true),
+        (Claude, PreToolUse, TimedOut, TOOL_ASK, false),
+        (Codex, PermissionRequest, Approved, PERMISSION_ALLOW, false),
+        (Codex, PermissionRequest, Denied, PERMISSION_DENY, true),
+        (Codex, PermissionRequest, TimedOut, NONE, false),
+        (Codex, PreToolUse, Approved, NONE, false),
+        (Codex, PreToolUse, Denied, TOOL_DENY, true),
+        (Codex, PreToolUse, TimedOut, NONE, false),
+        (Agy, PreToolUse, Approved, ALLOW, false),
+        (Agy, PreToolUse, Denied, DENY, false),
+        (Agy, PreToolUse, TimedOut, FORCE_ASK, false),
+        (Agy, PermissionRequest, Approved, ALLOW, false),
+        (Agy, PermissionRequest, Denied, DENY, false),
+        (Agy, PermissionRequest, TimedOut, FORCE_ASK, false),
+        (Generic, PermissionRequest, Approved, ALLOW, false),
+        (Generic, PermissionRequest, Denied, DENY, true),
+        (Generic, PermissionRequest, TimedOut, NONE, false),
+        (Generic, PreToolUse, Approved, ALLOW, false),
+        (Generic, PreToolUse, Denied, DENY, true),
+        (Generic, PreToolUse, TimedOut, NONE, false),
+    ];
+    for (agent, event, outcome, stdout, blocks) in table {
+        let row = format!("{agent:?} {event:?} {outcome:?}");
+        let answer = hook_answer(agent, &event, outcome, Some("no"));
+        assert_eq!(answer.stdout, stdout, "{row}");
+        assert_eq!(
+            answer.block_reason.as_deref(),
+            blocks.then_some("no"),
+            "{row}"
+        );
+    }
+
+    // A superseded ask, and an event that is no ask, decide nothing for anyone.
+    for agent in [Claude, Codex, Agy, Generic] {
+        for (event, outcome) in [
+            (PermissionRequest, Superseded),
+            (PreToolUse, Superseded),
+            (PostToolUse, Approved),
+        ] {
+            let answer = hook_answer(agent, &event, outcome, Some("ignored"));
+            assert_eq!(
+                answer,
+                HookAnswer::passthrough(),
+                "{agent:?} {event:?} {outcome:?}"
+            );
+        }
+    }
+
+    // A denial reason is redacted and kept to one line, on stdout and stderr alike.
     let fake_aws = synthetic_aws_key();
     let expected_aws_tag = format!("[REDACTED:aws_key:{}]", sha256_prefix4(fake_aws.as_bytes()));
     let dirty_reason = format!("blocked by policy\nleaked={fake_aws}\x1b[31m");
-
-    // Claude PermissionRequest: allow & deny.
-    assert_eq!(
-        format_decision_json(
-            HookAgent::Claude,
-            &HookEventKind::PermissionRequest,
-            ApprovalOutcome::Approved,
-            None,
-        ),
-        r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
-    );
-    let claude_deny = format_decision_json(
-        HookAgent::Claude,
-        &HookEventKind::PermissionRequest,
-        ApprovalOutcome::Denied,
-        Some(&dirty_reason),
-    );
-    let claude_deny_val: serde_json::Value = serde_json::from_str(&claude_deny)?;
-    assert_eq!(
-        claude_deny_val["hookSpecificOutput"]["hookEventName"],
-        "PermissionRequest"
-    );
-    assert_eq!(
-        claude_deny_val["hookSpecificOutput"]["decision"]["behavior"],
-        "deny"
-    );
-    let claude_msg = claude_deny_val["hookSpecificOutput"]["decision"]["message"]
+    let answer = hook_answer(Codex, &PermissionRequest, Denied, Some(&dirty_reason));
+    let value: serde_json::Value = serde_json::from_str(&answer.stdout)?;
+    let message = value["hookSpecificOutput"]["decision"]["message"]
         .as_str()
-        .ok_or("missing Claude deny message")?;
-    assert!(!claude_msg.contains(&fake_aws));
-    assert!(!claude_msg.contains('\n'));
-    assert!(!claude_msg.contains('\x1b'));
-    assert!(!claude_msg.contains("[31m"));
-    assert!(!claude_msg.contains('?'));
-    assert!(claude_msg.contains(&expected_aws_tag));
-
-    // Claude PreToolUse & Agy PreToolUse: allow & deny.
-    for agent in [HookAgent::Claude, HookAgent::Agy] {
-        assert_eq!(
-            format_decision_json(
-                agent,
-                &HookEventKind::PreToolUse,
-                ApprovalOutcome::Approved,
-                None,
-            ),
-            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#
-        );
-        let deny = format_decision_json(
-            agent,
-            &HookEventKind::PreToolUse,
-            ApprovalOutcome::Denied,
-            Some("User denied command"),
-        );
-        assert_eq!(
-            deny,
-            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"User denied command"}}"#
-        );
-    }
-
-    // Codex PermissionRequest: approve & deny.
-    assert_eq!(
-        format_decision_json(
-            HookAgent::Codex,
-            &HookEventKind::PermissionRequest,
-            ApprovalOutcome::Approved,
-            None,
-        ),
-        r#"{"decision":"approve"}"#
-    );
-    assert_eq!(
-        format_decision_json(
-            HookAgent::Codex,
-            &HookEventKind::PermissionRequest,
-            ApprovalOutcome::Denied,
-            Some("Unsafe command"),
-        ),
-        r#"{"decision":"deny","reason":"Unsafe command"}"#
-    );
-
-    // Generic PermissionRequest: allow & deny.
-    assert_eq!(
-        format_decision_json(
-            HookAgent::Generic,
-            &HookEventKind::PermissionRequest,
-            ApprovalOutcome::Approved,
-            None,
-        ),
-        r#"{"decision":"allow"}"#
-    );
-    assert_eq!(
-        format_decision_json(
-            HookAgent::Generic,
-            &HookEventKind::PermissionRequest,
-            ApprovalOutcome::Denied,
-            Some("Rejected"),
-        ),
-        r#"{"decision":"deny","reason":"Rejected"}"#
-    );
-
-    // Superseded and TimedOut ALWAYS fail closed to `{}` across all agents.
-    for agent in [
-        HookAgent::Claude,
-        HookAgent::Codex,
-        HookAgent::Agy,
-        HookAgent::Generic,
-    ] {
-        for event in [HookEventKind::PermissionRequest, HookEventKind::PreToolUse] {
-            for outcome in [ApprovalOutcome::Superseded, ApprovalOutcome::TimedOut] {
-                assert_eq!(
-                    format_decision_json(agent, &event, outcome, Some("ignored")),
-                    FAIL_CLOSED_PASSTHROUGH_JSON
-                );
-            }
-        }
-        // Informational events NEVER emit allow/deny decisions.
-        assert_eq!(
-            format_decision_json(
-                agent,
-                &HookEventKind::PostToolUse,
-                ApprovalOutcome::Approved,
-                None,
-            ),
-            FAIL_CLOSED_PASSTHROUGH_JSON
-        );
-    }
+        .ok_or("missing deny message")?;
+    assert_eq!(answer.block_reason.as_deref(), Some(message));
+    assert!(!message.contains(&fake_aws));
+    assert!(!message.contains('\n'));
+    assert!(!message.contains('\x1b'));
+    assert!(!message.contains("[31m"));
+    assert!(!message.contains('?'));
+    assert!(message.contains(&expected_aws_tag));
 
     Ok(())
 }
@@ -2723,17 +2684,8 @@ async fn live_local_ipc_round_trip_approval_and_informational_hooks() -> Result<
         )
         .await;
         let denied_val: serde_json::Value = serde_json::from_str(&denied_out)?;
-        assert_eq!(
-            denied_val["hookSpecificOutput"]["hookEventName"],
-            "PreToolUse"
-        );
-        assert_eq!(
-            denied_val["hookSpecificOutput"]["permissionDecision"],
-            "deny"
-        );
-        let reason = denied_val["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .ok_or("missing permissionDecisionReason")?;
+        assert_eq!(denied_val["decision"], "deny");
+        let reason = denied_val["reason"].as_str().ok_or("missing deny reason")?;
         assert!(!reason.contains(&fake_aws));
         assert!(!reason.contains('\n'));
         assert!(reason.contains(&expected_aws_tag));

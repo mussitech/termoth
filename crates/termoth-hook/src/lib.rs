@@ -5,9 +5,11 @@
 //! Architecture invariants:
 //! - **Zero TCP ports**: Communicates strictly over `termoth-daemon`'s owner-only Unix domain
 //!   socket (`0600` in `0700` dir) or Windows named pipe (protected current-user-SID DACL).
-//! - **Fail-closed / never auto-approve**: Any transport outage, security validation failure,
-//!   oversized/malformed stdin payload, daemon `Error`, `Superseded`, `TimedOut`, or local
-//!   timeout returns `{}` so the invoking agent CLI falls back cleanly to its terminal prompt.
+//! - **Never auto-approve**: Any transport outage, security validation failure,
+//!   oversized/malformed stdin payload, daemon `Error` or `Superseded` returns `{}` so the
+//!   invoking agent CLI applies its own permission rules. An ask Termoth held and nobody answered
+//!   tells the agent to ask the person, where it has such an answer.
+//! - **A denial denies**: each agent gets the format it reads, see [`decision`].
 //! - **Redaction-first & CAS SHA-256**: Computes `payload_sha256` on the raw stdin bytes BEFORE
 //!   redaction so compare-and-swap binds the exact underlying payload, then redacts all text
 //!   fields through `termoth-redact` BEFORE UTF-8 boundary truncation.
@@ -20,12 +22,12 @@ pub mod payload;
 use std::time::Duration;
 
 use termoth_daemon::{DaemonClient, IpcEndpoint, default_ipc_endpoint};
-use termoth_protocol::{MAX_APPROVAL_TIMEOUT_MS, PaneId};
+use termoth_protocol::{ApprovalOutcome, MAX_APPROVAL_TIMEOUT_MS, PaneId};
 use termoth_redact::{Redactor, RiskClassifier};
 
 pub use decision::{
-    FAIL_CLOSED_PASSTHROUGH_JSON, MAX_DECISION_REASON_BYTES, format_decision_json,
-    format_decision_json_with_redactor,
+    FAIL_CLOSED_PASSTHROUGH_JSON, HookAnswer, MAX_DECISION_REASON_BYTES, hook_answer,
+    hook_answer_with_redactor,
 };
 pub use ipc::{
     ApprovalSubmissionResult, HookIpcError, MAX_UNSOLICITED_FRAMES, emit_hook_event,
@@ -81,24 +83,29 @@ pub async fn pane_of_daemon(
 /// A daemon slower than this to say which it is gets an ask without a pane.
 const PANE_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Runs the full fail-closed hook pipeline on raw stdin bytes and returns the exact stdout JSON.
+/// [`run_hook_bytes`] for callers that only read stdout.
+pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> String {
+    run_hook_bytes(raw_stdin, options).await.stdout
+}
+
+/// Runs the full fail-closed hook pipeline on raw stdin bytes and returns the agent's answer.
 ///
 /// Never panics and never returns an approval decision on error: every failure path resolves to
-/// [`FAIL_CLOSED_PASSTHROUGH_JSON`] (`{}`).
-pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> String {
+/// [`HookAnswer::passthrough`].
+pub async fn run_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> HookAnswer {
     if raw_stdin.len() > MAX_HOOK_STDIN_BYTES {
         tracing::debug!(
             max_bytes = MAX_HOOK_STDIN_BYTES,
             "rejecting oversized hook stdin payload fail-closed"
         );
-        return FAIL_CLOSED_PASSTHROUGH_JSON.to_owned();
+        return HookAnswer::passthrough();
     }
 
     let (redactor, classifier) = match (Redactor::new(), RiskClassifier::new()) {
         (Ok(r), Ok(c)) => (r, c),
         _ => {
             tracing::debug!("failed to initialize redactor/classifier; falling back fail-closed");
-            return FAIL_CLOSED_PASSTHROUGH_JSON.to_owned();
+            return HookAnswer::passthrough();
         }
     };
 
@@ -114,7 +121,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
         Ok(action) => action,
         Err(err) => {
             tracing::debug!(error = %err, "hook payload preparation failed; falling back fail-closed");
-            return FAIL_CLOSED_PASSTHROUGH_JSON.to_owned();
+            return HookAnswer::passthrough();
         }
     };
 
@@ -127,7 +134,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
                     error = %err,
                     "failed to resolve default IPC endpoint; falling back fail-closed"
                 );
-                return FAIL_CLOSED_PASSTHROUGH_JSON.to_owned();
+                return HookAnswer::passthrough();
             }
         },
     };
@@ -144,7 +151,7 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
                     );
                 }
             }
-            FAIL_CLOSED_PASSTHROUGH_JSON.to_owned()
+            HookAnswer::passthrough()
         }
         PreparedHook::Approval {
             agent,
@@ -158,19 +165,23 @@ pub async fn execute_hook_bytes(raw_stdin: &[u8], options: &HookRunOptions) -> S
         )
         .await
         {
-            Ok(result) => format_decision_json_with_redactor(
+            Ok(result) => hook_answer_with_redactor(
                 agent,
                 &event,
                 result.outcome,
                 result.reason.as_deref(),
                 &redactor,
             ),
+            Err(HookIpcError::Unanswered) => {
+                tracing::debug!("no answer to the held ask in time");
+                hook_answer_with_redactor(agent, &event, ApprovalOutcome::TimedOut, None, &redactor)
+            }
             Err(err) => {
                 tracing::debug!(
                     error = %err,
                     "approval IPC exchange failed; falling back fail-closed"
                 );
-                FAIL_CLOSED_PASSTHROUGH_JSON.to_owned()
+                HookAnswer::passthrough()
             }
         },
     }
