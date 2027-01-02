@@ -230,10 +230,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Hides {
-        if !matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::Terminal
-        ) {
+        if !matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal) {
             return Hides::Nothing;
         }
         let (left, width) = mthop_notice_span(window);
@@ -400,7 +397,9 @@ impl WorkspaceView {
             self.jump_to_waiting(pane_id, JumpTrigger::Pointer, window, cx);
         } else {
             self.open_asks_hub(window, cx);
-            self.shared.control_plane.select_ask(&ask_id);
+            self.win
+                .control_plane
+                .select_ask(&self.shared.control_plane, &ask_id);
             self.scroll_asks_hub_to_selected();
         }
         cx.notify();
@@ -422,10 +421,7 @@ impl WorkspaceView {
         let text = self.shared.question_texts.get(&first.ask_id)?;
         let more = shown.len() - 1;
 
-        let terminal = matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::Terminal
-        );
+        let terminal = matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal);
         let bottom = self
             .shared
             .mthop_notice

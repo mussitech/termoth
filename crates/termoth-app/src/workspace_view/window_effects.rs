@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Context, Window};
 use termoth_daemon::AttachedPane;
-use termoth_protocol::{MthopResumeOutcome, PaneId, PaneSummary, TerminalSize};
+use termoth_protocol::{
+    MthopResumeOutcome, PaneId, PaneSummary, TerminalSize, TimelineEventSummary,
+};
 use termoth_ui::layout::ClosePaneOutcome;
 
+use super::deny_field::DenyField;
 use super::{DaemonNotice, PendingResume, STILL_RESUMING, Selection, WorkspaceView};
-use crate::control_plane_state::{ControlPlaneState, SurfaceMode};
+use crate::control_plane_state::{ControlPlaneView, Resolution, SurfaceMode};
 use crate::exact_view::{ExactReply, ExactTarget};
 use crate::runtime::{
     DaemonStamp, FindReply, MthopForgetReply, ResumedPane, SpawnPurpose, same_daemon,
@@ -45,7 +48,8 @@ pub(super) enum WindowEffect {
     /// A connection began or ended: what the window held of the last one goes.
     ConnectionChanged {
         connected: bool,
-        deny_draft: String,
+        /// `false` for a failed attempt of a connection that was never the active one.
+        reset: bool,
     },
     /// The saved layout and the live terminals become the tree.
     Connected(Box<Connection>),
@@ -68,6 +72,7 @@ pub(super) enum WindowEffect {
     /// `before` is the order of the blocking asks before the change.
     AsksChanged {
         before: Vec<String>,
+        resolved: Option<Resolution>,
     },
     /// One terminal's waiting mark, or every one.
     PaneAttention(Option<PaneId>),
@@ -85,7 +90,10 @@ pub(super) enum WindowEffect {
         target: ExactTarget,
         reply: ExactReply,
     },
-    TimelineChanged,
+    Timeline {
+        pane_filter: Option<PaneId>,
+        events: Vec<TimelineEventSummary>,
+    },
     HookRows,
     Notice(DaemonNotice),
     Redraw,
@@ -98,29 +106,13 @@ impl fmt::Debug for WindowEffect {
     }
 }
 
-pub(super) enum PlaneChange {
-    Connected(u64),
-    Lost,
-    /// A failed attempt of a connection that was never the active one.
-    Stale,
-}
-
-/// Resets the control plane for a changed connection. The typed deny reason is taken out first,
-/// as the reset drops it and the window has yet to keep it.
-pub(super) fn change_connection(
-    plane: &mut ControlPlaneState,
-    change: PlaneChange,
-) -> WindowEffect {
-    let deny_draft = std::mem::take(&mut plane.asks_hub.deny_reason_draft);
-    let connected = matches!(change, PlaneChange::Connected(_));
-    match change {
-        PlaneChange::Connected(generation) => plane.on_connected(generation),
-        PlaneChange::Lost => plane.on_disconnected(),
-        PlaneChange::Stale => {}
-    }
-    WindowEffect::ConnectionChanged {
-        connected,
-        deny_draft,
+/// What a connection change does to a window's place in Pending Asks. The field keeps a reason
+/// typed there, for when its approval is listed again.
+fn leave_connection(view: &mut ControlPlaneView, deny: &mut DenyField, reset: bool) {
+    deny.close(&view.asks_hub.deny_reason_draft);
+    view.asks_hub.clear_deny_reason_draft();
+    if reset {
+        view.connection_reset();
     }
 }
 
@@ -144,10 +136,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match effect {
-            WindowEffect::ConnectionChanged {
-                connected,
-                deny_draft,
-            } => {
+            WindowEffect::ConnectionChanged { connected, reset } => {
+                // First: nothing here may read a selection of the old connection.
+                leave_connection(
+                    &mut self.win.control_plane,
+                    &mut self.win.asks_hub_deny,
+                    reset,
+                );
                 self.apply_daemon_build(window, cx);
                 if connected {
                     self.win.notices.connected();
@@ -155,7 +150,6 @@ impl WorkspaceView {
                     // Blurred only: the draft outlives the connection.
                     self.blur_agent_composer();
                 }
-                self.win.asks_hub_deny.close(&deny_draft);
                 self.win.asks_hub_action_guard_until = None;
                 self.win.agent_view_expanded_ask_id = None;
                 self.win.expanded_timeline_events.clear();
@@ -185,7 +179,17 @@ impl WorkspaceView {
                 self.sync_find_summary_from_active_canvas(pane_id, cx);
             }
             WindowEffect::FindAnswered { ticket, reply } => self.find_answered(ticket, reply, cx),
-            WindowEffect::AsksChanged { before } => {
+            WindowEffect::AsksChanged { before, resolved } => {
+                if let Some(resolved) = resolved {
+                    self.win
+                        .control_plane
+                        .resolved(&self.shared.control_plane, resolved);
+                    self.expire_applied_feedback(cx);
+                } else {
+                    self.win
+                        .control_plane
+                        .asks_changed(&self.shared.control_plane);
+                }
                 self.prune_agent_view_expanded_ask();
                 self.arm_asks_hub_action_guard_if_shifted(Some(&before));
                 let _ = self.sync_asks_hub_deny_reason_editing();
@@ -195,10 +199,7 @@ impl WorkspaceView {
             WindowEffect::SeeQuestions => self.observe_mthop_questions(window, cx),
             WindowEffect::PeersRead => self.expire_peer_notice(cx),
             WindowEffect::ResumeSlow => {
-                if matches!(
-                    self.shared.control_plane.surface_mode,
-                    SurfaceMode::AgentView
-                ) {
+                if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
                     self.say_about_resume(STILL_RESUMING);
                 } else {
                     self.win.notices.resume_slow = true;
@@ -213,7 +214,17 @@ impl WorkspaceView {
             WindowEffect::ShowExactCommand { target, reply } => {
                 self.win.exact_view.apply(target, reply);
             }
-            WindowEffect::TimelineChanged => self.prune_expanded_timeline_events(),
+            WindowEffect::Timeline {
+                pane_filter,
+                events,
+            } => {
+                self.win.control_plane.apply_timeline(
+                    &mut self.shared.control_plane,
+                    pane_filter,
+                    events,
+                );
+                self.prune_expanded_timeline_events();
+            }
             WindowEffect::HookRows => self.refresh_hook_inspector_rows(),
             WindowEffect::Notice(notice) => self.win.notices.daemon_failed(notice),
             WindowEffect::Redraw => cx.notify(),
@@ -383,10 +394,7 @@ impl WorkspaceView {
                     self.find_pane_attached(pane_id, cx);
                     if self.win.workspace.active_pane() == Some(pane_id)
                         && !self.has_modal_or_inline_focus()
-                        && matches!(
-                            self.shared.control_plane.surface_mode,
-                            SurfaceMode::Terminal
-                        )
+                        && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
                     {
                         self.focus_active_canvas(window, cx);
                     }
@@ -439,10 +447,7 @@ impl WorkspaceView {
         }
         if self.win.workspace.active_pane() == Some(pane_id)
             && !self.has_modal_or_inline_focus()
-            && matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::Terminal
-            )
+            && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
         {
             self.focus_active_canvas(window, cx);
         }
@@ -526,20 +531,22 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlPlaneState, PlaneChange, WindowEffect, change_connection};
+    use super::{ControlPlaneView, DenyField, leave_connection};
 
-    /// The reset of the control plane drops the draft, so it leaves with the effect first.
+    /// The reset drops the draft, so the field takes it first.
     #[test]
     fn a_typed_deny_reason_survives_a_connection_change() {
-        for change in [PlaneChange::Lost, PlaneChange::Connected(2)] {
-            let mut plane = ControlPlaneState::default();
-            plane.asks_hub.deny_reason_draft = "not on this branch".to_owned();
-            let effect = change_connection(&mut plane, change);
-            assert!(matches!(
-                effect,
-                WindowEffect::ConnectionChanged { deny_draft, .. }
-                    if deny_draft == "not on this branch"
-            ));
+        for reset in [true, false] {
+            let mut view = ControlPlaneView::default();
+            let mut deny = DenyField::default();
+            deny.open("approval-1".to_owned(), None);
+            view.asks_hub.deny_reason_draft = "not on this branch".to_owned();
+            leave_connection(&mut view, &mut deny, reset);
+            assert_eq!(view.asks_hub.deny_reason_draft, "");
+            assert_eq!(
+                deny.open("approval-1".to_owned(), None).as_deref(),
+                Some("not on this branch")
+            );
         }
     }
 }

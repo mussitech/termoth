@@ -78,9 +78,7 @@ use self::settings_screen::SettingsScreen;
 use self::shared_state::SharedState;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
-use self::window_effects::{
-    Connection, PlaneChange, ResumeAnswer, Spawned, WindowEffect, change_connection,
-};
+use self::window_effects::{Connection, ResumeAnswer, Spawned, WindowEffect};
 use self::window_state::WindowState;
 use self::workspace_close::CloseTarget;
 use crate::app_model::{AppLink, AppModel, Ids, ShowsChoices as _};
@@ -152,9 +150,9 @@ use crate::chrome::{
     ui_label_font,
 };
 use crate::control_plane_state::{
-    ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HookHistoryUpdate,
-    MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SurfaceMode, agent_question_parties,
-    is_ask_resolvable, same_run,
+    ControlPlaneState, ControlPlaneView, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT,
+    HookHistoryUpdate, MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SurfaceMode,
+    agent_question_parties, is_ask_resolvable, same_run,
 };
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{GitBridge, GitSnapshotCache, format_head_ref, is_broken_worktree};
@@ -648,10 +646,7 @@ impl WorkspaceView {
         // or the window regains OS activation so the active terminal cursor stays solid.
         let focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
             if !this.has_modal_or_inline_focus()
-                && matches!(
-                    this.shared.control_plane.surface_mode,
-                    SurfaceMode::Terminal
-                )
+                && matches!(this.win.control_plane.surface_mode, SurfaceMode::Terminal)
                 && this
                     .win
                     .workspace
@@ -849,6 +844,7 @@ impl WorkspaceView {
             },
             win: WindowState {
                 focus_handle,
+                control_plane: ControlPlaneView::default(),
                 workspace: WorkspaceTree::new(),
                 daemon_restart_dialog: None,
                 notices: FooterNotices::default(),
@@ -999,15 +995,12 @@ impl WorkspaceView {
     fn sync_control_plane_active(&self) {
         self.shared
             .daemon
-            .set_control_plane_active(self.shared.control_plane.is_control_plane_active());
+            .set_control_plane_active(self.win.control_plane.is_control_plane_active());
     }
 
     const fn is_approval_surface_visible(&self) -> bool {
-        self.shared.control_plane.asks_hub.open
-            || matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::AgentView
-            )
+        self.win.control_plane.asks_hub.open
+            || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
     }
 
     fn blur_agent_composer(&mut self) -> bool {
@@ -1077,7 +1070,7 @@ impl WorkspaceView {
         self.reset_peer_list_state();
         self.shared.quota.close_sheet();
         self.win.agent_view_expanded_ask_id = None;
-        self.shared
+        self.win
             .control_plane
             .set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -1095,7 +1088,11 @@ impl WorkspaceView {
         if self.win.agent_composer_target == Some(pane_id) {
             self.release_agent_composer_target();
         }
-        if self.shared.control_plane.on_pane_closed(pane_id) {
+        if self
+            .win
+            .control_plane
+            .pane_closed(&mut self.shared.control_plane, pane_id)
+        {
             self.win.expanded_timeline_events.clear();
             self.shared
                 .daemon
@@ -1178,9 +1175,9 @@ impl WorkspaceView {
             self.win.context_menu.is_some(),
             self.win.palette.open,
             self.win.monitor_modal_open,
-            self.shared.control_plane.asks_hub.open,
-            self.shared.control_plane.settings_shown,
-            self.shared.control_plane.inspector_open,
+            self.win.control_plane.asks_hub.open,
+            self.win.control_plane.settings_shown,
+            self.win.control_plane.inspector_open,
             self.win.daemon_restart_dialog.is_some(),
             self.win.peer_forget.dialog.is_some(),
             self.win.update.dialog_open(),
@@ -1237,10 +1234,7 @@ impl WorkspaceView {
 
     fn sync_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal_or_inline_focus()
-            || matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::AgentView
-            )
+            || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
         {
             window.focus(&self.win.focus_handle, cx);
         } else {
@@ -1265,9 +1259,9 @@ impl WorkspaceView {
             self.end_find(cx);
         }
         self.win.question_dismiss.close_dialog();
-        if self.shared.control_plane.asks_hub.open {
+        if self.win.control_plane.asks_hub.open {
             self.cancel_asks_hub_deny_reason_editing();
-            self.shared.control_plane.close_asks_hub();
+            self.win.control_plane.close_asks_hub();
             if !self.is_approval_surface_visible() {
                 self.win.asks_hub_action_guard_until = None;
             }
@@ -2231,7 +2225,7 @@ impl WorkspaceView {
         };
         // With no tab row to click, the header is also how an empty workspace gets selected; and
         // from Settings it shows the workspace's terminal.
-        let from_settings = self.shared.control_plane.settings_shown;
+        let from_settings = self.win.control_plane.settings_shown;
         if empty || from_settings {
             self.switch_workspace(project_id, window, cx);
         }
@@ -2401,10 +2395,10 @@ impl WorkspaceView {
 
     /// Requests the exact command of the card now open, and drops any other.
     fn sync_exact_command(&mut self) {
-        let target = self
-            .shared
-            .control_plane
-            .exact_target(self.win.agent_view_expanded_ask_id.as_deref());
+        let target = self.win.control_plane.exact_target(
+            &self.shared.control_plane,
+            self.win.agent_view_expanded_ask_id.as_deref(),
+        );
         if let Some(target) = self.win.exact_view.sync(target) {
             self.shared.daemon.request_exact_command(target);
         }
@@ -2422,7 +2416,11 @@ impl WorkspaceView {
 
     fn set_timeline_filter(&mut self, pane_id: Option<PaneId>) {
         let target = pane_id.filter(|pid| self.win.workspace.contains_pane(*pid));
-        if self.shared.control_plane.set_timeline_filter_pane(target) {
+        if self
+            .win
+            .control_plane
+            .set_timeline_filter_pane(&mut self.shared.control_plane, target)
+        {
             self.win.expanded_timeline_events.clear();
             self.reconcile_agent_composer_target();
             self.shared
@@ -2432,7 +2430,7 @@ impl WorkspaceView {
     }
 
     fn toggle_timeline_filter_pane(&mut self, pane_id: PaneId) {
-        if self.shared.control_plane.timeline_filter_pane == Some(pane_id) {
+        if self.win.control_plane.timeline_filter_pane == Some(pane_id) {
             self.set_timeline_filter(None);
         } else {
             self.set_timeline_filter(Some(pane_id));
@@ -2467,7 +2465,7 @@ impl WorkspaceView {
     }
 
     fn resolve_agent_composer_target_pane(&self) -> Option<PaneId> {
-        self.shared
+        self.win
             .control_plane
             .timeline_filter_pane
             .filter(|pid| self.win.workspace.contains_pane(*pid))
@@ -2481,10 +2479,7 @@ impl WorkspaceView {
 
     fn focus_agent_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal_or_inline_focus()
-            || !matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::AgentView
-            )
+            || !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
             || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
             || self.redactor.is_none()
         {
@@ -2527,10 +2522,7 @@ impl WorkspaceView {
 
     fn paste_into_agent_composer(&mut self, cx: &App) -> bool {
         if !self.win.agent_composer_focused
-            || !matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::AgentView
-            )
+            || !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
             || !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
             || self.redactor.is_none()
         {
@@ -2563,10 +2555,8 @@ impl WorkspaceView {
         expected_target: PaneId,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::AgentView
-        ) || self.has_modal_or_inline_focus()
+        if !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
+            || self.has_modal_or_inline_focus()
         {
             return false;
         }
@@ -2626,12 +2616,7 @@ impl WorkspaceView {
     }
 
     fn scroll_asks_hub_to_selected(&self) {
-        if let Some(selected_id) = self
-            .shared
-            .control_plane
-            .asks_hub
-            .selected_ask_id
-            .as_deref()
+        if let Some(selected_id) = self.win.control_plane.asks_hub.selected_ask_id.as_deref()
             && let Some(idx) = self
                 .shared
                 .control_plane
@@ -2667,13 +2652,13 @@ impl WorkspaceView {
     fn cancel_asks_hub_deny_reason_editing(&mut self) {
         self.win
             .asks_hub_deny
-            .close(&self.shared.control_plane.asks_hub.deny_reason_draft);
-        self.shared.control_plane.asks_hub.clear_deny_reason_draft();
+            .close(&self.win.control_plane.asks_hub.deny_reason_draft);
+        self.win.control_plane.asks_hub.clear_deny_reason_draft();
     }
 
     fn end_asks_hub_deny_reason_editing(&mut self) {
         self.win.asks_hub_deny.end();
-        self.shared.control_plane.asks_hub.clear_deny_reason_draft();
+        self.win.control_plane.asks_hub.clear_deny_reason_draft();
     }
 
     fn payload_of(&self, ask_id: &str) -> Option<[u8; 32]> {
@@ -2697,19 +2682,19 @@ impl WorkspaceView {
     /// Only the person asks for the field: "Deny with reason…".
     fn begin_deny_reason(&mut self, ask_id: String) {
         self.act_on_ask(&ask_id);
-        if !self.shared.control_plane.select_ask(&ask_id)
+        if !self
+            .win
+            .control_plane
+            .select_ask(&self.shared.control_plane, &ask_id)
             || !self.ask_is_actionable(&ask_id)
             || self.win.asks_hub_deny.editing() == Some(ask_id.as_str())
         {
             return;
         }
-        self.shared.control_plane.asks_hub.clear_deny_reason_draft();
+        self.win.control_plane.asks_hub.clear_deny_reason_draft();
         let payload = self.payload_of(&ask_id);
         if let Some(kept) = self.win.asks_hub_deny.open(ask_id, payload) {
-            self.shared
-                .control_plane
-                .asks_hub
-                .set_deny_reason_draft(&kept);
+            self.win.control_plane.asks_hub.set_deny_reason_draft(&kept);
         }
     }
 
@@ -2718,12 +2703,7 @@ impl WorkspaceView {
     fn sync_asks_hub_deny_reason_editing(&mut self) -> Option<String> {
         let editing = self.win.asks_hub_deny.editing().map(str::to_owned);
         let editing = editing.filter(|id| {
-            let still_valid = self
-                .shared
-                .control_plane
-                .asks_hub
-                .selected_ask_id
-                .as_deref()
+            let still_valid = self.win.control_plane.asks_hub.selected_ask_id.as_deref()
                 == Some(id.as_str())
                 && self.ask_is_actionable(id)
                 && self.payload_of(id) == self.win.asks_hub_deny.payload_sha256();
@@ -2745,25 +2725,27 @@ impl WorkspaceView {
 
     fn open_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
-        self.shared.control_plane.open_asks_hub();
+        self.win
+            .control_plane
+            .open_asks_hub(&self.shared.control_plane);
         self.win.asks_hub_generation = self.win.asks_hub_generation.wrapping_add(1);
         self.win
             .asks_hub_deny
-            .list_opened(&self.shared.control_plane.asks_hub.deny_reason_draft);
-        self.shared.control_plane.asks_hub.clear_deny_reason_draft();
+            .list_opened(&self.win.control_plane.asks_hub.deny_reason_draft);
+        self.win.control_plane.asks_hub.clear_deny_reason_draft();
         self.arm_approval_surface_mount_guard();
         self.scroll_asks_hub_to_selected();
         self.dismiss_on_hub_opened(cx);
         self.sync_control_plane_active();
         self.shared
             .daemon
-            .refresh_control_plane(self.shared.control_plane.timeline_filter_pane);
+            .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
         self.sync_focus(window, cx);
     }
 
     fn close_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_asks_hub_deny_reason_editing();
-        self.shared.control_plane.close_asks_hub();
+        self.win.control_plane.close_asks_hub();
         if !self.is_approval_surface_visible() {
             self.win.asks_hub_action_guard_until = None;
         }
@@ -2772,7 +2754,7 @@ impl WorkspaceView {
     }
 
     fn toggle_asks_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shared.control_plane.asks_hub.open {
+        if self.win.control_plane.asks_hub.open {
             self.close_asks_hub(window, cx);
         } else {
             self.open_asks_hub(window, cx);
@@ -2783,14 +2765,14 @@ impl WorkspaceView {
         self.dismiss_inline_rename_if_active(window, cx);
         // Asking for a surface leaves Settings, which covers it.
         self.leave_settings(window, cx);
-        if self.shared.control_plane.surface_mode == mode {
+        if self.win.control_plane.surface_mode == mode {
             self.sync_focus(window, cx);
             return;
         }
         if matches!(mode, SurfaceMode::AgentView) && self.win.find_bar.open {
             self.end_find(cx);
         }
-        self.shared.control_plane.set_surface_mode(mode);
+        self.win.control_plane.set_surface_mode(mode);
         self.shared.quota.close_sheet();
         if matches!(mode, SurfaceMode::AgentView) {
             self.read_quota(false);
@@ -2809,13 +2791,13 @@ impl WorkspaceView {
         if matches!(mode, SurfaceMode::AgentView) {
             self.shared
                 .daemon
-                .refresh_control_plane(self.shared.control_plane.timeline_filter_pane);
+                .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
         }
         self.sync_focus(window, cx);
     }
 
     fn toggle_surface_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.shared.control_plane.surface_mode {
+        let next = match self.win.control_plane.surface_mode {
             SurfaceMode::Terminal => SurfaceMode::AgentView,
             SurfaceMode::AgentView => SurfaceMode::Terminal,
         };
@@ -2840,8 +2822,15 @@ impl WorkspaceView {
         if self.win.asks_hub_deny.editing() != Some(ask_id) {
             self.cancel_asks_hub_deny_reason_editing();
         }
-        let _ = self.shared.control_plane.select_ask(ask_id);
-        let Some(req) = self.shared.control_plane.begin_resolution(ask_id, decision) else {
+        let _ = self
+            .win
+            .control_plane
+            .select_ask(&self.shared.control_plane, ask_id);
+        let Some(req) = self.win.control_plane.begin_resolution(
+            &mut self.shared.control_plane,
+            ask_id,
+            decision,
+        ) else {
             return;
         };
         // Sent from its own field.
@@ -2887,12 +2876,12 @@ impl WorkspaceView {
         self.win.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
         self.cancel_asks_hub_deny_reason_editing();
-        self.shared.control_plane.close_asks_hub();
+        self.win.control_plane.close_asks_hub();
         self.clear_agent_composer();
         self.reset_peer_list_state();
         self.shared.quota.close_sheet();
         self.win.agent_view_expanded_ask_id = None;
-        self.shared
+        self.win
             .control_plane
             .set_surface_mode(SurfaceMode::Terminal);
         if !self.is_approval_surface_visible() {
@@ -2920,7 +2909,7 @@ impl WorkspaceView {
 
     fn open_hook_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient_overlays(cx);
-        self.shared.control_plane.inspector_open = true;
+        self.win.control_plane.inspector_open = true;
         self.win
             .hook_inspector
             .reset(!cx.global::<TermothTheme>().source.reduced_motion);
@@ -2936,10 +2925,10 @@ impl WorkspaceView {
 
     /// Closes the panel and returns the history poll to its small page.
     fn release_hook_inspector(&mut self) {
-        if !self.shared.control_plane.inspector_open {
+        if !self.win.control_plane.inspector_open {
             return;
         }
-        self.shared.control_plane.inspector_open = false;
+        self.win.control_plane.inspector_open = false;
         self.shared.control_plane.release_hook_history();
         self.shared
             .daemon
@@ -2954,7 +2943,7 @@ impl WorkspaceView {
 
     /// Redacts the titles of the named panes again only when a raw title changed.
     fn sync_hook_pane_labels(&mut self) {
-        if !self.shared.control_plane.inspector_open {
+        if !self.win.control_plane.inspector_open {
             return;
         }
         let open: Vec<PaneId> = self
@@ -3001,7 +2990,7 @@ impl WorkspaceView {
     }
 
     fn refresh_hook_inspector_rows(&mut self) {
-        if self.shared.control_plane.inspector_open {
+        if self.win.control_plane.inspector_open {
             self.win.hook_inspector.set_events(
                 &self.shared.control_plane.hook_events,
                 self.shared.control_plane.hook_instance,
@@ -3209,22 +3198,16 @@ impl WorkspaceView {
         if filtered.is_empty() {
             return false;
         }
-        let mut next = self.shared.control_plane.asks_hub.deny_reason_draft.clone();
+        let mut next = self.win.control_plane.asks_hub.deny_reason_draft.clone();
         next.push_str(&filtered);
-        self.shared
-            .control_plane
-            .asks_hub
-            .set_deny_reason_draft(&next);
+        self.win.control_plane.asks_hub.set_deny_reason_draft(&next);
         true
     }
 
     fn pop_deny_reason_char(&mut self) -> bool {
-        let mut next = self.shared.control_plane.asks_hub.deny_reason_draft.clone();
+        let mut next = self.win.control_plane.asks_hub.deny_reason_draft.clone();
         if next.pop().is_some() {
-            self.shared
-                .control_plane
-                .asks_hub
-                .set_deny_reason_draft(&next);
+            self.win.control_plane.asks_hub.set_deny_reason_draft(&next);
             true
         } else {
             false
@@ -3305,7 +3288,7 @@ impl WorkspaceView {
 
     fn person_at(&self) -> PersonAt {
         PersonAt {
-            surface: self.shared.control_plane.surface_mode,
+            surface: self.win.control_plane.surface_mode,
             project: self.win.workspace.active_project_id(),
             pane: self.win.workspace.active_pane(),
             presses: self.win.presses,
@@ -3360,10 +3343,7 @@ impl WorkspaceView {
     /// footer, which stays until dismissed.
     fn say_about_resume(&mut self, text: impl Into<SharedString>) {
         let text = text.into();
-        if matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::AgentView
-        ) {
+        if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
             self.win.peer_notice = Some(PeerNotice { text, expiry: None });
             // The notice stays until a few seconds after the new list is in.
             self.shared.daemon.list_mthop_peers();
@@ -3460,10 +3440,9 @@ impl WorkspaceView {
             let fade = loop {
                 cx.background_executor().timer(wait).await;
                 let fade = this.update_in(cx, |view, window, cx| {
-                    let held = matches!(
-                        view.shared.control_plane.surface_mode,
-                        SurfaceMode::AgentView
-                    ) && view.win.peer_list_area.holds_pointer(window);
+                    let held =
+                        matches!(view.win.control_plane.surface_mode, SurfaceMode::AgentView)
+                            && view.win.peer_list_area.holds_pointer(window);
                     (!held).then(|| {
                         view.win.peer_forget.fading = true;
                         cx.notify();
@@ -3794,6 +3773,7 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.win.expanded_timeline_events.clear();
         self.shared.control_plane.on_disconnected();
+        self.win.control_plane.connection_reset();
         self.shared.question_texts.clear();
         self.refresh_hook_inspector_rows();
         self.sync_all_pane_attention(cx);
@@ -3946,10 +3926,7 @@ impl WorkspaceView {
                 // Until `Connected` is handled, a canvas may hold another daemon's pane id.
                 if !matches!(self.shared.daemon_state, DaemonConnectionState::Connected)
                     || self.has_modal_or_inline_focus()
-                    || matches!(
-                        self.shared.control_plane.surface_mode,
-                        SurfaceMode::AgentView
-                    )
+                    || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
                 }
@@ -4002,9 +3979,9 @@ impl WorkspaceView {
             TerminalCanvasEvent::ScrollLines(lines) => {
                 if self.win.palette.open
                     || self.win.monitor_modal_open
-                    || self.shared.control_plane.asks_hub.open
-                    || self.shared.control_plane.settings_shown
-                    || self.shared.control_plane.inspector_open
+                    || self.win.control_plane.asks_hub.open
+                    || self.win.control_plane.settings_shown
+                    || self.win.control_plane.inspector_open
                     || self.win.context_menu.is_some()
                     || self.win.daemon_restart_dialog.is_some()
                     || self.win.peer_forget.dialog.is_some()
@@ -4012,10 +3989,7 @@ impl WorkspaceView {
                     || self.win.workspace_close.is_some()
                     || self.win.pastes.dialog.is_some()
                     || self.shared.quota.sheet_open()
-                    || matches!(
-                        self.shared.control_plane.surface_mode,
-                        SurfaceMode::AgentView
-                    )
+                    || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     return;
                 }
@@ -4024,20 +3998,14 @@ impl WorkspaceView {
             TerminalCanvasEvent::Scroll(to) => self.shared.daemon.scroll_pane(pane_id, *to),
             TerminalCanvasEvent::ContextMenu(position) => {
                 if !self.has_overlay()
-                    && !matches!(
-                        self.shared.control_plane.surface_mode,
-                        SurfaceMode::AgentView
-                    )
+                    && !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
                 {
                     self.open_terminal_menu(pane_id, *position, window, cx);
                 }
             }
             TerminalCanvasEvent::Mouse(input) => {
                 let covered = self.has_overlay()
-                    || matches!(
-                        self.shared.control_plane.surface_mode,
-                        SurfaceMode::AgentView
-                    );
+                    || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView);
                 if !covered || matches!(input, MouseInput::Release { .. }) {
                     if matches!(input, MouseInput::Press { .. } | MouseInput::Wheel { .. }) {
                         self.shared.resume.memory.note_input(pane_id);
@@ -4129,10 +4097,13 @@ impl WorkspaceView {
                 self.shared.daemon_error = None;
                 self.shared.daemon_build = daemon_build;
                 self.shared.truncated_ask_ids.clear();
-                effects.push(change_connection(
-                    &mut self.shared.control_plane,
-                    PlaneChange::Connected(connection_generation),
-                ));
+                self.shared
+                    .control_plane
+                    .on_connected(connection_generation);
+                effects.push(WindowEffect::ConnectionChanged {
+                    connected: true,
+                    reset: true,
+                });
                 self.shared.mthop_notice.questions.reconnected();
                 // A wait that went on while disconnected has no known start.
                 self.shared.waiting_seen_ms.clear();
@@ -4164,17 +4135,19 @@ impl WorkspaceView {
                 self.shared.daemon_build = DaemonBuild::Current;
                 self.shared.truncated_ask_ids.clear();
                 self.shared.daemon_error = Some(self.sanitize(&message));
-                let change = if self
+                // A failed attempt of a connection never active resets nothing.
+                let reset = self
                     .shared
                     .control_plane
-                    .accepts_generation(connection_generation)
-                {
+                    .accepts_generation(connection_generation);
+                if reset {
                     self.shared.question_texts.clear();
-                    PlaneChange::Lost
-                } else {
-                    PlaneChange::Stale
-                };
-                effects.push(change_connection(&mut self.shared.control_plane, change));
+                    self.shared.control_plane.on_disconnected();
+                }
+                effects.push(WindowEffect::ConnectionChanged {
+                    connected: false,
+                    reset,
+                });
                 self.reset_connection_tracking(cx);
                 if retry {
                     self.shared.daemon.wait_for_daemon(connection_generation);
@@ -4194,10 +4167,11 @@ impl WorkspaceView {
                 self.shared.daemon_embedded = false;
                 self.shared.daemon_build = DaemonBuild::Current;
                 self.shared.truncated_ask_ids.clear();
-                effects.push(change_connection(
-                    &mut self.shared.control_plane,
-                    PlaneChange::Lost,
-                ));
+                self.shared.control_plane.on_disconnected();
+                effects.push(WindowEffect::ConnectionChanged {
+                    connected: false,
+                    reset: true,
+                });
                 self.shared.resume.connection_lost();
                 self.shared.question_texts.clear();
                 self.reset_connection_tracking(cx);
@@ -4469,7 +4443,10 @@ impl WorkspaceView {
                             .insert(format!("approval-{}", request.approval_id.0));
                     }
                     self.prune_truncated_ask_ids();
-                    effects.push(WindowEffect::AsksChanged { before });
+                    effects.push(WindowEffect::AsksChanged {
+                        before,
+                        resolved: None,
+                    });
                     if let Some(pane_id) = target_pane {
                         if !was_waiting {
                             self.note_waiting_started(pane_id);
@@ -4525,15 +4502,17 @@ impl WorkspaceView {
                 let before = self.blocking_ask_order();
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.shared.control_plane.pane_for_approval(approval_id);
-                self.shared.control_plane.on_approval_resolved(
+                let resolved = self.shared.control_plane.on_approval_resolved(
                     approval_id,
                     applied,
                     safe_reason,
                     Some(event_seq),
                 );
-                self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
-                effects.push(WindowEffect::AsksChanged { before });
+                effects.push(WindowEffect::AsksChanged {
+                    before,
+                    resolved: Some(resolved),
+                });
                 effects.push(WindowEffect::PaneAttention(affected_pane));
             }
             DaemonUiEvent::PendingAsksSnapshot {
@@ -4567,7 +4546,10 @@ impl WorkspaceView {
                 if self.shared.control_plane.snapshot_generation != prev_gen {
                     self.shared.truncated_ask_ids.extend(snapshot_truncated_ids);
                     self.prune_truncated_ask_ids();
-                    effects.push(WindowEffect::AsksChanged { before });
+                    effects.push(WindowEffect::AsksChanged {
+                        before,
+                        resolved: None,
+                    });
                     effects.push(WindowEffect::PaneAttention(None));
                     self.refresh_question_texts();
                     effects.push(WindowEffect::SeeQuestions);
@@ -4673,8 +4655,10 @@ impl WorkspaceView {
                     ev.kind = self.sanitize_control_plane_text(&ev.kind, MAX_PROTOCOL_TAG_BYTES);
                     ev.summary = self.sanitize_control_plane_multiline(&ev.summary);
                 }
-                self.shared.control_plane.apply_timeline(pane_id, events);
-                effects.push(WindowEffect::TimelineChanged);
+                effects.push(WindowEffect::Timeline {
+                    pane_filter: pane_id,
+                    events,
+                });
             }
             DaemonUiEvent::HookHistorySnapshot {
                 update,
@@ -4692,7 +4676,7 @@ impl WorkspaceView {
                 if matches!(update, HookHistoryUpdate::New { .. })
                     && !self.shared.control_plane.hook_events_loaded
                 {
-                    let limit = if self.shared.control_plane.inspector_open {
+                    let limit = if self.shared.control_plane.holds_full_history() {
                         u32::try_from(MAX_HOOK_EVENTS).unwrap_or(u32::MAX)
                     } else {
                         DEFAULT_HOOK_EVENTS_LIMIT
@@ -4734,15 +4718,17 @@ impl WorkspaceView {
                 let before = self.blocking_ask_order();
                 let safe_reason = reason.as_deref().map(|r| self.sanitize(r));
                 let affected_pane = self.shared.control_plane.pane_for_approval(approval_id);
-                self.shared.control_plane.on_approval_resolution_outcome(
+                let resolved = self.shared.control_plane.on_approval_resolution_outcome(
                     approval_id,
                     kind,
                     safe_reason,
                     event_seq,
                 );
-                self.expire_applied_feedback(cx);
                 self.prune_truncated_ask_ids();
-                effects.push(WindowEffect::AsksChanged { before });
+                effects.push(WindowEffect::AsksChanged {
+                    before,
+                    resolved: Some(resolved),
+                });
                 effects.push(WindowEffect::PaneAttention(affected_pane));
             }
             DaemonUiEvent::ExactCommand { target, reply } => {
@@ -5557,7 +5543,7 @@ impl WorkspaceView {
 
     fn action_close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // On screen, Settings is the active tab: closing closes it, not a terminal under it.
-        if self.shared.control_plane.settings_shown {
+        if self.win.control_plane.settings_shown {
             self.close_settings_tab(window, cx);
             return;
         }
@@ -6100,13 +6086,10 @@ impl WorkspaceView {
             PaletteCommand::RefreshControlPlane => {
                 self.shared
                     .daemon
-                    .refresh_control_plane(self.shared.control_plane.timeline_filter_pane);
+                    .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
             }
             PaletteCommand::FindInTerminal => {
-                if matches!(
-                    self.shared.control_plane.surface_mode,
-                    SurfaceMode::AgentView
-                ) {
+                if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
                     self.set_surface_mode(SurfaceMode::Terminal, window, cx);
                 }
                 self.open_find_bar(window, cx);
@@ -6134,10 +6117,7 @@ impl WorkspaceView {
         if self.win.workspace.active_pane() != Some(pane_id)
             || !self.shared.panes.contains_key(&pane_id)
             || self.has_modal_or_inline_focus()
-            || !matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::Terminal
-            )
+            || !matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
         {
             return false;
         }
@@ -6413,13 +6393,13 @@ impl WorkspaceView {
             }
         }
 
-        if self.shared.control_plane.inspector_open {
+        if self.win.control_plane.inspector_open {
             self.handle_hook_inspector_key(event, window, cx);
             return;
         }
 
         // Paging the exact command never moves the selection or types into the deny reason.
-        if self.shared.control_plane.asks_hub.open
+        if self.win.control_plane.asks_hub.open
             && matches!(key, "pageup" | "pagedown")
             && self
                 .win
@@ -6432,7 +6412,7 @@ impl WorkspaceView {
         }
 
         // 4. Pending Asks Hub modal captures navigation, CAS approve/deny, inspect, jump, and Esc.
-        if self.shared.control_plane.asks_hub.open {
+        if self.win.control_plane.asks_hub.open {
             if self.win.asks_hub_deny.editing().is_some() {
                 let Some(editing_ask_id) = self.sync_asks_hub_deny_reason_editing() else {
                     // Target ask disappeared, changed, or became non-actionable while editing:
@@ -6463,22 +6443,12 @@ impl WorkspaceView {
                             && !mods.platform
                             && !mods.alt
                             && !mods.shift
-                            && self
-                                .shared
-                                .control_plane
-                                .asks_hub
-                                .selected_ask_id
-                                .as_deref()
+                            && self.win.control_plane.asks_hub.selected_ask_id.as_deref()
                                 == Some(editing_ask_id.as_str())
                             && self.ask_is_actionable(&editing_ask_id)
                         {
                             self.resolve_ask_decision(&editing_ask_id, ApprovalDecision::Deny);
-                        } else if self
-                            .shared
-                            .control_plane
-                            .asks_hub
-                            .selected_ask_id
-                            .as_deref()
+                        } else if self.win.control_plane.asks_hub.selected_ask_id.as_deref()
                             != Some(editing_ask_id.as_str())
                             || !self.ask_is_actionable(&editing_ask_id)
                         {
@@ -6490,7 +6460,7 @@ impl WorkspaceView {
                     }
                     "backspace" | "delete" => {
                         if mods.platform || mods.control {
-                            self.shared.control_plane.asks_hub.clear_deny_reason_draft();
+                            self.win.control_plane.asks_hub.clear_deny_reason_draft();
                         } else {
                             self.pop_deny_reason_char();
                         }
@@ -6539,9 +6509,13 @@ impl WorkspaceView {
                         self.win.asks_hub_deny.act();
                     }
                     if key == "up" {
-                        self.shared.control_plane.select_prev_ask();
+                        self.win
+                            .control_plane
+                            .select_prev_ask(&self.shared.control_plane);
                     } else {
-                        self.shared.control_plane.select_next_ask();
+                        self.win
+                            .control_plane
+                            .select_next_ask(&self.shared.control_plane);
                     }
                     self.scroll_asks_hub_to_selected();
                     cx.stop_propagation();
@@ -6551,9 +6525,9 @@ impl WorkspaceView {
                 "enter" => {
                     if self.win.asks_hub_deny.shortcut(key) == Some(HubShortcut::Jump)
                         && let Some(pane_id) = self
-                            .shared
+                            .win
                             .control_plane
-                            .selected_ask()
+                            .selected_ask(&self.shared.control_plane)
                             .and_then(|ask| ask.pane_id)
                             .filter(|pid| self.win.workspace.contains_pane(*pid))
                     {
@@ -6574,9 +6548,9 @@ impl WorkspaceView {
                             self.win.asks_hub_deny.shortcut(&key.to_ascii_lowercase())
                     {
                         let selected = self
-                            .shared
+                            .win
                             .control_plane
-                            .selected_ask()
+                            .selected_ask(&self.shared.control_plane)
                             .map(|a| a.ask_id.clone());
                         if matches!(shortcut, HubShortcut::Approve | HubShortcut::Deny) {
                             // Also when the decision is refused: a held key does not retry.
@@ -6594,7 +6568,9 @@ impl WorkspaceView {
                                 self.resolve_ask_decision(&ask_id, ApprovalDecision::Deny);
                             }
                             (HubShortcut::Inspect, Some(ask_id)) => {
-                                self.shared.control_plane.toggle_inspect_ask(&ask_id);
+                                self.win
+                                    .control_plane
+                                    .toggle_inspect_ask(&self.shared.control_plane, &ask_id);
                             }
                             (HubShortcut::Dismiss, Some(ask_id)) => {
                                 self.ask_dismiss_questions(Some(&ask_id));
@@ -6613,7 +6589,7 @@ impl WorkspaceView {
         }
 
         // 5. Settings takes the keys, and gives back the shortcuts that lead elsewhere.
-        if self.shared.control_plane.settings_shown
+        if self.win.control_plane.settings_shown
             && !self.win.monitor_modal_open
             && self.handle_settings_key(ks, window, cx)
         {
@@ -6645,10 +6621,7 @@ impl WorkspaceView {
         // Linux/Windows so raw `Ctrl+W/D/B/F/K/T/N/C` always pass untouched to shell/tmux/vim).
         // When `AgentView` is active, terminal-pane shortcuts are strictly blocked so keystrokes
         // never mutate or paste into a hidden PTY behind the control-plane surface.
-        let in_agent_view = matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::AgentView
-        );
+        let in_agent_view = matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView);
 
         if in_agent_view
             && matches!(key, "pageup" | "pagedown")
@@ -7276,7 +7249,7 @@ impl WorkspaceView {
             None => (None, None),
         };
         // The breadcrumb names what is on screen.
-        let (active_workspace, active_tab) = if self.shared.control_plane.settings_shown {
+        let (active_workspace, active_tab) = if self.win.control_plane.settings_shown {
             (None, Some(SharedString::from("Settings")))
         } else {
             (active_workspace, active_tab)
@@ -7288,11 +7261,11 @@ impl WorkspaceView {
             window_width,
             active_workspace,
             active_tab,
-            surface_mode: self.shared.control_plane.surface_mode,
+            surface_mode: self.win.control_plane.surface_mode,
             pending_asks_count: self.shared.control_plane.actionable_ask_count(),
             highest_ask_priority: self.shared.control_plane.highest_priority(),
-            asks_hub_open: self.shared.control_plane.asks_hub.open,
-            settings_shown: self.shared.control_plane.settings_shown,
+            asks_hub_open: self.win.control_plane.asks_hub.open,
+            settings_shown: self.win.control_plane.settings_shown,
             update: self.app.model.read(cx).updates().notice(),
         }
     }
@@ -7379,7 +7352,7 @@ impl WorkspaceView {
     }
 
     fn build_asks_hub_feedback(&self) -> Option<AsksHubFeedback> {
-        self.shared
+        self.win
             .control_plane
             .asks_hub
             .last_feedback
@@ -7398,18 +7371,8 @@ impl WorkspaceView {
     }
 
     fn build_asks_hub_model(&self) -> AsksHubModel {
-        let selected_id = self
-            .shared
-            .control_plane
-            .asks_hub
-            .selected_ask_id
-            .as_deref();
-        let expanded_id = self
-            .shared
-            .control_plane
-            .asks_hub
-            .expanded_ask_id
-            .as_deref();
+        let selected_id = self.win.control_plane.asks_hub.selected_ask_id.as_deref();
+        let expanded_id = self.win.control_plane.asks_hub.expanded_ask_id.as_deref();
 
         let items = self
             .shared
@@ -7426,7 +7389,7 @@ impl WorkspaceView {
         });
         let deny_reason_draft = if deny_reason_editing {
             SharedString::from(self.sanitize_control_plane_text(
-                &self.shared.control_plane.asks_hub.deny_reason_draft,
+                &self.win.control_plane.asks_hub.deny_reason_draft,
                 MAX_DENY_REASON_DRAFT_BYTES,
             ))
         } else {
@@ -7480,7 +7443,7 @@ impl WorkspaceView {
             .active_pane()
             .filter(|pid| self.win.workspace.contains_pane(*pid));
         let timeline_filter_pane = self
-            .shared
+            .win
             .control_plane
             .timeline_filter_pane
             .filter(|pid| self.win.workspace.contains_pane(*pid));
@@ -7652,7 +7615,7 @@ impl WorkspaceView {
     fn build_sidebar_items(&self) -> Vec<SidebarProjectItem> {
         let now = Instant::now();
         // Settings is the selected entry while on screen.
-        let shows_terminals = !self.shared.control_plane.settings_shown;
+        let shows_terminals = !self.win.control_plane.settings_shown;
         let active_project_id = self
             .win
             .workspace
@@ -7772,7 +7735,7 @@ impl WorkspaceView {
         });
 
         // Settings says nothing about a terminal it covers.
-        let on_screen = !self.shared.control_plane.settings_shown;
+        let on_screen = !self.win.control_plane.settings_shown;
         let cwd_display = if on_screen {
             cwd_display
         } else {
@@ -8301,7 +8264,7 @@ impl WorkspaceView {
                         this.blur_agent_composer();
                         this.shared
                             .daemon
-                            .refresh_control_plane(this.shared.control_plane.timeline_filter_pane);
+                            .refresh_control_plane(this.win.control_plane.timeline_filter_pane);
                         cx.notify();
                     });
                 })
@@ -8398,7 +8361,7 @@ impl WorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.blur_agent_composer();
-                        this.shared.control_plane.asks_hub.clear_feedback();
+                        this.win.control_plane.asks_hub.clear_feedback();
                         cx.notify();
                     });
                 })
@@ -8655,9 +8618,9 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        if !this.shared.control_plane.settings_shown
+                        if !this.win.control_plane.settings_shown
                             && !matches!(
-                                this.shared.control_plane.surface_mode,
+                                this.win.control_plane.surface_mode,
                                 SurfaceMode::AgentView
                             )
                         {
@@ -8674,9 +8637,9 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        if !this.shared.control_plane.settings_shown
+                        if !this.win.control_plane.settings_shown
                             && !matches!(
-                                this.shared.control_plane.surface_mode,
+                                this.win.control_plane.surface_mode,
                                 SurfaceMode::AgentView
                             )
                         {
@@ -8727,7 +8690,7 @@ impl Render for WorkspaceView {
         let sidebar_element = {
             // Settings leaves the sidebar uncovered; anything else open does not.
             let open = self.overlays().into_iter().filter(|&open| open).count();
-            if open > usize::from(self.shared.control_plane.settings_shown) {
+            if open > usize::from(self.win.control_plane.settings_shown) {
                 self.forget_sidebar_clicks();
             }
             // Drags snap the accordions so drop-target geometry never moves under the pointer.
@@ -8865,10 +8828,8 @@ impl Render for WorkspaceView {
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
                             this.leave_settings(window, cx);
-                            if matches!(
-                                this.shared.control_plane.surface_mode,
-                                SurfaceMode::AgentView
-                            ) {
+                            if matches!(this.win.control_plane.surface_mode, SurfaceMode::AgentView)
+                            {
                                 this.leave_agent_view_surface();
                             }
                             let prev_pane = this.win.workspace.active_pane();
@@ -9010,10 +8971,8 @@ impl Render for WorkspaceView {
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
                             this.leave_settings(window, cx);
-                            if matches!(
-                                this.shared.control_plane.surface_mode,
-                                SurfaceMode::AgentView
-                            ) {
+                            if matches!(this.win.control_plane.surface_mode, SurfaceMode::AgentView)
+                            {
                                 this.leave_agent_view_surface();
                             }
                             let prev_pane = this.win.workspace.active_pane();
@@ -9160,10 +9119,8 @@ impl Render for WorkspaceView {
         let sidebar_element = self.with_settings_entry(&theme, sidebar_element, cx);
 
         // Gone, or on screen: nothing left to point at.
-        let on_screen = (matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::Terminal
-        ) && !self.shared.control_plane.settings_shown)
+        let on_screen = (matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
+            && !self.win.control_plane.settings_shown)
             .then(|| self.win.workspace.active_pane())
             .flatten();
         let workspace = &self.win.workspace;
@@ -9238,17 +9195,14 @@ impl Render for WorkspaceView {
         let find_actions = find::find_bar_actions(&view);
 
         // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
-        let canvas_element = if self.shared.control_plane.settings_shown {
+        let canvas_element = if self.win.control_plane.settings_shown {
             let sidebar = if self.win.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
             } else {
                 0.0
             };
             self.settings_element(&theme, (window_width - sidebar).max(0.0), cx)
-        } else if matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::AgentView
-        ) {
+        } else if matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.win.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
             } else {
@@ -9358,10 +9312,8 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
-                            if matches!(
-                                this.shared.control_plane.surface_mode,
-                                SurfaceMode::AgentView
-                            ) {
+                            if matches!(this.win.control_plane.surface_mode, SurfaceMode::AgentView)
+                            {
                                 this.leave_agent_view_surface();
                             }
                             let prev_pane = this.win.workspace.active_pane();
@@ -9585,10 +9537,7 @@ impl Render for WorkspaceView {
 
         // With no terminal to hold it, the bar that takes the keys still shows.
         if self.win.find_bar.open
-            && matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::Terminal
-            )
+            && matches!(self.win.control_plane.surface_mode, SurfaceMode::Terminal)
             && self.win.workspace.active_pane().is_none()
         {
             let sidebar = if self.win.sidebar_open {
@@ -9770,10 +9719,7 @@ impl Render for WorkspaceView {
                     }
                     if !window.default_prevented()
                         && !this.has_modal_or_inline_focus()
-                        && matches!(
-                            this.shared.control_plane.surface_mode,
-                            SurfaceMode::Terminal
-                        )
+                        && matches!(this.win.control_plane.surface_mode, SurfaceMode::Terminal)
                     {
                         // Prevent root `.track_focus(&self.focus_handle)` from stealing focus
                         // off the active terminal canvas when clicking passive chrome surfaces.
@@ -9790,10 +9736,7 @@ impl Render for WorkspaceView {
                     }
                     if !window.default_prevented()
                         && !this.has_modal_or_inline_focus()
-                        && matches!(
-                            this.shared.control_plane.surface_mode,
-                            SurfaceMode::Terminal
-                        )
+                        && matches!(this.win.control_plane.surface_mode, SurfaceMode::Terminal)
                     {
                         window.prevent_default();
                         this.focus_active_canvas(window, cx);
@@ -9905,7 +9848,7 @@ impl Render for WorkspaceView {
         }
 
         // Opaque `Cmd+J` / `Ctrl+Shift+J` Pending Asks Hub overlay (zero backdrop blur).
-        if self.shared.control_plane.asks_hub.open {
+        if self.win.control_plane.asks_hub.open {
             let asks_model = self.build_asks_hub_model();
             let asks_actions = AsksHubActions {
                 on_open_level: {
@@ -9932,9 +9875,9 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.shared.daemon.refresh_control_plane(
-                                this.shared.control_plane.timeline_filter_pane,
-                            );
+                            this.shared
+                                .daemon
+                                .refresh_control_plane(this.win.control_plane.timeline_filter_pane);
                             this.check_dismiss_support(cx);
                             cx.notify();
                         });
@@ -9944,7 +9887,7 @@ impl Render for WorkspaceView {
                     let view = view.clone();
                     Rc::new(move |_, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.shared.control_plane.asks_hub.clear_feedback();
+                            this.win.control_plane.asks_hub.clear_feedback();
                             cx.notify();
                         });
                     })
@@ -9954,7 +9897,11 @@ impl Render for WorkspaceView {
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.act_on_ask(&ask_id);
-                            if this.shared.control_plane.select_ask(&ask_id) {
+                            if this
+                                .win
+                                .control_plane
+                                .select_ask(&this.shared.control_plane, &ask_id)
+                            {
                                 cx.notify();
                             }
                         });
@@ -9983,7 +9930,9 @@ impl Render for WorkspaceView {
                     Rc::new(move |ask_id, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.act_on_ask(&ask_id);
-                            this.shared.control_plane.toggle_inspect_ask(&ask_id);
+                            this.win
+                                .control_plane
+                                .toggle_inspect_ask(&this.shared.control_plane, &ask_id);
                             cx.notify();
                         });
                     })
@@ -10055,7 +10004,7 @@ impl Render for WorkspaceView {
         }
         self.wake_for_mthop_notice(cx);
 
-        if self.shared.control_plane.inspector_open {
+        if self.win.control_plane.inspector_open {
             let model = HookInspectorModel {
                 state: &self.win.hook_inspector,
                 status: HistoryStatus {

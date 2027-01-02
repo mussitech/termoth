@@ -122,14 +122,14 @@ impl WorkspaceView {
         self.close_transient_overlays(cx);
         let animate = !cx.global::<TermothTheme>().source.reduced_motion;
         // An open tab comes back as it was left, its lists too.
-        let fresh = !self.shared.control_plane.settings_open;
-        if !self.shared.control_plane.settings_shown {
+        let fresh = !self.win.control_plane.settings_open;
+        if !self.win.control_plane.settings_shown {
             self.win.settings.reveal(fresh, animate);
         }
-        let active_before = self.shared.control_plane.is_control_plane_active();
-        self.shared
+        let active_before = self.win.control_plane.is_control_plane_active();
+        self.win
             .control_plane
-            .open_settings(self.shared.control_plane.settings_section);
+            .open_settings(self.win.control_plane.settings_section);
         self.enter_settings_section(active_before, fresh, cx);
         self.sync_focus(window, cx);
     }
@@ -157,19 +157,19 @@ impl WorkspaceView {
     /// open. Only what the person does calls it, never a background event; what opens over
     /// Settings leaves it on screen.
     pub(super) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shared.control_plane.settings_shown {
+        if !self.win.control_plane.settings_shown {
             return;
         }
-        self.shared.control_plane.hide_settings();
+        self.win.control_plane.hide_settings();
         self.after_settings_left(window, cx);
     }
 
     /// Closes the Settings tab. Nothing runs in it, so nothing is asked.
     pub(super) fn close_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shared.control_plane.settings_open {
+        if !self.win.control_plane.settings_open {
             return;
         }
-        self.shared.control_plane.close_settings();
+        self.win.control_plane.close_settings();
         self.after_settings_left(window, cx);
     }
 
@@ -206,7 +206,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shared.control_plane.settings_shown {
+        if self.win.control_plane.settings_shown {
             self.leave_settings(window, cx);
         } else {
             self.open_settings(window, cx);
@@ -222,8 +222,8 @@ impl WorkspaceView {
         self.win.settings.focus = None;
         self.win.settings.option_cursor = None;
         self.win.settings.scroll = ScrollHandle::new();
-        let active_before = self.shared.control_plane.is_control_plane_active();
-        self.shared.control_plane.settings_section = section;
+        let active_before = self.win.control_plane.is_control_plane_active();
+        self.win.control_plane.settings_section = section;
         self.enter_settings_section(active_before, true, cx);
     }
 
@@ -235,7 +235,7 @@ impl WorkspaceView {
         rewind: bool,
         cx: &mut Context<Self>,
     ) {
-        let section = self.shared.control_plane.settings_section;
+        let section = self.win.control_plane.settings_section;
         match section {
             SettingsSection::General => self.open_new_terminal_rows(rewind, cx),
             SettingsSection::Appearance => {
@@ -272,7 +272,7 @@ impl WorkspaceView {
 
     /// A click on a switch or a radio gives its row the keyboard.
     fn focus_clicked_row(&mut self, command: &SettingsCommand, cx: &Context<Self>) {
-        let clicked = rows_of(self.shared.control_plane.settings_section)
+        let clicked = rows_of(self.win.control_plane.settings_section)
             .filter(|setting| matches!(setting.kind, SettingKind::Switch | SettingKind::Choices))
             .find(|setting| {
                 let state = self.setting_state(setting, cx);
@@ -411,7 +411,7 @@ impl WorkspaceView {
     }
 
     fn settings_model(&self, content_width: f32, cx: &Context<Self>) -> SettingsScreenModel {
-        let section = self.shared.control_plane.settings_section;
+        let section = self.win.control_plane.settings_section;
         let enabled = self.update_checks_enabled(cx);
         let updates = self.app.model.read(cx).updates();
         SettingsScreenModel {
@@ -474,9 +474,9 @@ impl WorkspaceView {
         let entry = render_settings_entry(
             theme,
             SettingsEntry {
-                open: self.shared.control_plane.settings_open,
-                shown: self.shared.control_plane.settings_shown,
-                section: self.shared.control_plane.settings_section,
+                open: self.win.control_plane.settings_open,
+                shown: self.win.control_plane.settings_shown,
+                section: self.win.control_plane.settings_section,
             },
             &actions,
         );
@@ -604,7 +604,7 @@ impl WorkspaceView {
 
     /// Keeps the chosen section of a narrow window in view.
     fn show_chosen_section(&self, content_width: f32) {
-        let section = self.shared.control_plane.settings_section;
+        let section = self.win.control_plane.settings_section;
         let shown = (content_width < COMPACT_BELOW).then(|| (section, content_width.to_bits()));
         if self.win.settings.sections_shown.replace(shown) != shown
             && shown.is_some()

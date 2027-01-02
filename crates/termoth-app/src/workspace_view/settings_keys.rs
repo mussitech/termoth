@@ -141,8 +141,8 @@ impl WorkspaceView {
         } else if matches!(key, "up" | "down" | "left" | "right") {
             // The sections are a column, or a row in a narrow window.
             let by = if matches!(key, "up" | "left") { -1 } else { 1 };
-            let next = self.shared.control_plane.settings_section.step(by);
-            if next != self.shared.control_plane.settings_section {
+            let next = self.win.control_plane.settings_section.step(by);
+            if next != self.win.control_plane.settings_section {
                 self.select_settings_section(next, cx);
             }
             return;
@@ -184,7 +184,7 @@ impl WorkspaceView {
         if !self.win.settings.query.is_empty() {
             return;
         }
-        let section = self.shared.control_plane.settings_section;
+        let section = self.win.control_plane.settings_section;
         let stops: Vec<(usize, SettingId)> = rows_of(section)
             .enumerate()
             .filter(|(_, setting)| setting.kind != SettingKind::ReadOnly)

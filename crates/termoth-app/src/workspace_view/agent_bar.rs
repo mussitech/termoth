@@ -169,15 +169,10 @@ impl WorkspaceView {
             return;
         };
         self.open_asks_hub(window, cx);
-        if self
-            .shared
-            .control_plane
-            .asks_hub
-            .selected_ask_id
-            .as_deref()
-            != Some(ask_id.as_str())
-        {
-            self.shared.control_plane.select_ask(&ask_id);
+        if self.win.control_plane.asks_hub.selected_ask_id.as_deref() != Some(ask_id.as_str()) {
+            self.win
+                .control_plane
+                .select_ask(&self.shared.control_plane, &ask_id);
             self.scroll_asks_hub_to_selected();
         }
         cx.notify();

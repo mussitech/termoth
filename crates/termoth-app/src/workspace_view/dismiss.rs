@@ -89,7 +89,7 @@ impl WorkspaceView {
         state.support = None;
         state.checking = false;
         state.connection = state.connection.wrapping_add(1);
-        if self.shared.control_plane.asks_hub.open {
+        if self.win.control_plane.asks_hub.open {
             self.check_dismiss_support(cx);
         }
     }
@@ -97,8 +97,7 @@ impl WorkspaceView {
     /// The open confirmation. It goes with the opening of the asks list it was asked from.
     pub(super) fn dismiss_dialog(&self) -> Option<&DismissDialog> {
         self.win.question_dismiss.dialog.as_ref().filter(|dialog| {
-            self.shared.control_plane.asks_hub.open
-                && dialog.opened_in == self.win.asks_hub_generation
+            self.win.control_plane.asks_hub.open && dialog.opened_in == self.win.asks_hub_generation
         })
     }
 
@@ -136,7 +135,7 @@ impl WorkspaceView {
 
     /// Opens the confirmation about one question, or, without an id, about the old ones.
     pub(super) fn ask_dismiss_questions(&mut self, ask_id: Option<&str>) {
-        if !self.can_dismiss() || !self.shared.control_plane.asks_hub.open {
+        if !self.can_dismiss() || !self.win.control_plane.asks_hub.open {
             return;
         }
         let (now, opened_in) = (unix_now_ms(), self.win.asks_hub_generation);
@@ -210,15 +209,15 @@ impl WorkspaceView {
             }
             _ => {}
         }
-        self.shared
+        self.win
             .control_plane
-            .drop_dismissed_questions(&report.closed);
+            .drop_dismissed_questions(&mut self.shared.control_plane, &report.closed);
         self.win.question_dismiss.report = Some(report);
-        self.win.question_dismiss.report_seen = self.shared.control_plane.asks_hub.open;
+        self.win.question_dismiss.report_seen = self.win.control_plane.asks_hub.open;
         self.sync_all_pane_attention(cx);
         self.shared
             .daemon
-            .refresh_control_plane(self.shared.control_plane.timeline_filter_pane);
+            .refresh_control_plane(self.win.control_plane.timeline_filter_pane);
     }
 
     pub(super) fn clear_dismiss_report(&mut self) {

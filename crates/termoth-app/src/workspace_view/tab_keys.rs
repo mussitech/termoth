@@ -46,10 +46,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shows_terminal = !matches!(
-            self.shared.control_plane.surface_mode,
-            SurfaceMode::AgentView
-        );
+        let shows_terminal = !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView);
         match command {
             PaletteCommand::SelectAll if shows_terminal => self.action_select_all(cx),
             PaletteCommand::ClearTerminal if shows_terminal => self.action_clear(cx),

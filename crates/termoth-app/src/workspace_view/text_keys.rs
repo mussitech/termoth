@@ -83,10 +83,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.clipboard_write()
-            && !matches!(
-                self.shared.control_plane.surface_mode,
-                SurfaceMode::AgentView
-            )
+            && !matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
             && window.is_window_active()
             && self.win.workspace.active_pane() == Some(pane_id)
         {

@@ -269,7 +269,7 @@ impl WorkspaceView {
     pub(super) fn reset_quota(&mut self) {
         self.shared.quota = QuotaState::default();
         if matches!(
-            self.shared.control_plane.surface_mode,
+            self.win.control_plane.surface_mode,
             super::SurfaceMode::AgentView
         ) {
             self.read_quota(false);

@@ -31,6 +31,7 @@ use crate::chrome::hook_inspector::HookInspectorState;
 use crate::chrome::palette::PaletteState;
 use crate::chrome::panel_resize::PanelResize;
 use crate::chrome::peer_actions::{PeerForget, SavedForgetAge};
+use crate::control_plane_state::ControlPlaneView;
 use crate::exact_view::ExactViewState;
 use crate::state_persist::SavedSwitch;
 
@@ -38,6 +39,7 @@ use crate::state_persist::SavedSwitch;
 pub(super) struct WindowState {
     pub(super) focus_handle: FocusHandle,
     pub(super) workspace: WorkspaceTree,
+    pub(super) control_plane: ControlPlaneView,
     pub(super) daemon_restart_dialog: Option<DaemonRestartDialog>,
     pub(super) notices: FooterNotices,
     pub(super) hook_inspector: HookInspectorState,
