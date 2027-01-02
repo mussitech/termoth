@@ -13,6 +13,7 @@ mod quota;
 mod resume;
 mod tab_keys;
 mod terminal_font;
+mod terminal_menu;
 mod text_keys;
 mod update_flow;
 mod workspace_close;
@@ -1777,6 +1778,9 @@ impl WorkspaceView {
                     .iter()
                     .any(|p| p.id == project_id && p.tabs.iter().any(|t| t.id == tab_id)),
                 ContextMenuKind::Pane {
+                    tab_id, pane_id, ..
+                }
+                | ContextMenuKind::Terminal {
                     tab_id, pane_id, ..
                 } => self
                     .workspace
@@ -4038,6 +4042,13 @@ impl WorkspaceView {
                 self.handle_canvas_scroll(pane_id, *lines, cx);
             }
             TerminalCanvasEvent::Scroll(to) => self.daemon.scroll_pane(pane_id, *to),
+            TerminalCanvasEvent::ContextMenu(position) => {
+                if !self.has_overlay()
+                    && !matches!(self.control_plane.surface_mode, SurfaceMode::AgentView)
+                {
+                    self.open_terminal_menu(pane_id, *position, window, cx);
+                }
+            }
             TerminalCanvasEvent::Mouse(input) => {
                 let covered = self.has_overlay()
                     || matches!(self.control_plane.surface_mode, SurfaceMode::AgentView);
@@ -7961,6 +7972,7 @@ impl WorkspaceView {
 
     fn build_context_menu_actions(&self, view: WeakEntity<Self>) -> ContextMenuActions {
         ContextMenuActions {
+            terminal: Self::terminal_menu_actions(&view),
             on_dismiss: {
                 let view = view.clone();
                 Rc::new(move |window, cx| {

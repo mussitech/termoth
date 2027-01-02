@@ -209,6 +209,8 @@ pub enum TerminalCanvasEvent {
     Scroll(ScrollTo),
     /// The mouse, while the program owns it. A release always follows its press.
     Mouse(MouseInput),
+    /// A right click the program does not take, at this window position.
+    ContextMenu(Point<Pixels>),
 }
 
 impl fmt::Debug for TerminalCanvasEvent {
@@ -236,6 +238,7 @@ impl fmt::Debug for TerminalCanvasEvent {
             Self::Focused(pane_id) => f.debug_tuple("Focused").field(pane_id).finish(),
             Self::ScrollLines(lines) => f.debug_tuple("ScrollLines").field(lines).finish(),
             Self::Scroll(to) => f.debug_tuple("Scroll").field(to).finish(),
+            Self::ContextMenu(position) => f.debug_tuple("ContextMenu").field(position).finish(),
             Self::Mouse(input) => f.debug_tuple("Mouse").field(input).finish(),
         }
     }
@@ -886,6 +889,12 @@ impl TerminalCanvas {
 
     pub fn set_copy_on_select(&mut self, on: bool) {
         self.copy_on_select = on;
+    }
+
+    /// Whether some text is selected.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        self.selection.as_ref().is_some_and(|held| held.active)
     }
 
     /// Copies the currently selected terminal text to the system clipboard.

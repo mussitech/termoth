@@ -257,7 +257,8 @@ impl TerminalCanvas {
         cx.notify();
     }
 
-    /// The middle and the right button, which do nothing here unless the program has the mouse.
+    /// The middle and the right button. With the mouse not the program's, the right one asks
+    /// for the terminal's menu.
     pub(super) fn handle_other_button_down(
         &mut self,
         event: &MouseDownEvent,
@@ -270,6 +271,9 @@ impl TerminalCanvas {
             if !self.on_scroll_bar(event.position) {
                 self.press_program(event, for_program, cx);
             }
+        } else if event.button == MouseButton::Right {
+            cx.stop_propagation();
+            cx.emit(TerminalCanvasEvent::ContextMenu(event.position));
         }
     }
 
