@@ -30,6 +30,7 @@ pub mod steady_press;
 pub(crate) mod tab_row;
 pub mod titlebar;
 pub mod update_pill;
+pub mod window_drag;
 
 use std::cmp::Reverse;
 use std::fmt;
