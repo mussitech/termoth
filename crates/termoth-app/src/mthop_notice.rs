@@ -66,6 +66,14 @@ pub enum Asked {
     Cannot(Why),
 }
 
+/// Why a question needs the person, if it does.
+fn why(asked: Asked, overdue: bool) -> Option<Why> {
+    match asked {
+        Asked::Cannot(why) => Some(why),
+        Asked::Unknown | Asked::CanAnswer => overdue.then_some(Why::NoAnswer),
+    }
+}
+
 /// What a question may still raise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Watch {
@@ -151,6 +159,31 @@ impl QuestionNotices {
         self.peers_read_ms = Some(read_ms);
     }
 
+    /// What `state`, read from the latest peer list, says of `ask`: nothing when the list is
+    /// older than the question.
+    fn asked_by(&self, ask: &PendingAskSummary, state: Asked) -> Asked {
+        match self.peers_read_ms {
+            Some(read_ms) if ask.created_at_ms < read_ms => state,
+            _ => Asked::Unknown,
+        }
+    }
+
+    /// How many questions of `asks` need the person now. The condition of the card, whether or
+    /// not a card still shows them: a question seen is no less stuck.
+    pub fn needing(
+        &self,
+        asks: &[PendingAskSummary],
+        asked: impl Fn(&PendingAskSummary) -> Asked,
+    ) -> usize {
+        asks.iter()
+            .filter(|ask| ask.source == PendingAskSource::MthopMessage)
+            .filter(|ask| {
+                let overdue = ask.risk_level != ApprovalRiskLevel::Normal;
+                why(self.asked_by(ask, asked(ask)), overdue).is_some()
+            })
+            .count()
+    }
+
     /// Takes back what a clock set back has left in the future.
     fn clock(&mut self, now_ms: u64) {
         self.since_ms = self.since_ms.map(|since| since.min(now_ms));
@@ -192,15 +225,9 @@ impl QuestionNotices {
                 }
                 continue;
             };
-            let asked = match self.peers_read_ms {
-                Some(read_ms) if ask.created_at_ms < read_ms => state,
-                _ => Asked::Unknown,
-            };
+            let asked = self.asked_by(ask, state);
             let overdue = ask.risk_level != ApprovalRiskLevel::Normal;
-            let why = match asked {
-                Asked::Cannot(why) => Some(why),
-                Asked::Unknown | Asked::CanAnswer => overdue.then_some(Why::NoAnswer),
-            };
+            let why = why(asked, overdue);
             let known = self.seen.get(&key).copied();
             let mut watch = match known {
                 Some(seen) => seen.watch,
@@ -437,6 +464,27 @@ mod tests {
             Place::List => asks.iter().collect(),
         };
         notices.built(place, built, now);
+    }
+
+    #[test]
+    fn a_stuck_question_needs_the_person_with_or_without_a_card() {
+        let asked = |ask: &PendingAskSummary| match ask.ask_id.as_str() {
+            "gone" => Asked::Cannot(Why::Closed),
+            _ => Asked::CanAnswer,
+        };
+        let asks = [
+            question("gone", 10, false),
+            question("late", 11, true),
+            question("fine", 12, false),
+        ];
+        let mut notices = QuestionNotices::default();
+        notices.observe(&asks, 100, |ask| Some(asked(ask)));
+        // Before a peer list says who is closed, only the deadline tells.
+        assert_eq!(notices.needing(&asks, asked), 1);
+        notices.peers_read(110);
+        assert_eq!(notices.needing(&asks, asked), 2);
+        notices.put_away(120);
+        assert_eq!(notices.needing(&asks, asked), 2);
     }
 
     #[test]

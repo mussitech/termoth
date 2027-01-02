@@ -580,7 +580,12 @@ pub(crate) fn badge_chip(
 
 /// Shared ask metadata badge row (priority, source, risk, optional truncation indicator, and pane
 /// label) reused by both Pending Asks Hub and Page 2 Agent View.
-pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem) -> Div {
+/// `compact` leaves the source and the pane out, for a narrow card that is not open.
+pub(crate) fn render_ask_meta_badges(
+    theme: &TermothTheme,
+    item: &AsksHubAskItem,
+    compact: bool,
+) -> Div {
     let (cap_font, cap_size, cap_lh) = caption_font(theme);
     let (prio_label, prio_bg, prio_border, prio_fg) = priority_badge_spec(theme, item.priority);
     let (risk_label, risk_bg, risk_border, risk_fg) = risk_badge_spec(theme, item.risk_level);
@@ -599,13 +604,15 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
             prio_border,
             prio_fg,
         ))
-        .child(badge_chip(
-            theme,
-            SharedString::from(source_label(item.source)),
-            theme.colors.noite,
-            chrome_hairline(theme),
-            theme.colors.texto,
-        ))
+        .children((!compact).then(|| {
+            badge_chip(
+                theme,
+                SharedString::from(source_label(item.source)),
+                theme.colors.noite,
+                chrome_hairline(theme),
+                theme.colors.texto,
+            )
+        }))
         .child(badge_chip(
             theme,
             SharedString::from(risk_label),
@@ -630,7 +637,7 @@ pub(crate) fn render_ask_meta_badges(theme: &TermothTheme, item: &AsksHubAskItem
         ));
     }
 
-    if let Some(pane_label) = item.pane_label.as_ref() {
+    if let Some(pane_label) = item.pane_label.as_ref().filter(|_| !compact) {
         meta_row = meta_row.child(
             div()
                 .flex_shrink_1()
@@ -1580,7 +1587,7 @@ pub fn render_asks_hub(
                     SharedString::from(format!("{} asks {}", question.asker, question.asked))
                 }
                 None => {
-                    card_content = card_content.child(render_ask_meta_badges(theme, item));
+                    card_content = card_content.child(render_ask_meta_badges(theme, item, false));
                     item.title.clone()
                 }
             };
