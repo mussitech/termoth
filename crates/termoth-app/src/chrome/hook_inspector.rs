@@ -1226,12 +1226,16 @@ fn render_detail(
         // The list under it scrolls only once the detail is at its end.
         .on_scroll({
             let scroll = scroll.clone();
-            move |event, window, cx| {
-                let by = event.delta.pixel_delta(window.line_height()).y;
+            move |event, _, cx| {
+                // A wheel line is one of this detail's own, as gpui scrolled it; the window's line
+                // height is another one outside of painting.
+                let by = event.delta.pixel_delta(line_height).y;
                 // The detail has already moved by now, and is not yet held to its ends.
                 let before = scroll.offset().y - by;
-                if (by < px(0.0) && before > -scroll.max_offset().y)
-                    || (by > px(0.0) && before < px(0.0))
+                // Adding and taking away `by` may not give back the exact end.
+                let near = px(0.5);
+                if (by < px(0.0) && before > near - scroll.max_offset().y)
+                    || (by > px(0.0) && before < -near)
                 {
                     cx.stop_propagation();
                 }
