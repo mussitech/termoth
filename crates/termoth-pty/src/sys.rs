@@ -344,9 +344,12 @@ pub fn process_name(pid: u32) -> Option<String> {
             name.strip_suffix(" (deleted)")
                 .map_or(name.clone(), str::to_owned)
         });
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|name| name.trim_end_matches('\n').to_owned());
+    // The kernel may cut a name in the middle of a character.
+    let comm = std::fs::read(format!("/proc/{pid}/comm")).ok().map(|name| {
+        String::from_utf8_lossy(&name)
+            .trim_end_matches('\n')
+            .to_owned()
+    });
     termoth_protocol::linux_process_name(program, comm)
 }
 
@@ -719,11 +722,10 @@ pub(crate) fn member_name(pid: u32) -> Option<String> {
     })
 }
 
+/// [`process_name`], which may be another user's.
 #[cfg(target_os = "linux")]
 pub(crate) fn member_name(pid: u32) -> Option<String> {
-    let name = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
-    let name = String::from_utf8_lossy(&name).trim_end().to_owned();
-    (!name.is_empty()).then_some(name)
+    process_name(pid).filter(|name| !name.is_empty())
 }
 
 /// Whether what is typed at its terminal may reach `pid`: its input is that terminal, or the OS

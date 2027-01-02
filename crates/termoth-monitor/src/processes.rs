@@ -121,16 +121,24 @@ mod macos {
 
 #[cfg(not(target_os = "macos"))]
 mod other {
+    #[cfg(target_os = "linux")]
+    use std::collections::HashMap;
+
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, ThreadKind};
 
     use crate::ProcessRecord;
 
     /// `sysinfo` holds the processes itself, and reads arguments and environment only when asked.
-    pub(crate) struct ProcessTable;
+    #[derive(Default)]
+    pub(crate) struct ProcessTable {
+        /// Each process's start time and first name, read once and kept through `exec`.
+        #[cfg(target_os = "linux")]
+        first_names: HashMap<u32, (u64, String)>,
+    }
 
     impl ProcessTable {
         pub(crate) fn new() -> Self {
-            Self
+            Self::default()
         }
 
         pub(crate) fn records(&mut self, system: &mut System) -> Vec<ProcessRecord> {
@@ -138,7 +146,7 @@ mod other {
                 ProcessesToUpdate::All,
                 ProcessRefreshKind::new().with_cpu().with_memory(),
             );
-            system
+            let records: Vec<ProcessRecord> = system
                 .processes()
                 .iter()
                 // Linux lists each thread as a child of its process, with the memory of the whole
@@ -152,14 +160,47 @@ mod other {
                     cpu_percent: process.cpu_usage(),
                     rss_bytes: process.memory(),
                 })
-                .collect()
+                .collect();
+            self.name_by_program(records)
         }
 
-        /// The name of `pid` now. `sysinfo` sets a name when it first sees a pid and keeps it
-        /// through `exec`. This names a symlink by the path given to `exec`, not by its target.
+        /// `sysinfo` names a process by its `comm`, which a thread may set (`MainThread` in
+        /// Node 24), so each is named as `termoth_pty::process_name` does.
+        #[cfg(target_os = "linux")]
+        fn name_by_program(&mut self, mut records: Vec<ProcessRecord>) -> Vec<ProcessRecord> {
+            let mut seen = HashMap::with_capacity(records.len());
+            for record in &mut records {
+                let (start_time, name) = self
+                    .first_names
+                    .remove(&record.pid)
+                    .filter(|(start_time, _)| *start_time == record.start_time)
+                    .unwrap_or_else(|| {
+                        let name = termoth_pty::process_name(record.pid);
+                        (
+                            record.start_time,
+                            name.unwrap_or_else(|| record.name.clone()),
+                        )
+                    });
+                // A script that leads to another place (`distrobox`) says so only in `comm`.
+                if !termoth_protocol::shows_another_place(&record.name) {
+                    record.name.clone_from(&name);
+                }
+                seen.insert(record.pid, (start_time, name));
+            }
+            self.first_names = seen;
+            records
+        }
+
+        /// The other systems name a process by its program already.
+        #[cfg(not(target_os = "linux"))]
+        fn name_by_program(&mut self, records: Vec<ProcessRecord>) -> Vec<ProcessRecord> {
+            records
+        }
+
+        /// The name of `pid` now: the first one is kept through `exec`.
         #[cfg(target_os = "linux")]
         pub(crate) fn current_name(&self, _system: &System, pid: u32) -> Option<String> {
-            std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+            termoth_pty::process_name(pid)
         }
 
         /// Windows has no `exec`: a process keeps its image for life.
