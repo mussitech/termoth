@@ -22,7 +22,7 @@ use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
     KeyEventInput, KeyModeState, KeyMods, KittyDelta, KittyPlacement, RenderFrameDelta,
-    UnderlineStyle as VtUnderlineStyle,
+    ScrollPosition, UnderlineStyle as VtUnderlineStyle,
 };
 
 mod columns;
@@ -746,7 +746,9 @@ impl TerminalCanvas {
         let prev_alt = self.viewport.alt_screen();
         let prev_row = self.pointed_row().cloned();
         let prev_scroll = self.viewport.scroll();
+        let covered = self.all.then(|| self.shown_rows());
         self.viewport.apply_delta(delta)?;
+        self.end_select_all_on_output(covered, prev_scroll);
         self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         self.after_scroll_update(prev_scroll, prev_cols, prev_rows, cx);
@@ -766,7 +768,9 @@ impl TerminalCanvas {
         let prev_alt = self.viewport.alt_screen();
         let prev_row = self.pointed_row().cloned();
         let prev_scroll = self.viewport.scroll();
+        let covered = self.all.then(|| self.shown_rows());
         self.viewport.apply_delta_with_modes(delta, modes)?;
+        self.end_select_all_on_output(covered, prev_scroll);
         self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         self.after_scroll_update(prev_scroll, prev_cols, prev_rows, cx);
@@ -877,8 +881,34 @@ impl TerminalCanvas {
         had_selection
     }
 
+    fn shown_rows(&self) -> Vec<ViewportRow> {
+        (0..self.viewport.rows())
+            .filter_map(|row| self.viewport.row(row).cloned())
+            .collect()
+    }
+
+    /// New output ends Select all; a scroll only changes what it shows.
+    fn end_select_all_on_output(
+        &mut self,
+        covered: Option<Vec<ViewportRow>>,
+        before: Option<ScrollPosition>,
+    ) {
+        let Some(covered) = covered else {
+            return;
+        };
+        let now = self.viewport.scroll();
+        let total = |scroll: Option<ScrollPosition>| scroll.map(|scroll| scroll.total_rows);
+        let offset =
+            |scroll: Option<ScrollPosition>| scroll.map(|scroll| scroll.offset_from_bottom);
+        if total(before) != total(now)
+            || (offset(before) == offset(now) && covered != self.shown_rows())
+        {
+            self.all = false;
+        }
+    }
+
     /// Selects the whole history and the screen. It shows on whatever is scrolled into view,
-    /// until a key, a press or another selection.
+    /// until a key, a press, a paste, new output or another selection.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.clear_selection_state();
         self.all = true;
@@ -920,6 +950,9 @@ impl TerminalCanvas {
     /// Pastes what a person asked to paste. Text that would act by itself is handed to the shell
     /// as [`TerminalCanvasEvent::ConfirmPaste`], which answers with [`Self::send_paste`].
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.all) {
+            cx.notify();
+        }
         if paste_needs_warning(text, self.viewport.key_mode_state().bracketed_paste) {
             cx.emit(TerminalCanvasEvent::ConfirmPaste(text.to_owned()));
         } else {
@@ -929,7 +962,7 @@ impl TerminalCanvas {
 
     /// Sends pasted text to the pane PTY, wrapping in bracketed paste
     /// (`\x1b[200~...\x1b[201~`) when bracketed paste mode is enabled, without control
-    /// characters but tab and line breaks. The selection stays.
+    /// characters but tab and line breaks. A dragged selection stays.
     pub fn send_paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste_bytes(text, self.viewport.key_mode_state().bracketed_paste);
         if !bytes.is_empty() {
@@ -941,6 +974,7 @@ impl TerminalCanvas {
     /// Readies the view for a paste that the caller sends, and says whether the program asked
     /// for bracketed paste.
     pub fn begin_paste(&mut self, cx: &mut Context<Self>) -> bool {
+        self.all = false;
         self.link_hover = None;
         self.forget_pending_scrolls();
         cx.notify();

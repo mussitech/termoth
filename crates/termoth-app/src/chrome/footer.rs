@@ -13,7 +13,7 @@ use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, chrome_hairline, footer_font,
     format_display_path, format_pane_status_label, is_compact_chrome, mono_metric_font,
     pane_status_to_cursor_state, status_dot, telemetry_bar_color, telemetry_text_color,
-    text_tooltip,
+    text_tooltip, text_tooltip_above,
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
 
@@ -240,7 +240,6 @@ pub fn render_footer(
         let hover_fg = theme.colors.papel;
         let mut segment = div()
             .id("footer-daemon-error")
-            .max_w(px(420.0))
             // Room for the dismiss control and some text at the narrowest window.
             .min_w(px(96.0))
             .flex()
@@ -268,7 +267,8 @@ pub fn render_footer(
                     .child("×"),
             );
         if !model.dialog_open {
-            segment = segment.tooltip(text_tooltip(theme, vec![error.clone()]));
+            let height = theme.geometry.footer_height;
+            segment = segment.tooltip(text_tooltip_above(theme, vec![error.clone()], height));
         }
         left = left.child(sep()).child(segment);
     } else if !compact_chrome && !model.cwd_display.is_empty() {

@@ -144,6 +144,13 @@ impl WorkspaceView {
                 important: false,
             });
             cx.notify();
+            return;
+        }
+        // What was selected is gone.
+        if let Some(entry) = self.panes.get(&pane_id) {
+            entry
+                .canvas
+                .update(cx, |canvas, cx| canvas.clear_selection(cx));
         }
     }
 

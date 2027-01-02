@@ -187,7 +187,7 @@ fn question(text: &str, bracketed: bool) -> ConfirmationText {
     } else {
         (
             format!("Paste {lines} lines?"),
-            "Each line break works as Enter and can run what is before it.",
+            "Each line break works as Enter and can run a command.",
         )
     };
     ConfirmationText {
