@@ -617,6 +617,7 @@ impl PersistedUiState {
 pub enum Choice {
     SidebarWidth,
     AgentRosterWidth,
+    SettingsNavWidth,
     ForgetAge,
     ReducedMotion,
     FontSize,
@@ -630,9 +631,10 @@ pub enum Choice {
 }
 
 impl Choice {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::SidebarWidth,
         Self::AgentRosterWidth,
+        Self::SettingsNavWidth,
         Self::ForgetAge,
         Self::ReducedMotion,
         Self::FontSize,
@@ -650,6 +652,7 @@ impl Choice {
         match self {
             Self::SidebarWidth => "sidebar_width",
             Self::AgentRosterWidth => "agent_roster_width",
+            Self::SettingsNavWidth => "settings_nav_width",
             Self::ForgetAge => "forget_age",
             Self::ReducedMotion => "reduced_motion",
             Self::FontSize => "font_size",

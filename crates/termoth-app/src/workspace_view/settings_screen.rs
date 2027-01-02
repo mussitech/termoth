@@ -10,6 +10,7 @@ use termoth_ui::TermothTheme;
 use super::WorkspaceView;
 use crate::chrome::is_disallowed_ui_char;
 use crate::chrome::palette::PaletteCommand;
+use crate::chrome::panel_resize::{Panel, PanelActions, PanelBorder, SETTINGS_NAV_WIDTH_PX};
 use crate::chrome::settings::entry::SettingsTab;
 use crate::chrome::settings::keyboard::shortcut_groups;
 use crate::chrome::settings::nav;
@@ -466,16 +467,28 @@ impl WorkspaceView {
             .collect()
     }
 
-    fn settings_model(&self, content_width: f32, cx: &Context<Self>) -> SettingsScreenModel {
+    fn settings_model(
+        &self,
+        content_width: f32,
+        nav_width: f32,
+        cx: &Context<Self>,
+    ) -> SettingsScreenModel {
+        let compact = content_width < COMPACT_BELOW;
+        // What a widened menu takes from the page, whose limits assume the default one.
+        let page_width = if compact {
+            content_width
+        } else {
+            content_width - (nav_width - SETTINGS_NAV_WIDTH_PX)
+        };
         let section = self.win.control_plane.settings_section;
         let enabled = self.update_checks_enabled(cx);
         let updates = self.app.model.read(cx).updates();
         SettingsScreenModel {
             open_generation: self.win.settings.generation,
             animate_enter: self.win.settings.animate,
-            compact: content_width < COMPACT_BELOW,
-            stack_levels: content_width < STACK_LEVELS_BELOW,
-            wrap_segments: content_width < WRAP_SEGMENTS_BELOW,
+            compact,
+            stack_levels: page_width < STACK_LEVELS_BELOW,
+            wrap_segments: page_width < WRAP_SEGMENTS_BELOW,
             preview: TerminalSample {
                 family: self.win.terminal_font.family.clone(),
                 size: f32::from(self.win.terminal_font.saved.choice.size()),
@@ -549,6 +562,7 @@ impl WorkspaceView {
         &self,
         theme: &TermothTheme,
         content_width: f32,
+        panel_actions: &PanelActions,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -657,7 +671,18 @@ impl WorkspaceView {
             },
         };
         self.show_chosen_section(content_width, window);
-        render_settings_screen(theme, &self.settings_model(content_width, cx), &actions)
+        let nav_border = PanelBorder {
+            panel: Panel::SettingsNav,
+            width: self.win.panels.widths.shown(
+                Panel::SettingsNav,
+                SETTINGS_NAV_WIDTH_PX,
+                content_width,
+            ),
+            dragged: self.win.panels.dragged() == Some(Panel::SettingsNav),
+            actions: panel_actions.clone(),
+        };
+        let model = self.settings_model(content_width, nav_border.width, cx);
+        render_settings_screen(theme, &model, &actions, &nav_border)
     }
 
     /// Keeps the chosen section in view in a menu too short for all of them.

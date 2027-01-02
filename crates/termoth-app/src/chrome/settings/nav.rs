@@ -17,7 +17,6 @@ use super::{SettingsActions, SettingsScreenModel};
 use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
 use crate::chrome::{chrome_hairline, format_primary_shortcut, text_tooltip};
 
-const WIDTH: f32 = 236.0;
 const COMPACT_WIDTH: f32 = 64.0;
 const PAD_TOP: f32 = 24.0;
 /// Less, so that the next icon of a short window shows under the fade.
@@ -291,6 +290,7 @@ pub(super) fn nav(
     theme: &TermothTheme,
     model: &SettingsScreenModel,
     actions: &SettingsActions,
+    width: f32,
 ) -> Div {
     let compact = model.compact;
     let chosen = model.query.is_empty().then_some(model.section);
@@ -359,7 +359,7 @@ pub(super) fn nav(
     }
     div()
         .relative()
-        .w(px(if compact { COMPACT_WIDTH } else { WIDTH }))
+        .w(px(if compact { COMPACT_WIDTH } else { width }))
         .h_full()
         .flex_shrink_0()
         .border_r_1()
