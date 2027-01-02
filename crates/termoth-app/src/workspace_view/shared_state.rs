@@ -4,9 +4,11 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{Subscription, Task};
 use termoth_protocol::{PaneId, PanePidInfo, TerminalSize};
+use termoth_redact::Redactor;
 
 use super::agent_bar::AgentBar;
 use super::dismiss::DismissRequests;
@@ -17,12 +19,18 @@ use crate::app_model::WindowKey;
 use crate::chrome::footer::DaemonConnectionState;
 use crate::chrome::peer_actions::ForgetPlan;
 use crate::control_plane_state::ControlPlaneState;
+use crate::git_bridge::GitBridge;
+use crate::monitor_bridge::MonitorBridge;
 use crate::mthop_notice::QuestionNotices;
 use crate::runtime::{DaemonBridge, DaemonBuild, DaemonStamp};
 use crate::state_persist::PersistedUiState;
 
 /// One per process once there are several windows; the view holds it until then.
 pub(super) struct SharedState {
+    /// Handles to what `AppModel` holds, for what runs with no window.
+    pub(super) redactor: Option<Rc<Redactor>>,
+    pub(super) git: Option<Rc<GitBridge>>,
+    pub(super) monitor: Option<Rc<MonitorBridge>>,
     pub(super) panes: HashMap<PaneId, PaneEntry>,
     pub(super) daemon: DaemonBridge,
     pub(super) daemon_state: DaemonConnectionState,

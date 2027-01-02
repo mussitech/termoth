@@ -115,6 +115,8 @@ pub(super) enum WindowEffect {
         events: Vec<TimelineEventSummary>,
     },
     HookRows,
+    /// A setting of the daemon was sent.
+    ReadDaemonSettings,
     Notice(DaemonNotice),
     /// The grid of one terminal changed size.
     RedrawPane(PaneId),
@@ -148,6 +150,7 @@ impl WindowEffect {
             | Self::Autosave
             | Self::SpawnNextRecall
             | Self::Notice(_)
+            | Self::ReadDaemonSettings
             | Self::ResumeSlow(None) => Audience::First,
             Self::ReplaceGone(pane_id)
             | Self::ShowOutput(pane_id)
@@ -324,6 +327,7 @@ impl WorkspaceView {
                 self.prune_expanded_timeline_events();
             }
             WindowEffect::HookRows => self.refresh_hook_inspector_rows(),
+            WindowEffect::ReadDaemonSettings => self.read_daemon_settings(cx),
             WindowEffect::Notice(notice) => self.win.notices.daemon_failed(notice),
             WindowEffect::RedrawPane(_) | WindowEffect::Redraw => cx.notify(),
         }
@@ -510,7 +514,7 @@ impl WorkspaceView {
             } else {
                 (None, false, false)
             };
-        let effective_status = self.effective_pane_status(pane_id);
+        let effective_status = self.shared.effective_pane_status(pane_id);
         if let Some(canvas) = canvas_to_update {
             canvas.update(cx, |canvas, cx| {
                 if !is_stale_seq {

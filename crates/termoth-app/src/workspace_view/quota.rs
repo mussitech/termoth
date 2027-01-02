@@ -9,6 +9,7 @@ use termoth_protocol::{
 };
 use termoth_ui::TermothTheme;
 
+use super::shared_state::SharedState;
 use super::{
     ASKS_HUB_REORDER_ACTION_GUARD, DaemonConnectionState, NOT_CONNECTED_NOTICE, PendingResume,
     WorkspaceView, scroll_by_key, unix_now_ms,
@@ -299,41 +300,6 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn take_quota(&mut self, quota: Result<Option<MthopQuota>, String>) {
-        self.shared.quota.reading = false;
-        self.shared.quota.answered = Some(Instant::now());
-        let answer = match quota {
-            Ok(Some(MthopQuota::Read {
-                read_at_ms,
-                mut entries,
-            })) => {
-                for entry in &mut entries {
-                    let account = self.sanitize(&entry.account);
-                    // Only the very name the daemon reported can be given back to it.
-                    entry.selectable &= account == entry.account;
-                    entry.account = account;
-                    entry.tool = self.sanitize(&entry.tool);
-                    entry.group = self.sanitize(&entry.group);
-                    entry.resets = self.sanitize(&entry.resets);
-                    entry.error = entry.error.as_deref().map(|error| self.sanitize(error));
-                }
-                QuotaAnswer::Read {
-                    read_at_ms,
-                    accounts: group_accounts(&entries),
-                    failure: None,
-                }
-            }
-            Ok(Some(MthopQuota::NotInstalled)) => QuotaAnswer::NotInstalled,
-            Ok(Some(MthopQuota::TooOld)) => QuotaAnswer::TooOld,
-            Ok(Some(MthopQuota::Failed(reason))) | Err(reason) => {
-                QuotaAnswer::Failed(self.sanitize(&reason).into())
-            }
-            Ok(None) => QuotaAnswer::Unsupported,
-        };
-        self.shared.quota.answer =
-            std::mem::take(&mut self.shared.quota.answer).followed_by(answer);
-    }
-
     pub(super) fn follow_quota(&mut self) {
         self.win.quota.follow(&self.shared.quota.answer);
     }
@@ -570,6 +536,42 @@ impl WorkspaceView {
             &self.win.quota.scroll,
             &actions,
         ))
+    }
+}
+
+impl SharedState {
+    pub(super) fn take_quota(&mut self, quota: Result<Option<MthopQuota>, String>) {
+        self.quota.reading = false;
+        self.quota.answered = Some(Instant::now());
+        let answer = match quota {
+            Ok(Some(MthopQuota::Read {
+                read_at_ms,
+                mut entries,
+            })) => {
+                for entry in &mut entries {
+                    let account = self.sanitize(&entry.account);
+                    // Only the very name the daemon reported can be given back to it.
+                    entry.selectable &= account == entry.account;
+                    entry.account = account;
+                    entry.tool = self.sanitize(&entry.tool);
+                    entry.group = self.sanitize(&entry.group);
+                    entry.resets = self.sanitize(&entry.resets);
+                    entry.error = entry.error.as_deref().map(|error| self.sanitize(error));
+                }
+                QuotaAnswer::Read {
+                    read_at_ms,
+                    accounts: group_accounts(&entries),
+                    failure: None,
+                }
+            }
+            Ok(Some(MthopQuota::NotInstalled)) => QuotaAnswer::NotInstalled,
+            Ok(Some(MthopQuota::TooOld)) => QuotaAnswer::TooOld,
+            Ok(Some(MthopQuota::Failed(reason))) | Err(reason) => {
+                QuotaAnswer::Failed(self.sanitize(&reason).into())
+            }
+            Ok(None) => QuotaAnswer::Unsupported,
+        };
+        self.quota.answer = std::mem::take(&mut self.quota.answer).followed_by(answer);
     }
 }
 
