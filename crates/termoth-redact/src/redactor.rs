@@ -237,6 +237,104 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     },
 ];
 
+/// How far before a value its assigned name is looked for. A bound keeps the scan linear.
+const ASSIGNMENT_LOOKBACK_BYTES: usize = 96;
+
+/// Names that end like a secret's and configure a tokenizer.
+const TOKENIZER_NAMES: &[&str] = &[
+    "pad_token",
+    "eos_token",
+    "bos_token",
+    "unk_token",
+    "sep_token",
+    "cls_token",
+    "mask_token",
+];
+
+/// Values a tokenizer name is given. A closed list, so that no secret can be one of them.
+const SPECIAL_TOKENS: &[&str] = &[
+    "</s>",
+    "<pad>",
+    "<unk>",
+    "<eos>",
+    "<bos>",
+    "<sep>",
+    "<cls>",
+    "<mask>",
+    "[PAD]",
+    "[UNK]",
+    "[SEP]",
+    "[CLS]",
+    "[MASK]",
+    "<|pad|>",
+    "<|endoftext|>",
+    "<|end_of_text|>",
+    "<|eot_id|>",
+    "<|im_end|>",
+];
+
+const TOKEN_LIMIT_NAMES: &[&str] = &["max_token", "min_token"];
+
+/// Names that end in `PASSWORD` and switch a password policy on or off.
+const PASSWORD_SWITCH_NAMES: &[&str] = &[
+    "allow_empty_password",
+    "allow_empty_root_password",
+    "random_root_password",
+];
+
+/// A caller's rule that borrows the `env_secret` kind is never exempted.
+fn is_builtin_env_secret(rule_index: usize, kind: &str) -> bool {
+    rule_index < BUILTIN_RULES.len() && kind == "env_secret"
+}
+
+/// Returns `true` for the few assignments the `env_secret` rules match that hold no secret. Both
+/// the name and the value have to be known ones; anything else stays hidden.
+fn is_harmless_assignment(input: &str, value_start: usize, value: &str) -> bool {
+    let window = input.floor_char_boundary(value_start.saturating_sub(ASSIGNMENT_LOOKBACK_BYTES));
+    let Some(before) = input.get(window..value_start) else {
+        return false;
+    };
+    let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
+    let Some(before) = before.trim_end().strip_suffix('=') else {
+        return false;
+    };
+    let before = before.trim_end();
+    let name_start =
+        match before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            Some(at) => next_char_boundary(before, at),
+            // The name may run on before the window.
+            None if window > 0 => return false,
+            None => 0,
+        };
+    let Some(name) = before.get(name_start..) else {
+        return false;
+    };
+    let name = name
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    let is_one_of = |names: &[&str]| {
+        names.iter().any(|known| {
+            name.strip_suffix(known)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('_'))
+        })
+    };
+    let value = value.trim_end_matches([';', ',', ')']);
+
+    if is_one_of(TOKENIZER_NAMES) {
+        let referenced = value
+            .strip_prefix("self.")
+            .unwrap_or(value)
+            .strip_prefix("tokenizer.");
+        SPECIAL_TOKENS.contains(&value) || referenced.is_some_and(|r| TOKENIZER_NAMES.contains(&r))
+    } else if is_one_of(TOKEN_LIMIT_NAMES) {
+        value.len() <= 7 && value.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        is_one_of(PASSWORD_SWITCH_NAMES)
+            && (value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false"))
+    }
+}
+
 /// A caller-supplied secret detection rule.
 ///
 /// If the pattern defines a named capture group `(?P<secret>...)`, only that span
@@ -637,7 +735,10 @@ impl Redactor {
             let Some(secret_text) = input.get(range.start..range.end) else {
                 continue;
             };
-            if is_already_redacted(secret_text) {
+            if is_already_redacted(secret_text)
+                || (is_builtin_env_secret(pid.as_usize(), kind)
+                    && is_harmless_assignment(input, range.start, secret_text))
+            {
                 continue;
             }
 
@@ -745,6 +846,8 @@ impl Redactor {
                     if !range.is_empty()
                         && let Some(secret_text) = input.get(range.start..range.end)
                         && !is_already_redacted(secret_text)
+                        && !(is_builtin_env_secret(rule_index, &rule.kind)
+                            && is_harmless_assignment(input, range.start, secret_text))
                     {
                         raw_spans.push((range.start, range.end, rule_index, rule.kind.as_str()));
                     }
@@ -2077,6 +2180,35 @@ mod tests {
         assert_eq!(verbose_report.findings.len(), 1);
         assert!(!verbose_report.text.contains(secret));
         assert_eq!(verbose_report.text.as_ref(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn only_known_harmless_assignments_keep_their_value() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let redactor = Redactor::new()?;
+        for shown in [
+            "tokenizer.pad_token = tokenizer.eos_token",
+            "llm --pad-token='<|endoftext|>'",
+            "generate --max_token=4096",
+            "docker run -e MYSQL_ALLOW_EMPTY_PASSWORD=true mysql",
+        ] {
+            assert_eq!(redactor.redact(shown), shown);
+            assert_eq!(redactor.redact_and_sanitize(shown, false, 1024), shown);
+        }
+        for hidden in [
+            "pad_token=fakefakefake",
+            "pad_token=<fakefakefake>",
+            "max_token=fake1234",
+            "PASSWORD=true",
+            "MONGO_PASSWORD=false",
+            "ALLOW_EMPTY_PASSWORD=fakefakefake",
+        ] {
+            assert!(
+                redactor.redact(hidden).contains("[REDACTED:env_secret:"),
+                "shown: {hidden}"
+            );
+        }
         Ok(())
     }
 
