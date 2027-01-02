@@ -22,6 +22,7 @@ Keep dependencies acyclic and responsibilities sharp:
 - `crates/termoth-hook`: External agent hook bridge (`termoth-hook`) that redacts payloads, computes canonical SHA-256 digests, and submits CAS-verified approval requests to `termothd` over owner-only local IPC. `#![forbid(unsafe_code)]`.
 - `crates/termoth-ui`: GPUI theme conversion, bundled static desktop fonts (`Figtree` + `JetBrains Mono`), binary split-tree workspace layout, and thin terminal viewport mirror with bounded Kitty image cache and 0-RTT local key encoding. `#![forbid(unsafe_code)]`.
 - `crates/termoth-app`: Cross-platform native GPUI desktop terminal shell (`termoth-app`) wiring the Tokio `termoth-daemon` bridge, background `termoth-git` watcher bridge, and canonical Termoth window chrome (titlebar, sidebar, footer, interactive split view, opaque command palette, and find bar). `#![forbid(unsafe_code)]`.
+- `crates/termoth-macos`: The macOS app-delegate hook GPUI does not offer, empty on other platforms: a person's or a script's quit event is handed to `termoth-app` to ask first, while the app's own quit and a logout, restart or shutdown terminate at once. Minimal Objective-C runtime `unsafe` is strictly isolated to `crates/termoth-macos/src/sys.rs` with explicit `// SAFETY:` comments.
 - `xtask`: Workspace build/check automation.
 
 Public contracts are additive: add optional fields or new variants rather than breaking wire compatibility within the same `PROTOCOL_MAJOR`.
@@ -43,7 +44,7 @@ Public contracts are additive: add optional fields or new variants rather than b
   - `clippy.dbg_macro = "deny"`
   - `clippy.todo = "deny"`
   - `clippy.unimplemented = "deny"`
-- **No `unsafe` outside FFI and isolated OS security/process control:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys`, `termoth-vt`, `crates/termoth-pty/src/sys.rs`, and `crates/termoth-daemon/src/sys.rs` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
+- **No `unsafe` outside FFI and isolated OS security/process control:** Pure-Rust crates must declare `#![forbid(unsafe_code)]`. Only `termoth-vt-sys`, `termoth-vt`, `crates/termoth-pty/src/sys.rs`, `crates/termoth-daemon/src/sys.rs`, and `crates/termoth-macos/src/sys.rs` may contain `unsafe`, and every `unsafe` block must document its soundness invariants with a `// SAFETY:` comment.
 - **No panic paths in production code:** Parse and return typed `thiserror` errors instead of calling `unwrap`, `expect`, or unchecked indexing.
 
 ## 4. Essential Testing Discipline

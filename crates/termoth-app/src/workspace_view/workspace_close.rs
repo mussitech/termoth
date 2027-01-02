@@ -330,6 +330,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if dialog.target == CloseTarget::Quit {
+            super::app_quit::bring_forward(window, cx);
+        }
         self.close_transient_overlays(cx);
         self.confirmation_scroll = ScrollHandle::new();
         self.workspace_close = Some(dialog);

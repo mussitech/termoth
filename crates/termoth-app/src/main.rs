@@ -131,6 +131,33 @@ fn configure_app_menus(cx: &mut App) {
     }
 }
 
+/// Takes the Dock's Quit and a scripted quit over, which GPUI would let end the app unasked.
+#[cfg(target_os = "macos")]
+fn take_system_quits() -> async_channel::Receiver<()> {
+    // One slot: quits that arrive before the first is taken are one request, and are held too.
+    // Only a closed channel, with nobody left to ask, lets the app terminate.
+    let (requests, received) = async_channel::bounded(1);
+    let held = move || {
+        !requests
+            .try_send(())
+            .is_err_and(|refused| refused.is_closed())
+    };
+    if let Err(err) = termoth_macos::intercept_quit(held) {
+        tracing::warn!(error = %err, "the Dock's Quit ends the app without asking");
+    }
+    received
+}
+
+#[cfg(target_os = "macos")]
+fn quit_when_the_system_asks(requests: async_channel::Receiver<()>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while requests.recv().await.is_ok() {
+            cx.update(request_quit);
+        }
+    })
+    .detach();
+}
+
 fn build_window_options(cx: &App) -> WindowOptions {
     let bounds = WindowBounds::centered(
         None,
@@ -181,7 +208,12 @@ fn main() -> ExitCode {
         }
     };
 
-    create_application().run(move |cx: &mut App| {
+    let app = create_application();
+    // Before `run`, so that the delegate answers from the start.
+    #[cfg(target_os = "macos")]
+    let system_quits = take_system_quits();
+
+    app.run(move |cx: &mut App| {
         if let Err(err) = load_bundled_fonts(cx) {
             tracing::warn!(error = %err, "failed to register bundled desktop fonts");
         }
@@ -191,6 +223,8 @@ fn main() -> ExitCode {
         cx.set_global(TermothTheme::dark());
         cx.set_global(tokio_global);
         configure_app_menus(cx);
+        #[cfg(target_os = "macos")]
+        quit_when_the_system_asks(system_quits, cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

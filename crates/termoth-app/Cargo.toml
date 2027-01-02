@@ -39,6 +39,7 @@ objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 objc2-user-notifications.workspace = true
+termoth-macos = { path = "../termoth-macos" }
 
 [build-dependencies]
 # Windows resource compiler, the one GPUI already uses. Declared for every host because the build

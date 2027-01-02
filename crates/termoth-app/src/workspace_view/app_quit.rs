@@ -7,9 +7,8 @@ use gpui::{App, Context, Window};
 use super::WorkspaceView;
 use super::workspace_close::CloseTarget;
 
-/// Quits for a person: the shortcut, the menu and the close buttons.
-// shortcut: the macOS Dock's Quit and a scripted quit terminate the app without coming here, so
-// they ask nothing and end nothing; take them over once gpui reports `applicationShouldTerminate`.
+/// Quits for a person: the shortcut, the menu, the close buttons and, on macOS, the Dock's Quit
+/// and a scripted quit.
 pub fn request_quit(cx: &mut App) {
     // Deferred: a caller may be inside an update of the window.
     cx.defer(|cx| {
@@ -20,7 +19,6 @@ pub fn request_quit(cx: &mut App) {
         let asked = window.is_some_and(|window| {
             window
                 .update(cx, |view, window, cx| {
-                    window.activate_window();
                     view.quit_from_window(window, cx);
                 })
                 .is_ok()
@@ -29,6 +27,16 @@ pub fn request_quit(cx: &mut App) {
             cx.quit();
         }
     });
+}
+
+/// Puts the window in front for a question: hidden, minimised or behind another app.
+pub(super) fn bring_forward(window: &Window, cx: &App) {
+    #[cfg(target_os = "macos")]
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).unhide(None);
+    }
+    cx.activate(true);
+    window.activate_window();
 }
 
 impl WorkspaceView {
@@ -44,6 +52,10 @@ impl WorkspaceView {
 
     pub(super) fn quit_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.leaving || self.is_quit_pending() {
+            // Asked again while the question waits, maybe out of sight.
+            if !self.leaving && self.workspace_close.is_some() {
+                bring_forward(window, cx);
+            }
             return;
         }
         self.dismiss_inline_rename_if_active(window, cx);
