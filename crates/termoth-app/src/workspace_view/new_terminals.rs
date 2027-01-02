@@ -10,8 +10,6 @@ use termoth_ui::layout::ProjectId;
 
 use super::{WorkspaceView, sanitize_local_cwd};
 use crate::chrome::is_disallowed_ui_char;
-use crate::chrome::new_terminal_rows::NewTerminalsModel;
-use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::new_terminals::{
     NewTerminalChoice, NewTerminalCommand, SavedNewTerminals, ShellChoice, ShellOption,
     StartFolder, look, shell_options, system_shell_name,
@@ -21,7 +19,7 @@ use crate::state_persist::Choice;
 const MAX_MISSING_CHARS: usize = 80;
 
 /// A saved path as the sheet may show it: it comes from a file.
-fn shown_path(path: &str) -> SharedString {
+pub(super) fn shown_path(path: &str) -> SharedString {
     let mut chars = path.chars().filter(|&ch| !is_disallowed_ui_char(ch));
     let mut shown: String = chars.by_ref().take(MAX_MISSING_CHARS).collect();
     if chars.next().is_some() {
@@ -30,27 +28,13 @@ fn shown_path(path: &str) -> SharedString {
     shown.into()
 }
 
-/// Where `key` takes the choice in `options`: arrows step, `Home` and `End` go to the ends.
-pub(super) fn stepped<T: Copy + PartialEq>(options: &[T], now: T, key: &str) -> Option<T> {
-    let at = options.iter().position(|&other| other == now).unwrap_or(0);
-    let last = options.len().saturating_sub(1);
-    let next = match key {
-        "left" | "up" => at.saturating_sub(1),
-        "right" | "down" => at.saturating_add(1).min(last),
-        "home" => 0,
-        _ => last,
-    };
-    options.get(next).copied()
-}
-
 pub(super) struct NewTerminals {
     pub(super) saved: SavedNewTerminals,
     /// The shells as last found, `None` until the first answer.
-    shells: Option<Rc<[ShellOption]>>,
+    pub(super) shells: Option<Rc<[ShellOption]>>,
     searching: bool,
-    system_shell: Option<SharedString>,
-    scroll: ScrollHandle,
-    pub(super) row: ScrollHandle,
+    pub(super) system_shell: Option<SharedString>,
+    pub(super) scroll: ScrollHandle,
 }
 
 impl NewTerminals {
@@ -61,24 +45,6 @@ impl NewTerminals {
             searching: false,
             system_shell: None,
             scroll: ScrollHandle::new(),
-            row: ScrollHandle::new(),
-        }
-    }
-
-    pub(super) fn model(&self, focus: Option<TerminalControl>) -> NewTerminalsModel {
-        // Nothing is called missing before it was looked for.
-        let (shell, missing) = self.shells.as_deref().map_or((None, None), |shells| {
-            self.saved.choice.resolve_shell(shells)
-        });
-        NewTerminalsModel {
-            shells: self.shells.clone().unwrap_or_else(|| Rc::from([])),
-            system_shell: self.system_shell.clone(),
-            shell,
-            missing: missing.map(|path| shown_path(&path)),
-            folder: self.saved.choice.folder(),
-            focus,
-            scroll: self.scroll.clone(),
-            row: self.row.clone(),
         }
     }
 
@@ -93,10 +59,12 @@ impl NewTerminals {
 }
 
 impl WorkspaceView {
-    pub(super) fn open_new_terminal_rows(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_new_terminal_rows(&mut self, rewind: bool, cx: &mut Context<Self>) {
         let rows = &mut self.new_terminals;
-        rows.scroll = ScrollHandle::new();
-        rows.scroll.scroll_to_item(rows.selected_index());
+        if rewind {
+            rows.scroll = ScrollHandle::new();
+            rows.scroll.scroll_to_item(rows.selected_index());
+        }
         self.find_shells(cx);
     }
 
@@ -230,38 +198,5 @@ impl WorkspaceView {
             }
         }
         cx.notify();
-    }
-
-    /// `Up`, `Down`, `Home` and `End` on the shell list. Stops at both ends.
-    pub(super) fn step_shell(&mut self, key: &str, cx: &mut Context<Self>) {
-        let rows = &self.new_terminals;
-        // Without the list an arrow would only drop the saved choice.
-        let Some(shells) = rows.shells.as_deref() else {
-            return;
-        };
-        let at = rows.selected_index();
-        let last = shells.len();
-        let next = match key {
-            "up" => at.saturating_sub(1),
-            "down" => at.saturating_add(1).min(last),
-            "home" => 0,
-            _ => last,
-        };
-        let shell = next
-            .checked_sub(1)
-            .and_then(|index| shells.get(index))
-            .map_or(ShellChoice::System, |listed| {
-                ShellChoice::Path(listed.path.clone())
-            });
-        rows.scroll.scroll_to_item(next);
-        self.run_new_terminal_command(NewTerminalCommand::Shell(shell), cx);
-    }
-
-    /// Arrows, `Home` and `End` on the start folder. Stops at both ends.
-    pub(super) fn step_start_folder(&mut self, key: &str, cx: &mut Context<Self>) {
-        let now = self.new_terminals.saved.choice.folder();
-        if let Some(folder) = stepped(&StartFolder::ALL, now, key) {
-            self.run_new_terminal_command(NewTerminalCommand::Folder(folder), cx);
-        }
     }
 }

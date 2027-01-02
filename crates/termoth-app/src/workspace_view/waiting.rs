@@ -127,9 +127,10 @@ impl WorkspaceView {
                     .map(|waiting| (pane_id, waiting))
             })
             .collect();
-        let current = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
-            .then(|| self.workspace.active_pane())
-            .flatten();
+        // A pane Settings covers is not on screen, so it is not skipped.
+        let on_screen = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+            && !self.control_plane.settings_shown;
+        let current = on_screen.then(|| self.workspace.active_pane()).flatten();
         if let Some(pane_id) = next_waiting(queue, current) {
             self.jump_to_waiting(pane_id, trigger, window, cx);
         }

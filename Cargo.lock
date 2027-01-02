@@ -6379,6 +6379,7 @@ dependencies = [
  "serde_json",
  "termoth-daemon",
  "termoth-git",
+ "termoth-macos",
  "termoth-monitor",
  "termoth-protocol",
  "termoth-pty",
@@ -6461,6 +6462,14 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "termoth-macos"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "thiserror 2.0.28",
 ]
 
 [[package]]

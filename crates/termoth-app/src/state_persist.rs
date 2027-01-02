@@ -19,6 +19,7 @@ use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
 use crate::ask_before_closing::AskBeforeClosing;
+use crate::before_save::Before;
 use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
@@ -589,7 +590,7 @@ impl PersistedUiState {
 
 /// A preference saved in a file of its own, so that a window writes only what was changed in it.
 /// The layout file only carries on what it held before, for those never changed since.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     SidebarWidth,
     AgentRosterWidth,
@@ -1150,6 +1151,15 @@ impl LayoutWrite {
 pub struct UiStateSaver {
     shared: Arc<SaverShared>,
     path: PathBuf,
+    /// The preferences still to be saved.
+    failed: Mutex<Vec<FailedChoice>>,
+}
+
+/// A preference that could not be saved.
+struct FailedChoice {
+    choice: Choice,
+    payload: Vec<u8>,
+    before: Before,
 }
 
 impl fmt::Debug for UiStateSaver {
@@ -1190,6 +1200,7 @@ impl UiStateSaver {
         Self {
             shared: Arc::new(shared),
             path,
+            failed: Mutex::default(),
         }
     }
 
@@ -1269,16 +1280,56 @@ impl UiStateSaver {
         merged.unwrap_or(only)
     }
 
-    /// Writes the one preference that changed, at once. `false` when it could not be saved.
+    /// Writes the one preference that changed, at once. `false` when it could not be saved; it is
+    /// then kept for [`Self::retry_choices`].
     pub fn save_choice(&self, choice: Choice, value: &impl Serialize) -> bool {
+        let payload = match serde_json::to_vec(value) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(line = err.line(), "could not encode a choice");
+                return false;
+            }
+        };
+        let path = choice.path(&self.path);
+        let mut failed = lock(&self.failed);
+        failed.retain(|other| other.choice != choice);
         // shortcut: a few bytes written on the UI thread, move off it if a slow disk shows.
-        let written = serde_json::to_vec(value)
-            .map_err(StatePersistError::from)
-            .and_then(|payload| write_private_file(&choice.path(&self.path), &payload));
-        if let Err(err) = &written {
-            tracing::warn!(kind = err.kind(), "failed to save a choice");
+        match write_private_file(&path, &payload) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(kind = err.kind(), "failed to save a choice");
+                failed.push(FailedChoice {
+                    choice,
+                    payload,
+                    before: Before::of(path),
+                });
+                false
+            }
         }
-        written.is_ok()
+    }
+
+    /// Whether the last value of `choice` is still to be saved.
+    #[must_use]
+    pub fn choice_unsaved(&self, choice: Choice) -> bool {
+        lock(&self.failed)
+            .iter()
+            .any(|failed| failed.choice == choice)
+    }
+
+    /// Tries the failed saves again. A file written since, by another window, holds a later choice
+    /// and is left alone. `true` when one is no longer waiting.
+    pub fn retry_choices(&self) -> bool {
+        let mut failed = lock(&self.failed);
+        let before = failed.len();
+        failed.retain(|waiting| {
+            let path = waiting.choice.path(&self.path);
+            match waiting.before.replaced() {
+                Some(true) => false,
+                Some(false) => write_private_file(&path, &waiting.payload).is_err(),
+                None => true,
+            }
+        });
+        failed.len() != before
     }
 
     /// Whether a scheduled layout is not on disk yet.
@@ -1309,6 +1360,7 @@ impl UiStateSaver {
 
     /// Stops the worker after its last write, waiting at most [`QUIT_WRITE_TIMEOUT`].
     pub fn finish(&self) {
+        self.retry_choices();
         let mut guard = lock(&self.shared.state);
         guard.stopped = true;
         self.shared.wake.notify_all();
@@ -1893,6 +1945,32 @@ mod tests {
             Some("renamed")
         );
         assert!(restored.workspaces.iter().all(|ws| ws.tabs.is_empty()));
+    }
+
+    #[test]
+    fn a_retried_choice_never_replaces_a_later_one() -> std::io::Result<()> {
+        let dir = env::temp_dir().join(format!("termoth-ui-retry-{}", std::process::id()));
+        let saver = UiStateSaver::without_worker(dir.join("workspace-ui.json"));
+        let file = Choice::FontSize.path(&saver.path);
+        // A folder in the file's place makes the save fail on every platform.
+        fs::create_dir_all(&file)?;
+        assert!(!saver.save_choice(Choice::FontSize, &18_u8));
+        assert!(!saver.retry_choices());
+        assert!(saver.choice_unsaved(Choice::FontSize));
+        fs::remove_dir(&file)?;
+        assert!(saver.retry_choices());
+        assert_eq!(fs::read(&file)?, b"18");
+
+        fs::remove_file(&file)?;
+        fs::create_dir_all(&file)?;
+        assert!(!saver.save_choice(Choice::FontSize, &20_u8));
+        fs::remove_dir(&file)?;
+        // Another window saves before the next try.
+        write_private_file(&file, b"24").map_err(std::io::Error::other)?;
+        assert!(saver.retry_choices());
+        assert_eq!(fs::read(&file)?, b"24");
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The view's side of [`crate::reduced_motion`].
 
-use gpui::{App, Context, ScrollHandle};
+use gpui::{App, Context};
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
@@ -13,7 +13,6 @@ pub(super) struct Motion {
     pub(super) saved: SavedSwitch<MotionChoice>,
     /// The system's setting as last read.
     pub(super) system: Option<bool>,
-    pub(super) row: ScrollHandle,
 }
 
 impl Motion {
@@ -21,7 +20,6 @@ impl Motion {
         let motion = Self {
             saved: SavedSwitch::new(choice),
             system: reduced_motion(),
-            row: ScrollHandle::new(),
         };
         motion.apply(cx);
         motion
@@ -51,7 +49,7 @@ impl Motion {
 
 impl WorkspaceView {
     pub(super) fn choose_motion(&mut self, choice: MotionChoice, cx: &mut Context<Self>) {
-        self.settings_animate_enter = false;
+        self.settings.animate = false;
         let unsaved = self.save_choice(Choice::ReducedMotion, &choice);
         self.reduced_motion.saved.choose(choice, unsaved);
         self.reduced_motion.system = reduced_motion();

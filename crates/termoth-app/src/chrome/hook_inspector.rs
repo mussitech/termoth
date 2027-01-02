@@ -1552,7 +1552,7 @@ fn render_body(
         } else if status.loaded && !status.full_pending {
             (
                 "No hook events yet",
-                "Set up an agent hook in Settings, under Hooks.",
+                "Set up an agent hook in Settings, under Agents & approvals.",
             )
         } else {
             ("Loading hook history\u{2026}", "Asking the daemon.")

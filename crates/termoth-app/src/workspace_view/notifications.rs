@@ -1,22 +1,14 @@
-//! The view's side of [`crate::notify`], and the keyboard on the rows of
-//! [`crate::chrome::attention_rows`].
+//! The view's side of [`crate::notify`], and of its row in Settings.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, App, Context, Modifiers, ScrollHandle, Task, WeakEntity, Window, px};
+use gpui::{AnyWindowHandle, App, Context, Task, WeakEntity, Window};
 use termoth_protocol::PaneId;
 
-use super::new_terminals::stepped;
-use super::reduced_motion::Motion;
 use super::{DaemonConnectionState, JumpTrigger, WorkspaceView};
-use crate::chrome::attention_rows::{AttentionCommand, AttentionControl, AttentionModel};
-use crate::chrome::scroll_hint::FADE_DEPTH_PX;
-use crate::chrome::terminal_font_rows::TerminalControl;
-use crate::control_plane_state::SettingsSection;
 use crate::notify::{Clicked, Notice, Notifier, clicked, waits};
 use crate::notify_windows::SharedWindows;
-use crate::reduced_motion::MotionChoice;
 use crate::state_persist::default_ui_state_path;
 use crate::system::{Permission, ask_notification_permission};
 
@@ -26,11 +18,11 @@ const CLICK_KEPT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub(super) struct Notifications {
     /// The setting as this window last read it. Off until the person turns it on.
-    on: bool,
+    pub(super) on: bool,
     /// The choice made here is not saved yet.
-    unsaved: bool,
+    pub(super) unsaved: bool,
     /// The saved setting could not be read.
-    unreadable: bool,
+    pub(super) unreadable: bool,
     windows: SharedWindows,
     notifier: Notifier,
     /// The window a click comes to, once it is drawn.
@@ -38,9 +30,7 @@ pub(super) struct Notifications {
     listening: bool,
     /// A click that came before the daemon had said what waits, and when.
     clicked: Option<(String, Instant)>,
-    permission: Option<Permission>,
-    focus: Option<AttentionControl>,
-    row: ScrollHandle,
+    pub(super) permission: Option<Permission>,
     _answer: Option<Task<()>>,
 }
 
@@ -64,8 +54,6 @@ impl Notifications {
             listening: false,
             clicked: None,
             permission: None,
-            focus: None,
-            row: ScrollHandle::new(),
             _answer: None,
         }
     }
@@ -76,20 +64,6 @@ impl Notifications {
 
     pub(super) fn hold_front(&mut self) {
         self.windows.hold_front();
-    }
-
-    pub(super) fn model(&self, motion: &Motion) -> AttentionModel {
-        AttentionModel {
-            notify: self.on,
-            unsaved: self.unsaved,
-            unreadable: self.unreadable,
-            permission: self.permission,
-            focus: self.focus,
-            notify_row: self.row.clone(),
-            motion: motion.saved.choice,
-            system_motion: motion.system,
-            motion_row: motion.row.clone(),
-        }
     }
 
     /// What takes back all that this window shows.
@@ -189,9 +163,6 @@ impl WorkspaceView {
             ),
         };
         self.dismiss_inline_rename_if_active(window, cx);
-        if self.control_plane.settings_open {
-            self.close_settings(window, cx);
-        }
         self.close_transient_overlays(cx);
         match pane {
             Some(pane) => self.jump_to_waiting(pane, JumpTrigger::Enter, window, cx),
@@ -293,7 +264,7 @@ impl WorkspaceView {
             .collect()
     }
 
-    fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.refresh_notification_choice(cx);
         // Choosing again what could not be saved or read writes it.
         if on == self.notifications.on
@@ -334,110 +305,12 @@ impl WorkspaceView {
         }
     }
 
-    /// Settings was opened or changed tab.
-    pub(super) fn open_attention_rows(&mut self, cx: &mut Context<Self>) {
-        self.notifications.focus = None;
-        self.refresh_system_motion(cx);
+    /// Settings shows the row: reads the choice again and what the system allows.
+    pub(super) fn open_notification_row(&mut self, cx: &mut Context<Self>) {
         self.refresh_notification_choice(cx);
         // Not for a setting that only could not be read, as asking may show the system's dialog.
-        if self.notifications.on
-            && !self.notifications.unreadable
-            && self.control_plane.settings_section == SettingsSection::General
-        {
+        if self.notifications.on && !self.notifications.unreadable {
             self.ask_to_notify(cx);
         }
-    }
-
-    pub(super) fn run_attention_command(
-        &mut self,
-        command: AttentionCommand,
-        cx: &mut Context<Self>,
-    ) {
-        match command {
-            AttentionCommand::Notify(on) => self.set_notifications(on, cx),
-            AttentionCommand::Motion(choice) => self.choose_motion(choice, cx),
-        }
-    }
-
-    /// `Tab` from the `TERMINAL` and `SESSIONS` rows through these and back, and arrows on the one focused.
-    /// `false` leaves the key to those rows.
-    pub(super) fn handle_attention_key(
-        &mut self,
-        key: &str,
-        mods: &Modifiers,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.control_plane.settings_section != SettingsSection::General
-            || mods.platform
-            || mods.control
-            || mods.alt
-        {
-            return false;
-        }
-        let Some(focus) = self.notifications.focus else {
-            let enters = match (self.terminal_font.focus, mods.shift) {
-                _ if key != "tab" => return false,
-                (Some(TerminalControl::ApprovalWait), false) => AttentionControl::Notify,
-                (Some(TerminalControl::Size) | None, true) => AttentionControl::Motion,
-                _ => return false,
-            };
-            self.terminal_font.focus = None;
-            self.focus_attention_row(enters);
-            return true;
-        };
-        match (focus, key) {
-            (AttentionControl::Notify, "tab") if !mods.shift => {
-                self.focus_attention_row(AttentionControl::Motion);
-            }
-            (AttentionControl::Motion, "tab") if mods.shift => {
-                self.focus_attention_row(AttentionControl::Notify);
-            }
-            // Their own cycle starts at one end with `Tab` and at the other with `Shift-Tab`.
-            (_, "tab") => {
-                self.notifications.focus = None;
-                self.terminal_font.focus = None;
-                return self.handle_terminal_font_key(key, mods, cx);
-            }
-            (AttentionControl::Notify, "left" | "up" | "home") => {
-                self.set_notifications(false, cx);
-            }
-            (AttentionControl::Notify, "right" | "down" | "end") => {
-                self.set_notifications(true, cx);
-            }
-            (AttentionControl::Motion, "left" | "up" | "right" | "down" | "home" | "end") => {
-                self.step_motion(key, cx);
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// Chooses the option next to the shown one, stopping at the ends.
-    fn step_motion(&mut self, key: &str, cx: &mut Context<Self>) {
-        let (choice, system) = (self.reduced_motion.saved.choice, self.reduced_motion.system);
-        let shown = MotionChoice::shown(choice, system);
-        let next = stepped(MotionChoice::options(system), shown, key);
-        if let Some(next) = next.filter(|&next| next != shown) {
-            self.choose_motion(next, cx);
-        }
-    }
-
-    /// Focuses a row and scrolls until it is clear of the top and bottom fades.
-    fn focus_attention_row(&mut self, control: AttentionControl) {
-        self.notifications.focus = Some(control);
-        let row = match control {
-            AttentionControl::Notify => self.notifications.row.bounds(),
-            AttentionControl::Motion => self.reduced_motion.row.bounds(),
-        };
-        let view = self.settings_scroll.bounds();
-        let fade = px(FADE_DEPTH_PX);
-        let mut offset = self.settings_scroll.offset();
-        if row.bottom() > view.bottom() - fade {
-            offset.y -= row.bottom() - view.bottom() + fade;
-        } else if row.top() < view.top() + fade {
-            offset.y += view.top() + fade - row.top();
-        }
-        offset.y = offset.y.min(px(0.0));
-        self.settings_scroll.set_offset(offset);
     }
 }

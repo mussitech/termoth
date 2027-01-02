@@ -13,6 +13,9 @@ mod paste;
 mod path_drop;
 mod quota;
 mod resume;
+mod settings_keys;
+mod settings_screen;
+mod settings_values;
 mod tab_keys;
 mod terminal_font;
 mod terminal_menu;
@@ -39,12 +42,11 @@ use gpui::{
 };
 use termoth_git::{RepoSnapshot, WorktreeKind};
 use termoth_protocol::{
-    ApprovalDecision, ApprovalRequest, HookDetailKind, KeyModifiers, MAX_HOOK_EVENTS,
-    MAX_PROTOCOL_TAG_BYTES, MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MouseInput,
-    MousePosition, MthopForgetRequest, MthopPeerLocation, MthopPeerStatus, MthopResumeOutcome,
-    MthopResumeRefusal, MthopResumeRequest, PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate,
-    PaneSummary, PendingAskPriority, PendingAskSource, PendingAskSummary, SpawnPaneRequest,
-    TerminalSize,
+    ApprovalDecision, ApprovalRequest, KeyModifiers, MAX_HOOK_EVENTS, MAX_PROTOCOL_TAG_BYTES,
+    MAX_PROTOCOL_TEXT_BYTES, MAX_TIMELINE_EVENTS, MouseInput, MousePosition, MthopForgetRequest,
+    MthopPeerLocation, MthopPeerStatus, MthopResumeOutcome, MthopResumeRefusal, MthopResumeRequest,
+    PaneId, PanePidInfo, PaneStatus, PaneStatusUpdate, PaneSummary, PendingAskPriority,
+    PendingAskSource, PendingAskSummary, SpawnPaneRequest, TerminalSize,
 };
 use termoth_redact::Redactor;
 use termoth_theme::WorkspaceColor;
@@ -66,11 +68,11 @@ use self::notifications::Notifications;
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
 use self::resume::ResumeState;
+use self::settings_screen::SettingsScreen;
 use self::terminal_font::TerminalFont;
 use self::update_flow::UpdateFlow;
 use self::workspace_close::CloseTarget;
 use crate::ask_before_closing::AskBeforeClosing;
-use crate::chrome::about;
 use crate::chrome::accordion::SectionMotion;
 use crate::chrome::agent_view::{
     AgentPeerItem, AgentSessionItem, AgentTimelineItem, AgentViewActions, AgentViewFrame,
@@ -95,7 +97,6 @@ use crate::chrome::daemon_restart::{
     ConfirmationChoice, DaemonRestartActions, DaemonRestartDialog, PressGuard, render_confirmation,
     render_daemon_restart,
 };
-use crate::chrome::daemon_rows::DaemonUnsaved;
 use crate::chrome::drag_preview::{
     DraggedPane, DraggedTab, DraggedWorkspace, compute_live_reorder_target,
 };
@@ -121,10 +122,6 @@ use crate::chrome::peer_actions::{
 };
 use crate::chrome::resume_header::ResumeActions;
 use crate::chrome::scroll_hint::scroll_by_key;
-use crate::chrome::settings_sheet::{
-    SettingsHookEventItem, SettingsSheetActions, SettingsSheetModel, TERMOTH_HOOK_SETUP_COMMAND,
-    render_settings_sheet,
-};
 use crate::chrome::sidebar::{
     SIDEBAR_HAIRLINE_WIDTH, SidebarActions, SidebarPaneItem, SidebarProjectItem,
     SidebarTabDragMove, SidebarTabItem, SidebarWorkspaceDragMove, render_sidebar,
@@ -134,7 +131,6 @@ use crate::chrome::split_view::{
     render_split_node,
 };
 use crate::chrome::steady_press::count_presses;
-use crate::chrome::terminal_font_rows::FontCommand;
 use crate::chrome::titlebar::{TitlebarActions, TitlebarState, render_titlebar};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, InlineRenameState, REDACTOR_UNAVAILABLE_PLACEHOLDER, RenameSurface,
@@ -146,10 +142,10 @@ use crate::chrome::{
 };
 use crate::control_plane_state::{
     ControlPlaneState, DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HookHistoryUpdate,
-    MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SettingsSection, SurfaceMode,
-    agent_question_parties, is_ask_resolvable, same_run,
+    MAX_DENY_REASON_DRAFT_BYTES, PaneAttentionState, SurfaceMode, agent_question_parties,
+    is_ask_resolvable, same_run,
 };
-use crate::daemon_settings::DaemonSettingsChoice;
+use crate::daemon_settings::{DaemonSettingsChoice, DaemonUnsaved};
 use crate::exact_view::{ExactSurface, ExactViewState};
 use crate::git_bridge::{
     GitBridge, GitSnapshotCache, GitUiEvent, format_head_ref, is_broken_worktree,
@@ -165,8 +161,11 @@ use crate::state_persist::{
     default_ui_state_path, layout_for_connection, load_ui_state_or_default,
 };
 use crate::tab_recall::{add_split_tab, split_of};
+use crate::terminal_font::FontCommand;
 pub use app_quit::request_quit;
 use held_keys::{ArrowDown, EnterRepeatGuard};
+pub use paste::PASTE_WARNING_DEFAULT;
+pub use text_keys::{CLIPBOARD_WRITE_DEFAULT, COPY_ON_SELECT_DEFAULT};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -630,8 +629,7 @@ pub struct WorkspaceView {
     agent_composer_draft: String,
     agent_composer_target: Option<PaneId>,
     agent_composer_notice: Option<SharedString>,
-    settings_generation: u64,
-    settings_animate_enter: bool,
+    settings: SettingsScreen,
     copied_command: Option<&'static str>,
     _copy_reset_task: Option<Task<()>>,
     git: Option<GitBridge>,
@@ -651,7 +649,6 @@ pub struct WorkspaceView {
     leaving: bool,
     notifications: Notifications,
     update: UpdateFlow,
-    settings_scroll: ScrollHandle,
     redactor: Option<Redactor>,
     next_project_id: u64,
     next_tab_id: u64,
@@ -939,6 +936,7 @@ impl WorkspaceView {
                     view.refresh_notification_choice(cx);
                     view.notifications.hold_front();
                     view.sync_notifications(cx);
+                    view.retry_unsaved_settings(cx);
                     if matches!(view.daemon_state, DaemonConnectionState::Connected) {
                         view.daemon.list_pane_pids();
                         if view.agent_bar.panes.any() {
@@ -960,7 +958,9 @@ impl WorkspaceView {
             }
         });
 
-        let daemon_settings = daemon.saved_daemon_settings().unwrap_or_default();
+        let daemon_settings = daemon
+            .saved_daemon_settings(DaemonSettingsChoice::default())
+            .unwrap_or_default();
         Self {
             focus_handle,
             workspace: WorkspaceTree::new(),
@@ -1023,8 +1023,7 @@ impl WorkspaceView {
             agent_composer_draft: String::new(),
             agent_composer_target: None,
             agent_composer_notice: None,
-            settings_generation: 0,
-            settings_animate_enter: false,
+            settings: SettingsScreen::default(),
             copied_command: None,
             _copy_reset_task: None,
             git,
@@ -1048,7 +1047,6 @@ impl WorkspaceView {
             daemon_settings,
             daemon_unsaved: DaemonUnsaved::default(),
             update: UpdateFlow::start(cx),
-            settings_scroll: ScrollHandle::new(),
             persisted_ui,
             persisted_hydrated: false,
             redactor,
@@ -1354,7 +1352,7 @@ impl WorkspaceView {
             self.palette.open,
             self.monitor_modal_open,
             self.control_plane.asks_hub.open,
-            self.control_plane.settings_open,
+            self.control_plane.settings_shown,
             self.control_plane.inspector_open,
             self.daemon_restart_dialog.is_some(),
             self.peer_forget.dialog.is_some(),
@@ -1443,12 +1441,6 @@ impl WorkspaceView {
             if !self.is_approval_surface_visible() {
                 self.asks_hub_action_guard_until = None;
             }
-        }
-        if self.control_plane.settings_open {
-            self.control_plane.close_settings();
-            self.settings_animate_enter = false;
-            self.copied_command = None;
-            self._copy_reset_task = None;
         }
         self.release_hook_inspector();
         self.sync_control_plane_active();
@@ -1574,6 +1566,10 @@ impl WorkspaceView {
             return;
         }
         self.close_transient_overlays(cx);
+        // A pane header is not on screen under Settings.
+        if surface == RenameSurface::PaneHeader {
+            self.leave_settings(window, cx);
+        }
         let (initial, placeholder) = match target {
             RenameTarget::Workspace(project_id) => {
                 let current = self
@@ -2310,6 +2306,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_settings(window, cx);
         self.dismiss_inline_rename_if_active(window, cx);
         self.blur_agent_composer();
         let prev_pane = self.workspace.active_pane();
@@ -2340,9 +2337,23 @@ impl WorkspaceView {
         else {
             return;
         };
-        // With no tab row to click, the header is also how an empty workspace gets selected.
-        if empty {
+        // With no tab row to click, the header is also how an empty workspace gets selected; and
+        // from Settings it shows the workspace's terminal.
+        let from_settings = self.control_plane.settings_shown;
+        if empty || from_settings {
             self.switch_workspace(project_id, window, cx);
+        }
+        if from_settings {
+            self.set_surface_mode(SurfaceMode::Terminal, window, cx);
+        }
+        let open_already = self
+            .workspace
+            .projects()
+            .iter()
+            .any(|p| p.id == project_id && !p.collapsed);
+        if from_settings && open_already {
+            cx.notify();
+            return;
         }
         self.toggle_collapse_workspace(project_id, window, cx);
         self.sidebar_clicks
@@ -2828,68 +2839,10 @@ impl WorkspaceView {
         }
     }
 
-    fn open_settings(
-        &mut self,
-        section: SettingsSection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_transient_overlays(cx);
-        let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane.open_settings(section);
-        self.settings_scroll = ScrollHandle::new();
-        self.settings_generation = self.settings_generation.wrapping_add(1);
-        self.settings_animate_enter = !cx.global::<TermothTheme>().source.reduced_motion;
-        self.open_terminal_font_rows(cx);
-        self.read_daemon_settings();
-        self.sync_control_plane_active();
-        if active_before && matches!(section, SettingsSection::Hooks) {
-            self.daemon
-                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
-        }
-        self.sync_focus(window, cx);
-    }
-
-    /// Opens Settings on About, for the application menu.
-    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings closes what is open: a rename is committed, the asks list closes.
-        self.dismiss_inline_rename_if_active(window, cx);
-        self.open_settings(SettingsSection::About, window, cx);
-        cx.notify();
-    }
-
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.control_plane.close_settings();
-        self.settings_animate_enter = false;
-        self.copied_command = None;
-        self._copy_reset_task = None;
-        self.sync_control_plane_active();
-        self.sync_focus(window, cx);
-    }
-
-    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.control_plane.settings_open {
-            self.close_settings(window, cx);
-        } else {
-            self.open_settings(self.control_plane.settings_section, window, cx);
-        }
-    }
-
-    fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        let active_before = self.control_plane.is_control_plane_active();
-        self.control_plane.settings_section = section;
-        self.settings_scroll = ScrollHandle::new();
-        self.open_terminal_font_rows(cx);
-        self.read_daemon_settings();
-        self.sync_control_plane_active();
-        if active_before && matches!(section, SettingsSection::Hooks) {
-            self.daemon
-                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
-        }
-    }
-
     fn set_surface_mode(&mut self, mode: SurfaceMode, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_inline_rename_if_active(window, cx);
+        // Asking for a surface leaves Settings, which covers it.
+        self.leave_settings(window, cx);
         if self.control_plane.surface_mode == mode {
             self.sync_focus(window, cx);
             return;
@@ -2985,6 +2938,7 @@ impl WorkspaceView {
             JumpTrigger::Pointer => self.swallow_repeat_clicks = true,
             JumpTrigger::Direct => {}
         }
+        self.leave_settings(window, cx);
         self.keyless_pane = None;
         self.resumed_behind.take_if(|behind| *behind == pane_id);
         self.release_hook_inspector();
@@ -4059,7 +4013,7 @@ impl WorkspaceView {
                 if self.palette.open
                     || self.monitor_modal_open
                     || self.control_plane.asks_hub.open
-                    || self.control_plane.settings_open
+                    || self.control_plane.settings_shown
                     || self.control_plane.inspector_open
                     || self.context_menu.is_some()
                     || self.daemon_restart_dialog.is_some()
@@ -4260,7 +4214,7 @@ impl WorkspaceView {
                     && !self.resume.has_recall(project.id)
                 {
                     let project_id = project.id;
-                    self.action_new_tab_in_project(project_id, cx);
+                    self.spawn_tab_in_project(project_id, cx);
                     auto_spawn = true;
                 }
                 self.hold_spawn_save = hold_save && auto_spawn;
@@ -5662,7 +5616,8 @@ impl WorkspaceView {
         self.daemon.spawn_pane(request, title, purpose);
     }
 
-    fn action_quick_terminal(&mut self, cx: &App) {
+    fn action_quick_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let project = self.workspace.active_project_id();
@@ -5675,11 +5630,22 @@ impl WorkspaceView {
         }
     }
 
-    fn action_new_tab(&mut self, cx: &App) {
-        self.action_quick_terminal(cx);
+    fn action_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.action_quick_terminal(window, cx);
     }
 
-    fn action_new_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
+    fn action_new_tab_in_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_settings(window, cx);
+        self.spawn_tab_in_project(project_id, cx);
+    }
+
+    /// Asks for the tab and nothing else: a reconnect does this without the person.
+    fn spawn_tab_in_project(&mut self, project_id: ProjectId, cx: &App) {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let _ = self.workspace.set_project_collapsed(project_id, false);
@@ -5715,23 +5681,35 @@ impl WorkspaceView {
         true
     }
 
-    fn action_split(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+    fn action_split(&mut self, axis: SplitAxis, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target_pane) = self.workspace.active_pane() else {
-            self.action_new_tab(cx);
+            self.action_new_tab(window, cx);
             return;
         };
-        self.action_split_pane(target_pane, axis, cx);
+        self.action_split_pane(target_pane, axis, window, cx);
     }
 
-    fn action_split_pane(&mut self, target_pane: PaneId, axis: SplitAxis, cx: &mut Context<Self>) {
+    fn action_split_pane(
+        &mut self,
+        target_pane: PaneId,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_while_disconnected(cx) {
             return;
         }
+        self.leave_settings(window, cx);
         let cwd = self.pane_cwd_for(target_pane);
         self.spawn_pane_request(cwd, None, SpawnPurpose::Split { target_pane, axis }, cx);
     }
 
     fn action_close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // On screen, Settings is the active tab: closing closes it, not a terminal under it.
+        if self.control_plane.settings_shown {
+            self.close_settings_tab(window, cx);
+            return;
+        }
         // Protect single-pane pinned tabs from accidental close until unpinned.
         if let Some(tab) = self.workspace.active_tab()
             && tab.pinned
@@ -5902,6 +5880,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_settings(window, cx);
         if self.workspace.toggle_zoom_pane(tab_id, pane_id).is_ok() {
             self.reconcile_agent_composer_target();
             self.sync_focus(window, cx);
@@ -5936,7 +5915,8 @@ impl WorkspaceView {
         }
     }
 
-    fn action_new_workspace(&mut self, cx: &App) {
+    fn action_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         // A new workspace has no folder of its own yet.
@@ -5980,7 +5960,7 @@ impl WorkspaceView {
         self.blur_agent_composer();
         self.reconcile_agent_composer_target();
         let Some(active_pane) = self.workspace.active_pane() else {
-            self.action_new_tab(cx);
+            self.action_new_tab(window, cx);
             return;
         };
         self.request_close(CloseTarget::Restart(active_pane), window, cx);
@@ -6021,8 +6001,8 @@ impl WorkspaceView {
         let Some(tab) = project.tabs.get(idx) else {
             return;
         };
-        let project_id = project.id;
-        let tab_id = tab.id;
+        let (project_id, tab_id) = (project.id, tab.id);
+        self.leave_settings(window, cx);
         let _ = self.workspace.select_tab(project_id, tab_id);
         self.reconcile_agent_composer_target();
         self.evict_hidden_tab_images(Some(window), cx);
@@ -6108,15 +6088,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.palette.close();
+        self.leave_settings_for(&cmd, window, cx);
         match cmd {
-            PaletteCommand::QuickTerminal => self.action_quick_terminal(cx),
+            PaletteCommand::QuickTerminal => self.action_quick_terminal(window, cx),
             PaletteCommand::SelectAll
             | PaletteCommand::ClearTerminal
             | PaletteCommand::NextTab
             | PaletteCommand::PreviousTab
             | PaletteCommand::LastTab => self.action_palette_text_or_tab(cmd, window, cx),
-            PaletteCommand::NewTab => self.action_new_tab(cx),
-            PaletteCommand::NewWorkspace => self.action_new_workspace(cx),
+            PaletteCommand::NewTab => self.action_new_tab(window, cx),
+            PaletteCommand::NewWorkspace => self.action_new_workspace(window, cx),
             PaletteCommand::RenameWorkspace => {
                 if let Some(project_id) = self.workspace.active_project_id() {
                     self.set_sidebar_open(true);
@@ -6184,8 +6165,8 @@ impl WorkspaceView {
                 }
             }
             PaletteCommand::CycleWorkspaceColor => self.action_cycle_workspace_color(),
-            PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, cx),
-            PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, cx),
+            PaletteCommand::SplitRight => self.action_split(SplitAxis::Horizontal, window, cx),
+            PaletteCommand::SplitDown => self.action_split(SplitAxis::Vertical, window, cx),
             PaletteCommand::TogglePaneZoom => self.action_toggle_active_pane_zoom(window, cx),
             PaletteCommand::ClosePane => self.action_close_active_pane(window, cx),
             PaletteCommand::FocusLeft => {
@@ -6225,7 +6206,7 @@ impl WorkspaceView {
                 return;
             }
             PaletteCommand::SettingsAndTools => {
-                self.open_settings(SettingsSection::General, window, cx);
+                self.open_settings(window, cx);
                 cx.notify();
                 return;
             }
@@ -6241,7 +6222,7 @@ impl WorkspaceView {
                 }
             }
             PaletteCommand::About => {
-                self.open_settings(SettingsSection::About, window, cx);
+                self.show_about(window, cx);
             }
             PaletteCommand::RestartDaemon => {
                 self.open_daemon_restart(window, cx);
@@ -6722,33 +6703,15 @@ impl WorkspaceView {
             }
         }
 
-        // 5. Settings & Tools sheet captures Escape and toggle shortcut cleanly.
-        if self.control_plane.settings_open {
-            if key == "escape"
-                || (is_chrome_primary_modifier(mods) && is_settings_shortcut_key(key))
-            {
-                self.close_settings(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if is_hook_inspector_shortcut(mods, key) {
-                self.open_hook_inspector(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if let Some(command) = font_zoom_command(mods, key) {
-                self.run_font_command(command, cx);
-                cx.notify();
-            } else if self.handle_attention_key(key, mods, cx)
-                || self.handle_terminal_font_key(key, mods, cx)
-            {
-                cx.notify();
-            }
+        // 5. Settings takes the keys, and gives back the shortcuts that lead elsewhere.
+        if self.control_plane.settings_shown
+            && !self.monitor_modal_open
+            && self.handle_settings_key(ks, window, cx)
+        {
             if !ks.is_modifier_key() {
                 cx.stop_propagation();
             }
+            cx.notify();
             return;
         }
 
@@ -6822,7 +6785,7 @@ impl WorkspaceView {
             match key.to_ascii_lowercase().as_str() {
                 "d" => {
                     if !in_agent_view {
-                        self.action_split(SplitAxis::Vertical, cx);
+                        self.action_split(SplitAxis::Vertical, window, cx);
                         self.sync_focus(window, cx);
                         cx.notify();
                     }
@@ -6830,7 +6793,7 @@ impl WorkspaceView {
                     return;
                 }
                 "n" => {
-                    self.action_new_workspace(cx);
+                    self.action_new_workspace(window, cx);
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -6915,7 +6878,7 @@ impl WorkspaceView {
             }
             match key.to_ascii_lowercase().as_str() {
                 "n" => {
-                    self.action_quick_terminal(cx);
+                    self.action_quick_terminal(window, cx);
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -6962,7 +6925,7 @@ impl WorkspaceView {
                     return;
                 }
                 "t" => {
-                    self.action_new_tab(cx);
+                    self.action_new_tab(window, cx);
                     self.sync_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -6978,7 +6941,7 @@ impl WorkspaceView {
                 }
                 "d" => {
                     if !in_agent_view {
-                        self.action_split(SplitAxis::Horizontal, cx);
+                        self.action_split(SplitAxis::Horizontal, window, cx);
                         self.sync_focus(window, cx);
                         cx.notify();
                     }
@@ -7390,6 +7353,12 @@ impl WorkspaceView {
             }
             None => (None, None),
         };
+        // The breadcrumb names what is on screen.
+        let (active_workspace, active_tab) = if self.control_plane.settings_shown {
+            (None, Some(SharedString::from("Settings")))
+        } else {
+            (active_workspace, active_tab)
+        };
         TitlebarState {
             sidebar_open: self.sidebar_open,
             waiting: self.any_pane_waiting(),
@@ -7401,7 +7370,7 @@ impl WorkspaceView {
             pending_asks_count: self.control_plane.actionable_ask_count(),
             highest_ask_priority: self.control_plane.highest_priority(),
             asks_hub_open: self.control_plane.asks_hub.open,
-            settings_open: self.control_plane.settings_open,
+            settings_shown: self.control_plane.settings_shown,
             update: self.update.updates.notice(),
         }
     }
@@ -7737,84 +7706,14 @@ impl WorkspaceView {
         }
     }
 
-    fn build_settings_sheet_model(&self, cx: &App) -> SettingsSheetModel {
-        let hook_events = self
-            .control_plane
-            .hook_events
-            .iter()
-            .take(usize::try_from(DEFAULT_HOOK_EVENTS_LIMIT).unwrap_or(usize::MAX))
-            .map(|entry| {
-                let ev = &entry.event;
-                let agent = self.sanitize(&ev.agent_kind);
-                let agent_kind = if agent.trim().is_empty() {
-                    SharedString::from("agent")
-                } else {
-                    SharedString::from(agent)
-                };
-                let name = self.sanitize(&ev.hook_name);
-                let hook_name = if name.trim().is_empty() {
-                    SharedString::from("hook")
-                } else {
-                    SharedString::from(name)
-                };
-                let mut detail = self.sanitize(&ev.detail);
-                if entry.detail_kind == HookDetailKind::Description && !detail.is_empty() {
-                    detail.insert_str(0, "Agent's description: ");
-                }
-                let detail = SharedString::from(detail);
-                let outcome = ev
-                    .outcome
-                    .as_deref()
-                    .map(|raw| self.sanitize(raw))
-                    .filter(|s| !s.trim().is_empty())
-                    .map(SharedString::from);
-
-                SettingsHookEventItem {
-                    hook_event_id: ev.hook_event_id,
-                    agent_kind,
-                    hook_name,
-                    detail,
-                    outcome,
-                    exit_code: ev.exit_code,
-                    duration_ms: ev.duration_ms,
-                    created_at_ms: ev.created_at_ms,
-                }
-            })
-            .collect();
-
-        SettingsSheetModel {
-            open_generation: self.settings_generation,
-            animate_enter: self.settings_animate_enter,
-            active_section: self.control_plane.settings_section,
-            daemon_state: self.daemon_state.clone(),
-            daemon_embedded: self.daemon_embedded,
-            daemon_build: self.daemon_build.clone(),
-            details_copied: self.copied_command == Some(about::DETAILS_COPIED),
-            terminal_font: self.terminal_font.model(cx),
-            new_terminals: self.new_terminals.model(self.terminal_font.focus),
-            attention: self.notifications.model(&self.reduced_motion),
-            daemon_rows: self.daemon_rows_model(),
-            surface_mode: self.control_plane.surface_mode,
-            pending_asks_count: self.control_plane.actionable_ask_count(),
-            hook_cmd_copied: self.copied_command == Some(TERMOTH_HOOK_SETUP_COMMAND),
-            forget_age: self.forget_age.age,
-            check_updates: self.update_checks_enabled(),
-            update_line: self
-                .update
-                .updates
-                .status_line(self.update_checks_enabled())
-                .into(),
-            update_found: self.update.updates.notice().is_some(),
-            update_checking: self.update.updates.is_checking(),
-            update_problem: self.update.switch.problem(),
-            scroll: self.settings_scroll.clone(),
-            hook_events,
-        }
-    }
-
     fn build_sidebar_items(&self) -> Vec<SidebarProjectItem> {
         let now = Instant::now();
-        let active_project_id = self.workspace.active_project_id();
+        // Settings is the selected entry while on screen.
+        let shows_terminals = !self.control_plane.settings_shown;
+        let active_project_id = self
+            .workspace
+            .active_project_id()
+            .filter(|_| shows_terminals);
         self.workspace
             .projects()
             .iter()
@@ -7848,11 +7747,13 @@ impl WorkspaceView {
                         let badge = self.tab_badge(tab);
                         let (subline_branch, subline_detail) =
                             self.build_tab_subline(tab, project, &title, badge);
-                        let shortcut_hint = if is_active_project {
-                            tab_shortcut_hint(tab_idx.saturating_add(1))
-                        } else {
-                            None
-                        };
+                        // The numbers work from Settings too.
+                        let shortcut_hint =
+                            if self.workspace.active_project_id() == Some(project.id) {
+                                tab_shortcut_hint(tab_idx.saturating_add(1))
+                            } else {
+                                None
+                            };
 
                         SidebarTabItem {
                             id: tab.id,
@@ -7862,7 +7763,7 @@ impl WorkspaceView {
                             badge,
                             pinned: tab.pinned,
                             shortcut_hint,
-                            active: tab.id == project.active_tab,
+                            active: shows_terminals && tab.id == project.active_tab,
                             hovered: self.hovered_sidebar_tab == Some(tab.id),
                             cursor_state: tab.cursor_state,
                             waiting: self.sidebar_waiting(tab),
@@ -7923,16 +7824,26 @@ impl WorkspaceView {
             termoth_rss_bytes: snap.total_termoth_rss_bytes(),
         });
 
+        // Settings says nothing about a terminal it covers.
+        let on_screen = !self.control_plane.settings_shown;
+        let cwd_display = if on_screen {
+            cwd_display
+        } else {
+            SharedString::default()
+        };
+        let git = git.filter(|_| on_screen);
+        let pane_status = pane_status.filter(|_| on_screen);
+
         FooterModel {
             daemon_state: self.daemon_state.clone(),
             cwd_display,
             git,
-            cols,
-            rows,
+            size: on_screen.then_some((cols, rows)),
             pane_status,
             waiting_label: self
                 .workspace
                 .active_pane()
+                .filter(|_| on_screen)
                 .and_then(|pane_id| self.pane_waiting(pane_id))
                 .map(crate::attention::Waiting::label),
             telemetry,
@@ -8110,7 +8021,7 @@ impl WorkspaceView {
                 Rc::new(move |project_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_new_tab_in_project(project_id, cx);
+                        this.action_new_tab_in_project(project_id, window, cx);
                         cx.notify();
                     });
                 })
@@ -8161,7 +8072,7 @@ impl WorkspaceView {
                         this.dismiss_context_menu(window, cx);
                         let _ = this.workspace.select_tab(project_id, tab_id);
                         this.reconcile_agent_composer_target();
-                        this.action_split(SplitAxis::Horizontal, cx);
+                        this.action_split(SplitAxis::Horizontal, window, cx);
                         cx.notify();
                     });
                 })
@@ -8173,7 +8084,7 @@ impl WorkspaceView {
                         this.dismiss_context_menu(window, cx);
                         let _ = this.workspace.select_tab(project_id, tab_id);
                         this.reconcile_agent_composer_target();
-                        this.action_split(SplitAxis::Vertical, cx);
+                        this.action_split(SplitAxis::Vertical, window, cx);
                         cx.notify();
                     });
                 })
@@ -8202,7 +8113,7 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_split_pane(pane_id, SplitAxis::Horizontal, cx);
+                        this.action_split_pane(pane_id, SplitAxis::Horizontal, window, cx);
                         cx.notify();
                     });
                 })
@@ -8212,7 +8123,7 @@ impl WorkspaceView {
                 Rc::new(move |pane_id, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_context_menu(window, cx);
-                        this.action_split_pane(pane_id, SplitAxis::Vertical, cx);
+                        this.action_split_pane(pane_id, SplitAxis::Vertical, window, cx);
                         cx.notify();
                     });
                 })
@@ -8245,6 +8156,7 @@ impl WorkspaceView {
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_context_menu(window, cx);
+                            this.leave_settings(window, cx);
                             this.resume_or_go(pane_id, window, cx);
                         });
                     })
@@ -8254,6 +8166,7 @@ impl WorkspaceView {
                     Rc::new(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_context_menu(window, cx);
+                            this.leave_settings(window, cx);
                             this.resume_all(cx);
                         });
                     })
@@ -8384,9 +8297,9 @@ impl WorkspaceView {
                             .text_color(theme.colors.papel)
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let _ = new_tab_view.update(cx, |this, cx| {
-                                    this.action_new_tab(cx);
+                                    this.action_new_tab(window, cx);
                                     cx.notify();
                                 });
                             })
@@ -8785,8 +8698,10 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        if !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
-                            this.action_split(SplitAxis::Horizontal, cx);
+                        if !this.control_plane.settings_shown
+                            && !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView)
+                        {
+                            this.action_split(SplitAxis::Horizontal, window, cx);
                         }
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -8799,8 +8714,10 @@ impl Render for WorkspaceView {
                     let _ = view.update(cx, |this, cx| {
                         this.dismiss_inline_rename_if_active(window, cx);
                         this.blur_agent_composer();
-                        if !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
-                            this.action_split(SplitAxis::Vertical, cx);
+                        if !this.control_plane.settings_shown
+                            && !matches!(this.control_plane.surface_mode, SurfaceMode::AgentView)
+                        {
+                            this.action_split(SplitAxis::Vertical, window, cx);
                         }
                         this.sync_focus(window, cx);
                         cx.notify();
@@ -8845,7 +8762,9 @@ impl Render for WorkspaceView {
 
         // Sidebar wiring (always mounted inside an interruptible critically damped spring drawer).
         let sidebar_element = {
-            if self.has_overlay() {
+            // Settings leaves the sidebar uncovered; anything else open does not.
+            let open = self.overlays().into_iter().filter(|&open| open).count();
+            if open > usize::from(self.control_plane.settings_shown) {
                 self.forget_sidebar_clicks();
             }
             // Drags snap the accordions so drop-target geometry never moves under the pointer.
@@ -8980,6 +8899,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
+                            this.leave_settings(window, cx);
                             if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
                                 this.leave_agent_view_surface();
                             }
@@ -9120,6 +9040,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
+                            this.leave_settings(window, cx);
                             if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
                                 this.leave_agent_view_surface();
                             }
@@ -9190,7 +9111,7 @@ impl Render for WorkspaceView {
                                 return;
                             }
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_new_tab_in_project(project_id, cx);
+                            this.action_new_tab_in_project(project_id, window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -9233,7 +9154,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_new_workspace(cx);
+                            this.action_new_workspace(window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -9244,7 +9165,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_quick_terminal(cx);
+                            this.action_quick_terminal(window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -9263,9 +9184,11 @@ impl Render for WorkspaceView {
                 &sidebar_actions,
             )
         };
+        let sidebar_element = self.with_settings_entry(&theme, sidebar_element, cx);
 
         // Gone, or on screen: nothing left to point at.
-        let on_screen = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+        let on_screen = (matches!(self.control_plane.surface_mode, SurfaceMode::Terminal)
+            && !self.control_plane.settings_shown)
             .then(|| self.workspace.active_pane())
             .flatten();
         let workspace = &self.workspace;
@@ -9339,7 +9262,14 @@ impl Render for WorkspaceView {
         let find_actions = find::find_bar_actions(&view);
 
         // Active surface: 120Hz `Entity<TerminalCanvas>` split-tree or Page 2 Agent View.
-        let canvas_element = if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
+        let canvas_element = if self.control_plane.settings_shown {
+            let sidebar = if self.sidebar_open {
+                f32::from(theme.geometry.sidebar_width)
+            } else {
+                0.0
+            };
+            self.settings_element(&theme, (window_width - sidebar).max(0.0), cx)
+        } else if matches!(self.control_plane.surface_mode, SurfaceMode::AgentView) {
             let sidebar_occupied = if self.sidebar_open {
                 f32::from(theme.geometry.sidebar_width)
             } else {
@@ -9463,7 +9393,7 @@ impl Render for WorkspaceView {
                     Rc::new(move |pane_id, axis, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            this.action_split_pane(pane_id, axis, cx);
+                            this.action_split_pane(pane_id, axis, window, cx);
                             this.sync_focus(window, cx);
                             cx.notify();
                         });
@@ -9939,17 +9869,9 @@ impl Render for WorkspaceView {
                     Rc::new(move |pane_id, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.dismiss_inline_rename_if_active(window, cx);
-                            let prev_pane = this.workspace.active_pane();
-                            this.swallow_repeat_clicks = true;
                             this.monitor_modal_open = false;
-                            if matches!(this.control_plane.surface_mode, SurfaceMode::AgentView) {
-                                this.leave_agent_view_surface();
-                            }
-                            let _ = this.workspace.select_pane(pane_id);
-                            this.evict_hidden_tab_images(Some(window), cx);
-                            this.resync_visible_kitty_images(cx);
-                            this.sync_find_after_pane_switch(prev_pane, cx);
                             this.sync_focus(window, cx);
+                            this.jump_to_pane(pane_id, JumpTrigger::Pointer, window, cx);
                             cx.notify();
                         });
                     })
@@ -10111,168 +10033,6 @@ impl Render for WorkspaceView {
             self.see_mthop_rows(window);
         }
         self.wake_for_mthop_notice(cx);
-
-        // Opaque `Cmd+,` / `Ctrl+Shift+,` Settings & Tools sheet (zero backdrop blur).
-        if self.control_plane.settings_open {
-            let settings_model = self.build_settings_sheet_model(cx);
-            let settings_actions = SettingsSheetActions {
-                on_dismiss: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.close_settings(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_select_section: {
-                    let view = view.clone();
-                    Rc::new(move |section, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.select_settings_section(section, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_attention: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_attention_command(command, cx);
-                        });
-                    })
-                },
-                on_daemon_settings_command: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_daemon_settings_command(command, cx);
-                        });
-                    })
-                },
-                on_new_terminal_command: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_new_terminal_command(command, cx);
-                        });
-                    })
-                },
-                on_font_command: {
-                    let view = view.clone();
-                    Rc::new(move |command, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.run_font_command(command, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_select_forget_age: {
-                    let view = view.clone();
-                    Rc::new(move |age, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.choose_forget_age(age);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_asks_hub: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.open_asks_hub(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_toggle_surface_mode: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.close_settings(window, cx);
-                            this.toggle_surface_mode(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_monitor: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.toggle_monitor_modal(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_copy_hook_command: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.copy_command(TERMOTH_HOOK_SETUP_COMMAND, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_refresh_hooks: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.daemon
-                                .list_hook_events(Some(DEFAULT_HOOK_EVENTS_LIMIT));
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_inspector: {
-                    let view = view.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.open_hook_inspector(window, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_copy_details: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            let daemon = about::daemon_report(
-                                &this.daemon_state,
-                                this.daemon_embedded,
-                                &this.daemon_build,
-                            );
-                            this.copy_text(about::copy_details(&daemon), about::DETAILS_COPIED, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_open_link: Rc::new(|url, _, cx| cx.open_url(url)),
-                on_toggle_update_checks: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.toggle_update_checks(cx);
-                            cx.notify();
-                        });
-                    })
-                },
-                on_check_updates: {
-                    let view = view.clone();
-                    Rc::new(move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.check_for_updates(true, cx);
-                            cx.notify();
-                        });
-                    })
-                },
-            };
-            root = root.child(render_settings_sheet(
-                &theme,
-                &settings_model,
-                viewport_size,
-                &settings_actions,
-            ));
-        }
 
         if self.control_plane.inspector_open {
             let model = HookInspectorModel {

@@ -220,7 +220,7 @@ pub struct TitlebarState {
     pub pending_asks_count: usize,
     pub highest_ask_priority: Option<PendingAskPriority>,
     pub asks_hub_open: bool,
-    pub settings_open: bool,
+    pub settings_shown: bool,
     /// A newer Termoth to tell about.
     pub update: Option<Notice>,
 }
@@ -238,7 +238,7 @@ impl std::fmt::Debug for TitlebarState {
             .field("pending_asks_count", &self.pending_asks_count)
             .field("highest_ask_priority", &self.highest_ask_priority)
             .field("asks_hub_open", &self.asks_hub_open)
-            .field("settings_open", &self.settings_open)
+            .field("settings_shown", &self.settings_shown)
             .field("update", &self.update)
             .finish()
     }
@@ -285,7 +285,7 @@ fn render_sidebar_icon(stroke: Hsla, active_fill: Option<Hsla>) -> Div {
 
 /// Renders the calm, minimalist `40px` Window Command Header (sidebar toggle + Surface Mode
 /// Switcher + discreet hidden-sidebar breadcrumb, centered recessed Command/Search trigger pill,
-/// minimalist right tool dock with Pending Asks pill, split controls, and Settings & Tools,
+/// minimalist right tool dock with Pending Asks pill, split controls, and Settings,
 /// full empty-surface window drag, and native macOS fullscreen gutter collapse).
 ///
 /// Session tabs live exclusively in the collapsible Sidebar so the top header stays uncluttered
@@ -371,7 +371,8 @@ pub fn render_titlebar(
                         glyph: &'static str,
                         glyph_size: f32,
                         label: &'static str| {
-        let active = state.surface_mode == target;
+        // Settings covers the surface, so neither is the one on screen.
+        let active = state.surface_mode == target && !state.settings_shown;
         let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
         let on_set_mode = Rc::clone(&actions.on_set_surface_mode);
 
@@ -426,7 +427,12 @@ pub fn render_titlebar(
         };
 
         if active {
-            seg.bg(theme.colors.grafite).text_color(theme.colors.papel)
+            let (bg, fg) = (theme.colors.grafite, theme.colors.papel);
+            // GPUI lays text out with the hover flag last heard, and hears it only while there
+            // is a hover style: without one a segment comes back lit.
+            seg.bg(bg)
+                .text_color(fg)
+                .hover(move |s| s.bg(bg).text_color(fg))
         } else {
             seg.text_color(theme.colors.apagado)
                 .hover(move |s| s.bg(seg_hover_bg).text_color(seg_hover_fg))
@@ -626,7 +632,7 @@ pub fn render_titlebar(
             .flex_shrink_0();
     }
 
-    // Right zone: Pending Asks trigger (`⌘J`) + Split Right/Down + Settings & Tools (`⌘,`).
+    // Right zone: Pending Asks trigger (`⌘J`) + Split Right/Down + Settings (`⌘,`).
     let on_toggle_asks = Rc::clone(&actions.on_toggle_asks_hub);
     let on_dismiss_asks = Rc::clone(&actions.on_dismiss_rename);
     let on_split_right = Rc::clone(&actions.on_split_right);
@@ -637,52 +643,59 @@ pub fn render_titlebar(
     let tool_hover_fg = theme.colors.papel;
     let tool_fg = theme.colors.papel.alpha(0.62);
 
-    let tool_btn = |id: &'static str, glyph: &'static str, active: bool, handler: UiAction| {
-        let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
-        let mut btn = div()
-            .id(id)
-            .w(px(26.0))
-            .h(px(26.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .font(mono_font(FontWeight::MEDIUM))
-            .text_size(px(13.5))
-            .line_height(px(14.0))
-            .cursor_pointer()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_dismiss(window, cx);
-            })
-            .on_click(move |_, window, cx| {
+    // `None` is a dimmed button that does nothing.
+    let tool_btn =
+        |id: &'static str, glyph: &'static str, active: bool, handler: Option<UiAction>| {
+            let on_dismiss = Rc::clone(&actions.on_dismiss_rename);
+            let mut btn = div()
+                .id(id)
+                .w(px(26.0))
+                .h(px(26.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .font(mono_font(FontWeight::MEDIUM))
+                .text_size(px(13.5))
+                .line_height(px(14.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(window, cx);
+                })
+                .child(glyph);
+            let Some(handler) = handler else {
+                return btn.text_color(theme.colors.papel.alpha(0.24));
+            };
+            btn = btn.cursor_pointer().on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 handler(window, cx);
-            })
-            .child(glyph);
+            });
 
-        if active {
-            btn = btn
-                .bg(theme.colors.grafite)
-                .border_1()
-                .border_color(overlay_hairline(theme))
-                .text_color(theme.colors.papel);
-        } else {
-            btn = btn
-                .text_color(tool_fg)
-                .hover(move |s| s.bg(tool_hover_bg).text_color(tool_hover_fg));
-        }
-        btn
-    };
+            if active {
+                // A hover style that changes nothing, as on the surface switcher.
+                let (bg, fg) = (theme.colors.grafite, theme.colors.papel);
+                btn = btn
+                    .bg(bg)
+                    .border_1()
+                    .border_color(overlay_hairline(theme))
+                    .text_color(fg)
+                    .hover(move |s| s.bg(bg).text_color(fg));
+            } else {
+                btn = btn
+                    .text_color(tool_fg)
+                    .hover(move |s| s.bg(tool_hover_bg).text_color(tool_hover_fg));
+            }
+            btn
+        };
 
     let asks_trigger = if state.pending_asks_count == 0 {
         tool_btn(
             "titlebar-pending-asks",
             "\u{f0f3}",
             state.asks_hub_open,
-            on_toggle_asks,
+            Some(on_toggle_asks),
         )
     } else {
         let (pill_bg, pill_hover_bg, pill_border, dot_color, count_color) =
@@ -818,7 +831,7 @@ pub fn render_titlebar(
             "titlebar-split-right",
             "\u{eb56}",
             false,
-            on_split_right,
+            (!state.settings_shown).then_some(on_split_right),
         ));
 
     if layout.show_split_down {
@@ -826,15 +839,15 @@ pub fn render_titlebar(
             "titlebar-split-down",
             "\u{eb57}",
             false,
-            on_split_down,
+            (!state.settings_shown).then_some(on_split_down),
         ));
     }
 
     right_zone = right_zone.child(tool_btn(
         "titlebar-settings",
         "\u{f013}",
-        state.settings_open,
-        on_toggle_settings,
+        state.settings_shown,
+        Some(on_toggle_settings),
     ));
 
     #[cfg(not(target_os = "macos"))]
@@ -963,7 +976,7 @@ mod tests {
             pending_asks_count: 2,
             highest_ask_priority: Some(PendingAskPriority::P1Approval),
             asks_hub_open: false,
-            settings_open: false,
+            settings_shown: false,
             update: None,
         };
 
