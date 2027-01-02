@@ -336,8 +336,7 @@ pub fn name_of_executable(path: &std::path::Path) -> Option<String> {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_name(pid: u32) -> Option<String> {
-    let (program, comm) = program_and_comm(pid);
-    termoth_protocol::linux_process_name(program, comm)
+    termoth_protocol::linux_process_name(program_of(pid), comm_of(pid))
 }
 
 /// What a person is told runs in `pid`: its `comm`, which holds a script's own name, unless that
@@ -345,43 +344,52 @@ pub fn process_name(pid: u32) -> Option<String> {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_label(pid: u32) -> Option<String> {
-    let (program, comm) = program_and_comm(pid);
-    label_of(program, comm)
+    process_label_for(pid, comm_of(pid))
+}
+
+/// [`process_label`] for a `comm` already read. The program is looked up only when it is needed.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn process_label_for(pid: u32, comm: Option<String>) -> Option<String> {
+    label_of(comm, || program_of(pid))
 }
 
 #[cfg(target_os = "linux")]
-fn label_of(program: Option<String>, comm: Option<String>) -> Option<String> {
+fn label_of(comm: Option<String>, program: impl FnOnce() -> Option<String>) -> Option<String> {
     match comm {
         Some(comm) if comm == "MainThread" => {
-            match termoth_protocol::linux_process_name(program, Some(comm.clone())) {
+            match termoth_protocol::linux_process_name(program(), Some(comm.clone())) {
                 // A shell would read as one that only waits.
                 Some(name) if !termoth_protocol::is_shell_or_wrapper(&name) => Some(name),
                 _ => Some(comm),
             }
         }
         Some(comm) if !comm.is_empty() => Some(comm),
-        _ => termoth_protocol::linux_process_name(program, None),
+        _ => termoth_protocol::linux_process_name(program(), None),
     }
 }
 
-/// The file name of the program `pid` runs and its `comm`.
+/// The file name of the program `pid` runs.
 #[cfg(target_os = "linux")]
-fn program_and_comm(pid: u32) -> (Option<String>, Option<String>) {
-    let program = std::fs::read_link(format!("/proc/{pid}/exe"))
+fn program_of(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
         .and_then(|path| name_of_executable(&path))
         // The link says so once the file was replaced, as by an upgrade.
         .map(|name| {
             name.strip_suffix(" (deleted)")
                 .map_or(name.clone(), str::to_owned)
-        });
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn comm_of(pid: u32) -> Option<String> {
     // The kernel may cut a name in the middle of a character.
-    let comm = std::fs::read(format!("/proc/{pid}/comm")).ok().map(|name| {
+    std::fs::read(format!("/proc/{pid}/comm")).ok().map(|name| {
         String::from_utf8_lossy(&name)
             .trim_end_matches('\n')
             .to_owned()
-    });
-    (program, comm)
+    })
 }
 
 /// A reader of the parent and start time of one process at a time, from `/proc/<pid>/stat`, for
@@ -1643,7 +1651,7 @@ mod label_tests {
             ("bash", "bash", "bash"),
             ("bash", "MainThread", "MainThread"),
         ] {
-            let told = label_of(Some(program.to_owned()), Some(comm.to_owned()));
+            let told = label_of(Some(comm.to_owned()), || Some(program.to_owned()));
             assert_eq!(told.as_deref(), Some(label), "{program} {comm}");
         }
     }

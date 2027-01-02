@@ -121,24 +121,16 @@ mod macos {
 
 #[cfg(not(target_os = "macos"))]
 mod other {
-    #[cfg(target_os = "linux")]
-    use std::collections::HashMap;
-
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, ThreadKind};
 
     use crate::ProcessRecord;
 
     /// `sysinfo` holds the processes itself, and reads arguments and environment only when asked.
-    #[derive(Default)]
-    pub(crate) struct ProcessTable {
-        /// Each process's start time and first name, read once and kept through `exec`.
-        #[cfg(target_os = "linux")]
-        first_names: HashMap<u32, (u64, String)>,
-    }
+    pub(crate) struct ProcessTable;
 
     impl ProcessTable {
         pub(crate) fn new() -> Self {
-            Self::default()
+            Self
         }
 
         pub(crate) fn records(&mut self, system: &mut System) -> Vec<ProcessRecord> {
@@ -146,58 +138,33 @@ mod other {
                 ProcessesToUpdate::All,
                 ProcessRefreshKind::new().with_cpu().with_memory(),
             );
-            let records: Vec<ProcessRecord> = system
+            system
                 .processes()
                 .iter()
                 // Linux lists each thread as a child of its process, with the memory of the whole
                 // process and CPU time that the process total already has.
                 .filter(|(_, process)| process.thread_kind() != Some(ThreadKind::Userland))
-                .map(|(pid, process)| ProcessRecord {
-                    pid: pid.as_u32(),
-                    parent_pid: process.parent().map(Pid::as_u32),
-                    name: process.name().to_string_lossy().into_owned(),
-                    start_time: process.start_time(),
-                    cpu_percent: process.cpu_usage(),
-                    rss_bytes: process.memory(),
+                .map(|(pid, process)| {
+                    let pid = pid.as_u32();
+                    let name = process.name().to_string_lossy().into_owned();
+                    // `sysinfo` gives the `comm`.
+                    #[cfg(target_os = "linux")]
+                    let name =
+                        termoth_pty::process_label_for(pid, Some(name.clone())).unwrap_or(name);
+                    ProcessRecord {
+                        pid,
+                        parent_pid: process.parent().map(Pid::as_u32),
+                        name,
+                        start_time: process.start_time(),
+                        cpu_percent: process.cpu_usage(),
+                        rss_bytes: process.memory(),
+                    }
                 })
-                .collect();
-            self.name_by_program(records)
+                .collect()
         }
 
-        /// `sysinfo` names a process by its `comm`, which a thread may set (`MainThread` in
-        /// Node 24), so each is named as `termoth_pty::process_name` does.
-        #[cfg(target_os = "linux")]
-        fn name_by_program(&mut self, mut records: Vec<ProcessRecord>) -> Vec<ProcessRecord> {
-            let mut seen = HashMap::with_capacity(records.len());
-            for record in &mut records {
-                let (start_time, name) = self
-                    .first_names
-                    .remove(&record.pid)
-                    .filter(|(start_time, _)| *start_time == record.start_time)
-                    .unwrap_or_else(|| {
-                        let name = termoth_pty::process_name(record.pid);
-                        (
-                            record.start_time,
-                            name.unwrap_or_else(|| record.name.clone()),
-                        )
-                    });
-                // A script that leads to another place (`distrobox`) says so only in `comm`.
-                if !termoth_protocol::shows_another_place(&record.name) {
-                    record.name.clone_from(&name);
-                }
-                seen.insert(record.pid, (start_time, name));
-            }
-            self.first_names = seen;
-            records
-        }
-
-        /// The other systems name a process by its program already.
-        #[cfg(not(target_os = "linux"))]
-        fn name_by_program(&mut self, records: Vec<ProcessRecord>) -> Vec<ProcessRecord> {
-            records
-        }
-
-        /// The name of `pid` now: the first one is kept through `exec`.
+        /// The name of `pid` now. `sysinfo` sets a name when it first sees a pid and keeps it
+        /// through `exec`.
         #[cfg(target_os = "linux")]
         pub(crate) fn current_name(&self, _system: &System, pid: u32) -> Option<String> {
             termoth_pty::process_label(pid)
