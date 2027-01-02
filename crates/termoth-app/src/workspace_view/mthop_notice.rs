@@ -90,10 +90,16 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// The card is in one window: the one in front, or the last one that was.
+    fn has_mthop_card(&self, cx: &App) -> bool {
+        self.app.model.read(cx).windows().last_active() == Some(self.win.key)
+    }
+
     /// Ends the time in view when the window is behind or off screen, which may draw nothing
     /// to say so.
     pub(super) fn unsee_mthop_notice(&mut self, window: &Window, cx: &mut App) {
-        if !in_front(window) {
+        // Another window's frame is not this one's to end.
+        if !in_front(window) && self.has_mthop_card(cx) {
             self.count_mthop_view(window, cx);
             self.win.mthop_notice.wake = None;
         }
@@ -119,8 +125,11 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.count_mthop_view(window, cx);
-        if self.shared.read(cx).mthop_questions.is_empty() {
+        let here = self.has_mthop_card(cx);
+        if here {
+            self.count_mthop_view(window, cx);
+        }
+        if !here || self.shared.read(cx).mthop_questions.is_empty() {
             self.win.mthop_notice.corner = None;
             self.win.mthop_notice.painted = None;
             return;
@@ -210,7 +219,10 @@ impl WorkspaceView {
     /// After all that reports what it built: one frame at the time due, so that nothing is
     /// drawn in between.
     pub(super) fn wake_for_mthop_notice(&mut self, cx: &mut Context<Self>) {
-        let due = self.shared.read(cx).mthop_questions.due();
+        let due = self
+            .has_mthop_card(cx)
+            .then(|| self.shared.read(cx).mthop_questions.due())
+            .flatten();
         if self.win.mthop_notice.wake.as_ref().map(|(at, _)| *at) == due {
             return;
         }
@@ -346,7 +358,7 @@ impl WorkspaceView {
         named.next().is_none().then_some(index)
     }
 
-    /// The pane of this window that the session asked runs in.
+    /// The pane that the session asked runs in, in whichever window it is.
     fn asked_pane(&self, ask: &PendingAskSummary, cx: &App) -> Option<PaneId> {
         let index = self.asked_peer(ask, cx)?;
         match self
@@ -357,7 +369,9 @@ impl WorkspaceView {
             .get(index)?
             .location
         {
-            MthopPeerLocation::InPane(pane_id) if self.tree(cx).contains_pane(pane_id) => {
+            MthopPeerLocation::InPane(pane_id)
+                if self.app.model.read(cx).windows().holder(pane_id).is_some() =>
+            {
                 Some(pane_id)
             }
             _ => None,
@@ -414,7 +428,9 @@ impl WorkspaceView {
         self.dismiss_inline_rename_if_active(window, cx);
         self.blur_agent_composer();
         if let Some(pane_id) = pane {
-            self.jump_to_waiting(pane_id, JumpTrigger::Pointer, window, cx);
+            if !self.show_where_held(pane_id, cx) {
+                self.jump_to_waiting(pane_id, JumpTrigger::Pointer, window, cx);
+            }
         } else {
             self.open_asks_hub(window, cx);
             self.win
@@ -433,6 +449,9 @@ impl WorkspaceView {
         view: WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if !self.has_mthop_card(cx) {
+            return None;
+        }
         let shared = self.shared.read(cx);
         let shown = shared
             .mthop_questions
