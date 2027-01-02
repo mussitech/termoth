@@ -174,6 +174,8 @@ pub struct AgentViewModel {
     pub inline_approvals: Vec<AsksHubAskItem>,
     pub feedback: Option<AsksHubFeedback>,
     pub timeline: Vec<AgentTimelineItem>,
+    /// Whether the list of `timeline` has arrived.
+    pub timeline_settled: bool,
     pub composer_target_pane: Option<PaneId>,
     pub composer_target_label: Option<SharedString>,
     pub composer_draft: SharedString,

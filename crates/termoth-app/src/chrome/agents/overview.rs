@@ -13,9 +13,15 @@ use termoth_ui::{TermothTheme, icon, icon_svg, ui_font};
 use super::approvals::{gold_dot, waiting};
 use super::widgets::{action_button, button, caption, caption_text, head, page_acts, pressed};
 use super::{AgentSessionItem, AgentViewActions, AgentViewModel, NARROW_PX, TINY_PX, plural_noun};
+use crate::attention::{WaitReason, Waiting};
 use crate::chrome::settings::row::card;
 use crate::chrome::steady_press::steady_press;
 use crate::chrome::{chrome_hairline, format_primary_shortcut, session_badge_with_status, srgb};
+
+const ATTENTION: Waiting = Waiting {
+    reason: WaitReason::Attention,
+    since_ms: None,
+};
 
 /// The word a terminal's row and page say of it, and its colour. A wait for the person wins and
 /// reads as in the sidebar, so that `Stuck` is left for a failure with nothing waiting.
@@ -25,7 +31,7 @@ pub(super) fn status(theme: &TermothTheme, session: &AgentSessionItem) -> (&'sta
     }
     match session.cursor_state {
         CursorState::Working => ("Working", theme.colors.luz),
-        CursorState::NeedsYou => ("Needs you", theme.colors.cursor),
+        CursorState::NeedsYou => (ATTENTION.label(), theme.colors.cursor),
         CursorState::Stuck => ("Stuck", theme.colors.erro),
         CursorState::Idle => ("Idle", theme.colors.apagado),
     }

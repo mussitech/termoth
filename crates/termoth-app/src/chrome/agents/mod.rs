@@ -212,7 +212,6 @@ pub fn render_agent_view(
         .flex()
         .flex_col()
         .gap(px(gap))
-        .children(feedback)
         .children(parts);
     let scroll = div()
         .id("agent-view-stream-scroll")
@@ -247,7 +246,25 @@ pub fn render_agent_view(
                         model.inline_approvals.iter().map(|ask| ask.expanded),
                     )
                     .then(|| scroll_fade(page_scroll, theme.colors.noite, px(0.0))),
-                ),
+                )
+                // Over the foot of the page, so that a decision moves nothing.
+                .children(feedback.map(|band| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(8.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(width))
+                                .rounded(px(6.0))
+                                .bg(theme.colors.noite)
+                                .occlude()
+                                .child(band),
+                        )
+                })),
         )
         // The bar's buttons stand on the same edges as the cards.
         .children(decision_bar.map(|bar| {

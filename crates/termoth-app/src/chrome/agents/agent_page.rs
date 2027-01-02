@@ -9,7 +9,7 @@ use gpui::{
 use termoth_protocol::PaneId;
 use termoth_ui::{TermothTheme, icon, icon_svg, ui_font};
 
-use super::activity::timeline_card;
+use super::activity::{empty_title, events_label, timeline_card};
 use super::approvals::{gold_dot, of_page, waiting};
 use super::overview::{hub_card, status};
 use super::widgets::{button, caption, caption_text, note, note_text, pressed};
@@ -128,9 +128,8 @@ fn identity(
 /// Says that other terminals wait, and goes to their requests.
 fn strip(theme: &TermothTheme, count: usize, actions: &AgentViewActions) -> Div {
     let text = format!(
-        "{count} {} waiting for you in {}",
+        "{count} {} waiting for you elsewhere",
         plural_noun(count, "request is", "requests are"),
-        plural_noun(count, "another terminal", "other terminals"),
     );
     let on_show = Rc::clone(&actions.on_show_page);
     div()
@@ -239,18 +238,15 @@ pub(super) fn agent_page(
         parts.push(strip(theme, elsewhere, actions).into_any_element());
     }
 
-    let events = model.timeline.len();
     parts.push(
         caption(theme)
             .child(caption_text("Activity"))
-            .child(SharedString::from(format!(
-                "{events} {}",
-                plural_noun(events, "event", "events")
-            )))
+            .child(events_label(model))
             .into_any_element(),
     );
-    parts.push(if events == 0 {
-        note(theme, "No activity from this terminal yet")
+    parts.push(if model.timeline.is_empty() {
+        let title = empty_title(model, "No activity from this terminal yet");
+        note(theme, title)
             .child(note_text(
                 theme,
                 "Its hooks, approvals and session events show here.",

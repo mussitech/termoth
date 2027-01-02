@@ -895,9 +895,6 @@ impl WorkspaceView {
         cx: &mut App,
     ) {
         self.blur_agent_composer();
-        if !same_daemon {
-            self.win.agent_drafts.clear();
-        }
         self.win.agent_composer_target =
             carried_draft_target(pinned, same_daemon, live).filter(|target| {
                 !self.win.agent_composer_draft.is_empty()
@@ -921,10 +918,15 @@ impl WorkspaceView {
         }
         let pinned = self.win.agent_composer_target;
         let lives = pinned.is_some_and(|pane| self.tree(cx).contains_pane(pane));
-        match draft_target(pinned, self.resolve_agent_composer_target_pane(cx), lives) {
-            DraftTarget::Discard => self.clear_agent_composer(),
+        let resolved = self.resolve_agent_composer_target_pane(cx);
+        match draft_target(pinned, resolved, lives) {
             DraftTarget::Pinned(None) if pinned.is_some() => self.clear_agent_composer(),
-            DraftTarget::Pinned(_) => {}
+            DraftTarget::Pinned(Some(_)) => {}
+            // The box goes where the person went; each terminal's text waits for it.
+            DraftTarget::Pinned(None) | DraftTarget::MovedAway => {
+                let shown = self.win.control_plane.surface_mode == SurfaceMode::AgentView;
+                self.move_agent_draft(resolved.filter(|_| shown));
+            }
         }
     }
 
@@ -1074,6 +1076,11 @@ impl WorkspaceView {
             self.win.agent_peer_cursor.is_some(),
             !self.win.agent_peer_filter.query.is_empty(),
             self.win.agent_peer_filter_focused,
+            // And a terminal's page, its opened card, the row cursor and the message box.
+            matches!(self.win.agents_page, AgentsPage::Agent(_)),
+            self.win.agent_view_expanded_ask_id.is_some(),
+            self.win.agent_row_cursor.is_some(),
+            self.win.agent_composer_focused,
         ])
     }
 
@@ -2350,13 +2357,6 @@ impl WorkspaceView {
             self.win.agent_composer_focused = false;
             return;
         };
-        if self
-            .win
-            .agent_composer_target
-            .is_some_and(|pinned| pinned != target)
-        {
-            self.clear_agent_composer();
-        }
         // Brings back what was set aside for this terminal.
         self.move_agent_draft(Some(target));
         self.win.agent_peer_filter_focused = false;
@@ -2445,7 +2445,7 @@ impl WorkspaceView {
             expected_target,
             pane_exists,
         ) {
-            self.clear_agent_composer();
+            self.move_agent_draft(None);
             return true;
         }
         let cleaned =
@@ -4489,6 +4489,7 @@ impl WorkspaceView {
                     })
                     .is_ok()
                 {
+                    self.replace_agent_terminal(replacing_pane, pane_id);
                     let close_outcome = self.edit_tree(cx, |tree| tree.close_pane(replacing_pane));
                     self.discard_pane(replacing_pane, window, cx);
                     if let Ok(ClosePaneOutcome::Promoted {
@@ -5378,6 +5379,7 @@ impl WorkspaceView {
             return;
         }
         let awaited = self.awaits_answer();
+        let typing = self.win.agent_composer_focused;
         let open: Vec<bool> = self.open_to_keys().collect();
         self.route_key_down(event, window, cx);
         let closed = open
@@ -5388,6 +5390,11 @@ impl WorkspaceView {
             self.win
                 .enter_repeat_guard
                 .arm_pressed(key, Instant::now(), cx.compositor_name());
+        } else if !typing && self.win.agent_composer_focused {
+            // The key that took the typing to the message box must not also send from it.
+            self.win
+                .enter_repeat_guard
+                .arm_once(key, Instant::now(), cx.compositor_name());
         }
     }
 
@@ -6702,11 +6709,15 @@ impl WorkspaceView {
         // The held timeline is the whole one while the windows filter differently.
         let page_pane = self.agent_page_pane(cx);
         let filter = page_pane.or(self.win.control_plane.timeline_filter_pane);
+        let daemon_connected = matches!(shared.daemon_state, DaemonConnectionState::Connected);
+        let timeline_settled = !daemon_connected || shared.control_plane.timeline_settled();
         let timeline: Vec<AgentTimelineItem> = shared
             .control_plane
             .timeline
             .iter()
             .rev()
+            // Rows left from one terminal's list are not what "All panes" holds.
+            .filter(|_| timeline_settled || filter.is_some())
             .filter(|ev| filter.is_none_or(|pane| ev.pane_id == Some(pane)))
             .map(|ev| {
                 let live_pane_id = ev.pane_id.filter(|pid| self.tree(cx).contains_pane(*pid));
@@ -6748,7 +6759,6 @@ impl WorkspaceView {
             })
             .collect();
 
-        let daemon_connected = matches!(shared.daemon_state, DaemonConnectionState::Connected);
         let composer_target_pane = self.resolve_agent_composer_target_pane(cx);
         let composer_target_label =
             composer_target_pane.map(|pid| SharedString::from(self.pane_display_title(pid, cx)));
@@ -6822,6 +6832,7 @@ impl WorkspaceView {
             inline_approvals,
             feedback: self.build_asks_hub_feedback(cx),
             timeline,
+            timeline_settled,
             composer_target_pane,
             composer_target_label,
             composer_draft,
@@ -9424,13 +9435,13 @@ enum DraftTarget {
     /// `None` is a draft without a terminal, which no pane closing can discard.
     Pinned(Option<PaneId>),
     /// The person moved to another terminal.
-    Discard,
+    MovedAway,
 }
 
 /// `lives` says whether the pinned terminal is still there.
 fn draft_target(pinned: Option<PaneId>, resolved: Option<PaneId>, lives: bool) -> DraftTarget {
     match pinned.filter(|_| lives) {
-        Some(target) if resolved != Some(target) => DraftTarget::Discard,
+        Some(target) if resolved != Some(target) => DraftTarget::MovedAway,
         kept => DraftTarget::Pinned(kept),
     }
 }
@@ -9727,7 +9738,7 @@ mod tests {
     }
 
     #[test]
-    fn a_composer_draft_is_discarded_only_when_the_person_moves_away()
+    fn a_composer_draft_leaves_its_terminal_only_when_the_person_moves_away()
     -> Result<(), Box<dyn std::error::Error>> {
         let (mine, other) = (PaneId(1), PaneId(2));
         let mut tree = WorkspaceTree::new();
@@ -9768,7 +9779,7 @@ mod tests {
             (
                 "the person selects another terminal",
                 draft_target(Some(mine), Some(other), true),
-                DraftTarget::Discard,
+                DraftTarget::MovedAway,
             ),
         ] {
             assert_eq!(got, want, "{case}");

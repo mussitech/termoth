@@ -90,6 +90,13 @@ impl ControlPlaneState {
         self.retarget_timeline();
     }
 
+    /// Whether the rows held are the list now wanted, so that their number and absence are
+    /// known.
+    #[must_use]
+    pub fn timeline_settled(&self) -> bool {
+        self.timeline_listed == Some(self.timeline_pane)
+    }
+
     /// Lists the timeline of one terminal's page, or of the window's filter again. The rows held
     /// stay until the new list is in: the page draws only its terminal's. Returns whether to list.
     #[must_use]

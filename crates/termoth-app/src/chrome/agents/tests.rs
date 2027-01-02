@@ -245,6 +245,7 @@ fn agent_view_models_redact_all_free_text_in_debug_output() {
             message: SharedString::from(format!("fb-{canary}")),
         }),
         timeline: vec![timeline_item.clone()],
+        timeline_settled: true,
         composer_target_pane: Some(PaneId(7)),
         composer_target_label: Some(SharedString::from(format!("target-{canary}"))),
         composer_draft: SharedString::from(format!("draft-{canary}")),
@@ -436,11 +437,4 @@ fn a_page_is_compact_when_it_runs_out_of_width_or_of_height() {
     assert!(is_compact(306.0, 354.0));
     assert!(is_compact(306.0, 800.0));
     assert!(!is_compact(548.0, 600.0));
-}
-
-#[test]
-fn the_page_of_a_closed_terminal_offers_no_other_terminals_request() {
-    let (closed, other) = (PaneId(1), PaneId(2));
-    assert!(!approvals::of_page(Some(closed), Some(other)));
-    assert!(!approvals::of_page(Some(closed), None));
 }

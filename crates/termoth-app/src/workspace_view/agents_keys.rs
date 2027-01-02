@@ -29,7 +29,7 @@ impl WorkspaceView {
             self.win.agent_peer_filter_focused = false;
             self.win.agent_peer_cursor = None;
         }
-        if page != AgentsPage::Overview {
+        if page != AgentsPage::Overview || matches!(from, AgentsPage::Agent(_)) {
             self.win.agent_view_expanded_ask_id = None;
         }
         if matches!(page, AgentsPage::Overview | AgentsPage::Agent(_)) {
@@ -104,10 +104,15 @@ impl WorkspaceView {
                             return false;
                         };
                         if !event.is_held {
-                            self.win.enter_repeat_guard.arm(Instant::now());
+                            let now = Instant::now();
                             if to_terminal {
+                                self.win.enter_repeat_guard.arm(now);
                                 self.jump_to_pane(pane, JumpTrigger::Enter, window, cx);
                             } else {
+                                let compositor = cx.compositor_name();
+                                self.win
+                                    .enter_repeat_guard
+                                    .arm_once("enter", now, compositor);
                                 self.show_terminal_page(pane, cx);
                             }
                         }

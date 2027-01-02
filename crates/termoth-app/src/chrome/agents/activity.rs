@@ -110,6 +110,27 @@ fn filter_segments(
     segmented_track(theme, false).child(all).child(focused)
 }
 
+/// The number of events, blank while their list is on its way.
+pub(super) fn events_label(model: &AgentViewModel) -> SharedString {
+    if !model.timeline_settled {
+        return SharedString::default();
+    }
+    let events = model.timeline.len();
+    SharedString::from(format!(
+        "{events} {}",
+        plural_noun(events, "event", "events")
+    ))
+}
+
+/// What an empty list is called: `none` only once it is known to be so.
+pub(super) fn empty_title(model: &AgentViewModel, none: &'static str) -> &'static str {
+    if model.timeline_settled {
+        none
+    } else {
+        "Loading activity"
+    }
+}
+
 /// The page, `width` wide: the events of every pane or of one, newest first.
 pub(super) fn activity(
     theme: &TermothTheme,
@@ -130,16 +151,13 @@ pub(super) fn activity(
         .into_any_element(),
         caption(theme)
             .child(caption_text("Timeline"))
-            .child(SharedString::from(format!(
-                "{} {}",
-                model.timeline.len(),
-                plural_noun(model.timeline.len(), "event", "events")
-            )))
+            .child(events_label(model))
             .into_any_element(),
     ];
 
     if model.timeline.is_empty() {
-        let mut empty = note(theme, "No agent activity recorded yet").child(note_text(
+        let title = empty_title(model, "No agent activity recorded yet");
+        let mut empty = note(theme, title).child(note_text(
             theme,
             "Hook executions, approvals, and session events stream here automatically.",
         ));

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{App, Context};
+use gpui::{App, Context, point, px};
 use termoth_protocol::{PaneId, PendingAskSource, PendingAskSummary};
 
 use super::WorkspaceView;
@@ -45,6 +45,45 @@ impl AgentDrafts {
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
+
+    /// Drops all that is held by a terminal's id alone: the drafts, the terminal's page and the
+    /// row the arrows are on. Another daemon may give the same id to another terminal.
+    pub(super) fn drop_terminals(
+        &mut self,
+        draft: &mut String,
+        pin: &mut Option<PaneId>,
+        page: &mut AgentsPage,
+        cursor: &mut Option<PaneId>,
+    ) {
+        self.clear();
+        draft.clear();
+        *pin = None;
+        *cursor = None;
+        if matches!(page, AgentsPage::Agent(_)) {
+            *page = AgentsPage::Overview;
+        }
+    }
+
+    /// A restarted terminal keeps its draft, its page and the cursor under its new id.
+    pub(super) fn replace(
+        &mut self,
+        pin: &mut Option<PaneId>,
+        page: &mut AgentsPage,
+        cursor: &mut Option<PaneId>,
+        (old, new): (PaneId, PaneId),
+    ) {
+        if let Some(text) = self.0.remove(&old) {
+            self.0.insert(new, text);
+        }
+        for held in [pin, cursor] {
+            if *held == Some(old) {
+                *held = Some(new);
+            }
+        }
+        if *page == AgentsPage::Agent(old) {
+            *page = AgentsPage::Agent(new);
+        }
+    }
 }
 
 impl WorkspaceView {
@@ -59,6 +98,35 @@ impl WorkspaceView {
             }
             _ => None,
         }
+    }
+
+    /// The tree is dropped: its terminals' ids are no longer to be trusted.
+    pub(super) fn forget_agent_terminals(&mut self) {
+        let win = &mut self.win;
+        if matches!(win.agents_page, AgentsPage::Agent(_)) {
+            win.agents_page_from = None;
+            win.agent_stream_scroll_handle
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        win.agent_composer_focused = false;
+        win.agent_composer_notice = None;
+        win.agent_drafts.drop_terminals(
+            &mut win.agent_composer_draft,
+            &mut win.agent_composer_target,
+            &mut win.agents_page,
+            &mut win.agent_row_cursor,
+        );
+    }
+
+    /// Hands what was held for `old` to the terminal that replaces it.
+    pub(super) fn replace_agent_terminal(&mut self, old: PaneId, new: PaneId) {
+        let win = &mut self.win;
+        win.agent_drafts.replace(
+            &mut win.agent_composer_target,
+            &mut win.agents_page,
+            &mut win.agent_row_cursor,
+            (old, new),
+        );
     }
 
     /// Takes the message box to `target`, which it does not write to until focused again.
@@ -137,6 +205,22 @@ mod tests {
     use termoth_protocol::PaneId;
 
     use super::AgentDrafts;
+    use crate::chrome::agents::{AgentsPage, validate_composer_send_target};
+
+    #[test]
+    fn another_daemons_terminal_with_the_same_id_gets_nothing() {
+        let (same, other) = (PaneId(1), PaneId(2));
+        let mut drafts = AgentDrafts::default();
+        let (mut draft, mut pin) = ("for the old one".to_owned(), Some(same));
+        drafts.move_to(&mut draft, &mut pin, Some(other));
+        drafts.move_to(&mut draft, &mut pin, Some(same));
+        let (mut page, mut cursor) = (AgentsPage::Agent(same), Some(same));
+        drafts.drop_terminals(&mut draft, &mut pin, &mut page, &mut cursor);
+        assert_eq!((page, cursor), (AgentsPage::Overview, None));
+        assert!(!validate_composer_send_target(pin, Some(same), same, true));
+        drafts.move_to(&mut draft, &mut pin, Some(same));
+        assert_eq!((draft.as_str(), pin), ("", None));
+    }
 
     #[test]
     fn a_draft_is_only_ever_for_the_terminal_it_was_written_for() {
