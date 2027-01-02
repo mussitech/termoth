@@ -22,7 +22,7 @@ use termoth_theme::{CursorState, Typography};
 use termoth_vt::{
     CellRun, CellStyle, CursorStyle as VtCursorStyle, ImageLayer, KeyAction, KeyCode,
     KeyEventInput, KeyModeState, KeyMods, KittyDelta, KittyPlacement, RenderFrameDelta,
-    ScrollPosition, UnderlineStyle as VtUnderlineStyle,
+    UnderlineStyle as VtUnderlineStyle,
 };
 
 mod columns;
@@ -746,9 +746,7 @@ impl TerminalCanvas {
         let prev_alt = self.viewport.alt_screen();
         let prev_row = self.pointed_row().cloned();
         let prev_scroll = self.viewport.scroll();
-        let covered = self.all.then(|| self.shown_rows());
         self.viewport.apply_delta(delta)?;
-        self.end_select_all_on_output(covered, prev_scroll);
         self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         self.after_scroll_update(prev_scroll, prev_cols, prev_rows, cx);
@@ -768,9 +766,7 @@ impl TerminalCanvas {
         let prev_alt = self.viewport.alt_screen();
         let prev_row = self.pointed_row().cloned();
         let prev_scroll = self.viewport.scroll();
-        let covered = self.all.then(|| self.shown_rows());
         self.viewport.apply_delta_with_modes(delta, modes)?;
-        self.end_select_all_on_output(covered, prev_scroll);
         self.rewritten_under_pointer |= self.pointed_row() != prev_row.as_ref();
         self.after_viewport_update(prev_cols, prev_rows, prev_alt);
         self.after_scroll_update(prev_scroll, prev_cols, prev_rows, cx);
@@ -881,34 +877,8 @@ impl TerminalCanvas {
         had_selection
     }
 
-    fn shown_rows(&self) -> Vec<ViewportRow> {
-        (0..self.viewport.rows())
-            .filter_map(|row| self.viewport.row(row).cloned())
-            .collect()
-    }
-
-    /// New output ends Select all; a scroll only changes what it shows.
-    fn end_select_all_on_output(
-        &mut self,
-        covered: Option<Vec<ViewportRow>>,
-        before: Option<ScrollPosition>,
-    ) {
-        let Some(covered) = covered else {
-            return;
-        };
-        let now = self.viewport.scroll();
-        let total = |scroll: Option<ScrollPosition>| scroll.map(|scroll| scroll.total_rows);
-        let offset =
-            |scroll: Option<ScrollPosition>| scroll.map(|scroll| scroll.offset_from_bottom);
-        if total(before) != total(now)
-            || (offset(before) == offset(now) && covered != self.shown_rows())
-        {
-            self.all = false;
-        }
-    }
-
     /// Selects the whole history and the screen. It shows on whatever is scrolled into view,
-    /// until a key, a press, a paste, new output or another selection.
+    /// until a key, a press, Clear, a paste or another selection: new output does not end it.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.clear_selection_state();
         self.all = true;
@@ -1075,7 +1045,9 @@ impl TerminalCanvas {
             || self.viewport.rows() != prev_rows
             || self.viewport.alt_screen() != prev_alt
         {
-            self.clear_selection_state();
+            // Held cells no longer mean the same text. Select all holds none and stays.
+            self.selection = None;
+            self.selection_dragging = false;
         }
         // Output that moves or rewrites the hovered link takes its tooltip away.
         if self
