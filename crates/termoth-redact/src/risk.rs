@@ -3579,7 +3579,8 @@ fn normalize_path(raw: &str) -> NormalizedPath {
 }
 
 /// `file_name` without the endings of a backup copy, however many: `.bak`, `.old`, `.orig`,
-/// `.backup`, `.save` and `~`, also numbered or dated, as `.bak1` or `.bak-2030-01-31`.
+/// `.backup`, `.save`, `.copy` and `~`, also numbered or dated, as `.bak1` or `.bak-2030-01-31`.
+/// A word, never a bare number, also counts after `-` or `_`, as `-bak` or `_old`.
 #[must_use]
 pub fn without_backup_endings(file_name: &str) -> &str {
     let mut name = file_name;
@@ -3590,6 +3591,15 @@ pub fn without_backup_endings(file_name: &str) -> &str {
             && is_backup_ending(ending)
         {
             bare = head;
+        } else if let Some((at, _)) = bare.rmatch_indices(['-', '_']).find(|&(at, _)| {
+            bare.get(at + 1..).is_some_and(|ending| {
+                let ending = ending.to_ascii_lowercase();
+                BACKUP_WORDS.iter().any(|word| ending.starts_with(word))
+                    && is_backup_ending(&ending)
+            })
+        }) && at > 0
+        {
+            bare = bare.get(..at).unwrap_or(bare);
         }
         if bare.is_empty() || bare == name {
             return name;
@@ -3598,9 +3608,11 @@ pub fn without_backup_endings(file_name: &str) -> &str {
     }
 }
 
+const BACKUP_WORDS: [&str; 6] = ["backup", "bak", "old", "orig", "save", "copy"];
+
 fn is_backup_ending(ending: &str) -> bool {
     let ending = ending.to_ascii_lowercase();
-    let word = ["backup", "bak", "old", "orig", "save"]
+    let word = BACKUP_WORDS
         .iter()
         .find_map(|word| ending.strip_prefix(word));
     let rest = word.unwrap_or(&ending);
