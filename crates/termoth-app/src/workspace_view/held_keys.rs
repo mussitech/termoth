@@ -74,6 +74,18 @@ impl EnterRepeatGuard {
         }
     }
 
+    /// So that one press decides one ask: `s`, `n`, or `Enter` on a denial's reason. As
+    /// [`Self::arm_pressed`], with a guard of its own since only these decide.
+    pub(super) fn arm_decision(&mut self, key: &str, now: Instant, compositor: &str) {
+        let key = match key {
+            "s" => "s",
+            "n" => "n",
+            "enter" => "enter",
+            _ => return,
+        };
+        self.arm_key(now, key, compositor != "X11");
+    }
+
     /// So that one press of `key` changes one thing on the screen it stays on. As
     /// [`Self::arm_pressed`], but on X11 a release with no press right behind it is a real one,
     /// so that a new press acts at once. Not for what answers an ask.
@@ -320,6 +332,16 @@ mod tests {
         guard.released("enter", at(600_100));
         guard.clicked();
         assert!(!guard.drops("enter", false, at(600_200)));
+
+        // One press decides one ask, also where a held `s` or `n` arrives as not held.
+        for (key, compositor) in [("s", "X11"), ("n", "X11"), ("s", "")] {
+            guard.arm_decision(key, at(700_000), compositor);
+            for ms in [700_660, 700_700, 700_740] {
+                assert!(guard.drops(key, false, at(ms)), "{key} at {ms} ms");
+            }
+            guard.released(key, at(700_750));
+        }
+        assert!(!guard.drops("s", false, at(700_751)));
 
         // After `Cmd` an arrow counts as down until the quiet gap passes without it.
         let mut arrows = ArrowDown::default();

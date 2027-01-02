@@ -6,6 +6,7 @@ mod deny_field;
 mod dismiss;
 mod feedback_expiry;
 mod find;
+mod followed_ask;
 mod held_keys;
 mod local_files;
 mod mthop_notice;
@@ -597,6 +598,8 @@ pub struct WorkspaceView {
     /// A press went to a pane: the rest of its click sequence must not reach that terminal.
     swallow_repeat_clicks: bool,
     enter_repeat_guard: EnterRepeatGuard,
+    /// The key that decided an ask, whose repeats must not decide the next one.
+    decision_key: EnterRepeatGuard,
     arrow_down: ArrowDown,
     /// Whether `Cmd` was down at the latest change of the modifiers.
     command_down: bool,
@@ -736,6 +739,7 @@ impl WorkspaceView {
         });
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             this.enter_repeat_guard.release_may_be_lost(Instant::now());
+            this.decision_key.release_may_be_lost(Instant::now());
             this.refresh_notification_choice(cx);
             this.notifications.set_front(window.is_window_active());
             if window.is_window_active() {
@@ -990,6 +994,7 @@ impl WorkspaceView {
             keyless_pane: None,
             swallow_repeat_clicks: false,
             enter_repeat_guard: EnterRepeatGuard::default(),
+            decision_key: EnterRepeatGuard::default(),
             arrow_down: ArrowDown::default(),
             command_down: false,
             waiting_seen_ms: HashMap::new(),
@@ -2857,6 +2862,7 @@ impl WorkspaceView {
             || self
                 .exact_view
                 .resized_within(ASKS_HUB_REORDER_ACTION_GUARD)
+            || self.followed_ask_unseen()
         {
             return;
         }
@@ -6248,10 +6254,9 @@ impl WorkspaceView {
             return;
         }
 
-        if self
-            .enter_repeat_guard
-            .drops(key, event.is_held, Instant::now())
-        {
+        let now = Instant::now();
+        let closed_by_it = self.enter_repeat_guard.drops(key, event.is_held, now);
+        if self.decision_key.drops(key, event.is_held, now) || closed_by_it {
             cx.stop_propagation();
             return;
         }
@@ -6481,6 +6486,8 @@ impl WorkspaceView {
                         return;
                     }
                     "enter" => {
+                        self.decision_key
+                            .arm_decision(key, Instant::now(), cx.compositor_name());
                         if !event.is_held
                             && !mods.function
                             && !mods.control
@@ -6587,6 +6594,14 @@ impl WorkspaceView {
                             self.asks_hub_deny.shortcut(&key.to_ascii_lowercase())
                     {
                         let selected = self.control_plane.selected_ask().map(|a| a.ask_id.clone());
+                        if matches!(shortcut, HubShortcut::Approve | HubShortcut::Deny) {
+                            // Also when the decision is refused: a held key does not retry.
+                            self.decision_key.arm_decision(
+                                &key.to_ascii_lowercase(),
+                                Instant::now(),
+                                cx.compositor_name(),
+                            );
+                        }
                         match (shortcut, selected) {
                             (HubShortcut::Approve, Some(ask_id)) => {
                                 self.resolve_ask_decision(&ask_id, ApprovalDecision::Approve);
@@ -9696,6 +9711,7 @@ impl Render for WorkspaceView {
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 let key = event.keystroke.key.as_str();
                 this.enter_repeat_guard.released(key, Instant::now());
+                this.decision_key.released(key, Instant::now());
                 this.arrow_down.released(key);
             }))
             // The card and hand of a link follow the modifier, also over a pane without focus.
@@ -9704,6 +9720,7 @@ impl Render for WorkspaceView {
                     // The release of a key let go while `Cmd` was down never comes.
                     if this.command_down && !event.modifiers.platform {
                         this.enter_repeat_guard.release_may_be_lost(Instant::now());
+                        this.decision_key.release_may_be_lost(Instant::now());
                         this.arrow_down.release_may_be_lost(Instant::now());
                     }
                     this.command_down = event.modifiers.platform;
@@ -9716,6 +9733,7 @@ impl Render for WorkspaceView {
             )
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.enter_repeat_guard.clicked();
+                this.decision_key.clicked();
             }))
             .child(count_presses())
             .child(pointer_tracker())
@@ -9914,6 +9932,7 @@ impl Render for WorkspaceView {
                     })
                 },
             };
+            self.show_followed_ask();
             root = root.child(render_asks_hub(
                 &theme,
                 &asks_model,

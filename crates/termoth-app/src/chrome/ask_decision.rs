@@ -206,6 +206,25 @@ fn preview_notice(
         .then_some("Preview is cut \u{b7} Inspect shows all of it")
 }
 
+/// Under a preview that should show the exact command, why it shows the redacted text instead.
+/// The line stays, empty, once the command is there, so that the buttons do not move. Nothing
+/// waits for it: the ask can be decided.
+pub(crate) fn render_exact_state(theme: &TermothTheme, content: &ExactContent) -> Div {
+    let text = match content {
+        ExactContent::Ready(_) => "",
+        ExactContent::Loading => "Exact command loading \u{b7} part of this text is hidden",
+        ExactContent::Failed => {
+            "Exact command could not be loaded \u{b7} part of this text is hidden"
+        }
+        ExactContent::Unavailable => {
+            "Exact command not available \u{b7} part of this text is hidden"
+        }
+    };
+    notice_line(caption_font(theme).0, theme.colors.cursor, text)
+        .h(px(NOTICE_LINE_PX))
+        .flex_shrink_0()
+}
+
 fn notice_line(font: Font, color: Hsla, text: &'static str) -> Div {
     div()
         .w_full()
@@ -415,8 +434,45 @@ mod tests {
     use termoth_redact::Redactor;
 
     use super::*;
-    use crate::chrome::card_preview::hides_text;
-    use crate::exact_view::{ExactReply, ExactTarget, ExactViewState};
+    use crate::chrome::card_preview::{hides_text, one_line_of};
+    use crate::exact_view::{ExactContent, ExactReply, ExactTarget, ExactViewState};
+
+    #[test]
+    fn the_exact_preview_quotes_arguments_and_names_its_fields() {
+        let part = |field: &str, argv, words: &[&str]| ExactPart {
+            field: field.to_owned(),
+            argv,
+            words: words
+                .iter()
+                .map(|word| ExactText::new((*word).to_owned()))
+                .collect(),
+        };
+        let line = |parts| {
+            let mut view = ExactViewState::default();
+            let target = ExactTarget {
+                approval_id: ApprovalId(1),
+                digest: [1; 32],
+                connection_generation: 1,
+            };
+            view.sync(Some(target));
+            let command = ExactCommand {
+                parts,
+                missing_bytes: 0,
+                missing_words: 0,
+            };
+            view.apply(target, ExactReply::Command(Box::new(command)));
+            match view.content(ApprovalId(1)) {
+                Some(ExactContent::Ready(lines)) => one_line_of(lines).0,
+                _ => String::new(),
+            }
+        };
+        let argv = part("command", true, &["rm", "-rf", "old backup", "it's"]);
+        assert_eq!(line(vec![argv]), r"rm -rf 'old backup' 'it'\''s'");
+        let shell = part("command", false, &["echo hi"]);
+        assert_eq!(line(vec![shell.clone()]), "echo hi");
+        let args = part("args", true, &["a b"]);
+        assert_eq!(line(vec![shell, args]), "command: echo hi args: 'a b'");
+    }
 
     #[test]
     fn card_lines_show_all_that_was_redacted_and_only_mark_real_line_breaks()

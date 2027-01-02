@@ -50,29 +50,58 @@ pub(crate) fn is_question_title(title: &str) -> bool {
         .any(|word| QUESTION_TOOLS.contains(&word.trim_end_matches(':')))
 }
 
-/// The words of the exact command on one line, as the block draws them.
-fn one_line_of(lines: &ExactLines) -> (String, Vec<(Range<usize>, SpanKind)>) {
+/// The exact command on one line, as the redacted text writes one: arguments quoted as a shell
+/// reads them, and each part led by its field when there are several.
+pub(crate) fn one_line_of(lines: &ExactLines) -> (String, Vec<(Range<usize>, SpanKind)>) {
     let mut text = String::new();
     let mut spans = Vec::new();
-    let words = lines
+    let fields = lines
         .segments
         .iter()
-        .filter(|segment| matches!(segment.kind, SegmentKind::Word(_)));
-    for segment in words {
+        .filter(|segment| segment.kind == SegmentKind::Field)
+        .count();
+    for segment in &lines.segments {
+        let word = match segment.kind {
+            SegmentKind::Field if fields < 2 => continue,
+            SegmentKind::Field => None,
+            SegmentKind::Word(place) => Some(place),
+        };
         if !text.is_empty() {
             text.push(' ');
         }
-        let start = text.len();
-        // Both are one byte long, so the spans still fit.
-        text.push_str(&segment.text.replace('\n', " "));
-        spans.extend(
-            segment
-                .spans
-                .iter()
-                .map(|(span, kind)| (start + span.start..start + span.end, *kind)),
-        );
+        let quoted = word.flatten().is_some()
+            && (segment.text.is_empty() || !segment.text.bytes().all(is_safe_unquoted));
+        if quoted {
+            text.push('\'');
+        }
+        for (span, kind) in &segment.spans {
+            let start = text.len();
+            let piece = segment.text.get(span.clone()).unwrap_or_default();
+            let piece = piece.replace('\n', " ");
+            if quoted {
+                text.push_str(&piece.replace('\'', "'\\''"));
+            } else {
+                text.push_str(&piece);
+            }
+            spans.push((start..text.len(), *kind));
+        }
+        if quoted {
+            text.push('\'');
+        }
+        if word.is_none() {
+            text.push(':');
+        }
     }
     (text, spans)
+}
+
+/// What a POSIX shell reads as itself, as the hook quotes an argument list.
+const fn is_safe_unquoted(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b',' | b'='
+        )
 }
 
 /// The preview box holding the exact command, with its hidden characters marked, and the line it

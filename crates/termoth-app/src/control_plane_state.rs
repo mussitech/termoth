@@ -142,8 +142,11 @@ pub struct PendingAsksHubState {
     pub expanded_ask_id: Option<String>,
     pub deny_reason_draft: String,
     pub last_feedback: Option<ResolutionFeedback>,
-    /// The selected ask the person decided here, and its place: the next one takes it.
-    follow: Option<(String, usize)>,
+    /// The selected ask the person decided here, and the approvals after it then (wrapped): the
+    /// first of them still there takes the selection.
+    follow: Option<(String, Vec<ApprovalId>)>,
+    /// The selection moved to the next ask and that card has not been drawn yet.
+    pub followed: bool,
 }
 
 impl fmt::Debug for PendingAsksHubState {
@@ -837,7 +840,12 @@ impl ControlPlaneState {
             .pending_asks
             .iter()
             .position(|ask| selected && ask.ask_id == ask_id)
-            .map(|at| (ask_id.to_owned(), at));
+            .map(|at| {
+                let after = self.pending_asks.iter().skip(at + 1);
+                let wrapped = self.pending_asks.iter().take(at);
+                let next = after.chain(wrapped).filter_map(|ask| ask.approval_id);
+                (ask_id.to_owned(), next.collect())
+            });
 
         let reason = match decision {
             ApprovalDecision::Approve => {
@@ -1077,6 +1085,8 @@ impl ControlPlaneState {
         self.latest_event_seq = 0;
         self.last_snapshot_seq = None;
         self.asks_hub.selected_ask_id = None;
+        self.asks_hub.follow = None;
+        self.asks_hub.followed = false;
         self.asks_hub.expanded_ask_id = None;
         self.asks_hub.deny_reason_draft.clear();
         self.asks_hub.last_feedback = None;
@@ -1244,6 +1254,7 @@ impl ControlPlaneState {
     pub fn close_asks_hub(&mut self) {
         self.asks_hub.open = false;
         self.asks_hub.follow = None;
+        self.asks_hub.followed = false;
         self.asks_hub.expanded_ask_id = None;
         self.asks_hub.deny_reason_draft.clear();
     }
@@ -1447,14 +1458,16 @@ impl ControlPlaneState {
                     .asks_hub
                     .follow
                     .take_if(|(decided, _)| Some(decided.as_str()) == selected.as_deref());
-                self.asks_hub.selected_ask_id = follow.and_then(|(_, at)| {
-                    let from_there = self.pending_asks.iter().skip(at);
-                    let wrapped = self.pending_asks.iter().take(at);
-                    from_there
-                        .chain(wrapped)
-                        .find(|ask| is_ask_resolvable(ask))
+                self.asks_hub.selected_ask_id = follow.and_then(|(_, next)| {
+                    next.iter()
+                        .find_map(|&id| {
+                            self.pending_asks
+                                .iter()
+                                .find(|ask| ask.approval_id == Some(id) && is_ask_resolvable(ask))
+                        })
                         .map(|ask| ask.ask_id.clone())
                 });
+                self.asks_hub.followed = self.asks_hub.selected_ask_id.is_some();
                 self.asks_hub.deny_reason_draft.clear();
             } else {
                 let next_selection = self.pending_asks.first().map(|ask| ask.ask_id.clone());

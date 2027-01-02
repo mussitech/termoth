@@ -15,7 +15,7 @@ use termoth_protocol::{
 use termoth_ui::{TermothTheme, mono_font};
 
 use crate::chrome::ask_decision::{
-    BAR_HEAD_PX, render_decision_bar, render_preview_with_notice, render_reason,
+    BAR_HEAD_PX, render_decision_bar, render_exact_state, render_preview_with_notice, render_reason,
 };
 use crate::chrome::card_preview::{is_question_title, render_exact_preview};
 use crate::chrome::exact_command::{render_exact_command_block, short_window};
@@ -1614,6 +1614,11 @@ pub fn render_asks_hub(
                 } else {
                     preview
                 });
+                card_content = card_content.children(
+                    item.exact
+                        .as_ref()
+                        .map(|content| render_exact_state(theme, content)),
+                );
             }
 
             // Action strip with strictly fixed-width slots for zero CLS across states.
