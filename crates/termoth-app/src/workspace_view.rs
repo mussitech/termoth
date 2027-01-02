@@ -455,6 +455,8 @@ struct FooterNotices {
     layout: Option<&'static str>,
     /// The reason closed with the `×`, not said again while it lasts.
     layout_closed: Option<&'static str>,
+    /// Where an earlier layout went when saving went on.
+    kept: Option<String>,
     /// A resume is taking long; not true once it is answered.
     resume_slow: bool,
     /// Why a restart to update did not happen.
@@ -505,6 +507,7 @@ impl FooterNotices {
     fn text(&self) -> Option<String> {
         let said = [
             self.layout,
+            self.kept.as_deref(),
             self.resume.as_deref(),
             self.resume_slow.then_some(STILL_RESUMING),
             self.update.as_deref(),

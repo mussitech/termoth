@@ -1057,6 +1057,8 @@ struct SaverState {
     stopped: bool,
     /// Why the file is being left alone instead of saved over.
     hold: Option<set_aside::Hold>,
+    /// An earlier layout kept under this name when a hold ended, until the person is told.
+    kept: Option<PathBuf>,
     /// The worker thread has not finished yet.
     running: bool,
 }
@@ -1084,14 +1086,6 @@ fn drop_superseded(state: &mut SaverState) {
     state.unsaved = None;
     state.queued = false;
     tracing::warn!("workspace-ui.json was replaced by another window; dropped an unsaved layout");
-}
-
-/// The file can be read again: saves go on, with what was waiting for that.
-fn release_hold(state: &mut SaverState, wake: &Condvar) {
-    if state.hold.take().is_some() && state.unsaved.is_some() {
-        state.queued = true;
-        wake.notify_all();
-    }
 }
 
 /// What [`UiStateSaver::latest`] found.
@@ -1227,6 +1221,14 @@ impl UiStateSaver {
         lock(&self.shared.state).hold.map(set_aside::Hold::notice)
     }
 
+    /// What to tell the person, once, when saving went on after an earlier layout was kept.
+    #[must_use]
+    pub fn take_kept_notice(&self) -> Option<String> {
+        let kept = lock(&self.shared.state).kept.take()?;
+        let name = kept.file_name()?.to_string_lossy();
+        Some(format!("The earlier layout was kept as {name}"))
+    }
+
     /// The newest layout: one not yet written (waiting or failed), unless another window has
     /// replaced the file since, which drops it; otherwise the file.
     ///
@@ -1235,13 +1237,12 @@ impl UiStateSaver {
     /// The file exists but could not be read, so what it holds is unknown.
     pub fn latest(&self) -> Result<LatestLayout, StatePersistError> {
         let mut file = lock(&self.shared.file);
-        let current = read_state_file_if_present(&self.path)?;
+        let current = set_aside::read(&self.path)?;
         let mut superseded = false;
         {
             let mut state = lock(&self.shared.state);
             if let Some(unsaved) = state.unsaved.clone() {
                 if !is_replaced(current.as_deref(), file.as_deref()) {
-                    release_hold(&mut state, &self.shared.wake);
                     return Ok(LatestLayout {
                         state: Some(unsaved),
                         superseded,
@@ -1253,7 +1254,8 @@ impl UiStateSaver {
         }
         let state = current.as_deref().map(parse_ui_state).transpose()?;
         *file = current;
-        release_hold(&mut lock(&self.shared.state), &self.shared.wake);
+        // The file is taken in, so nothing unread is left to hold for.
+        lock(&self.shared.state).hold = None;
         Ok(LatestLayout { state, superseded })
     }
 
@@ -1363,12 +1365,12 @@ impl UiStateSaver {
         lock(&self.shared.state).unsaved.is_some()
     }
 
-    /// Whether a scheduled layout is still on its way to the disk. A held one is not: it may
-    /// never get there.
+    /// Whether a scheduled layout is still on its way to the disk. A held one is, until it has been
+    /// tried; after that it may never get there.
     #[must_use]
     pub fn awaits_write(&self) -> bool {
         let state = lock(&self.shared.state);
-        state.unsaved.is_some() && state.hold.is_none()
+        state.unsaved.is_some() && (state.hold.is_none() || state.tried < state.revision)
     }
 
     /// Schedules an atomic background write of `state` without blocking the UI thread.
@@ -1458,8 +1460,9 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
         };
         (state, guard.revision, guard.hold)
     };
-    if keep_newer_file {
-        match read_state_file_if_present(path) {
+    // A held file is not a later write: `make_way` keeps it.
+    if keep_newer_file && hold.is_none() {
+        match set_aside::read(path) {
             Ok(current) if !is_replaced(current.as_deref(), file.as_deref()) => {}
             Ok(_) => {
                 drop_superseded(&mut lock(&shared.state));
@@ -1471,14 +1474,20 @@ fn write_unsaved(path: &Path, shared: &SaverShared, keep_newer_file: bool) {
             }
         }
     }
-    if let Err(hold) = set_aside::make_way(path, file.as_deref(), hold) {
-        let mut guard = lock(&shared.state);
-        guard.hold = Some(hold);
-        guard.tried = revision;
-        shared.wake.notify_all();
-        return;
+    match set_aside::make_way(path, file.as_deref(), hold) {
+        Ok(kept) => {
+            let mut guard = lock(&shared.state);
+            guard.hold = None;
+            guard.kept = kept.or(guard.kept.take());
+        }
+        Err(hold) => {
+            let mut guard = lock(&shared.state);
+            guard.hold = Some(hold);
+            guard.tried = revision;
+            shared.wake.notify_all();
+            return;
+        }
     }
-    lock(&shared.state).hold = None;
     match write_state_file(path, &state) {
         Ok(written) => {
             *file = Some(written);

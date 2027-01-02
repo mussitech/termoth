@@ -287,6 +287,14 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|saver| saver.hold_notice());
         changed |= self.notices.layout_held(held);
+        if let Some(kept) = self
+            .ui_state_saver
+            .as_ref()
+            .and_then(|saver| saver.take_kept_notice())
+        {
+            self.notices.kept = Some(kept);
+            changed = true;
+        }
         // Reads files, so only while something waits.
         let waiting = |view: &Self| {
             (
