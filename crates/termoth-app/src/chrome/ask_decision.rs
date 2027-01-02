@@ -108,12 +108,18 @@ pub(crate) fn card_text(
     };
     let title = redact(title);
     let command = without_titled_notice(&title, command);
+    let preview = one_line(command);
+    // The reason has an element of its own: in the opened text, a command could write a false one.
+    let detail = match split_reason(&redacted) {
+        Some((command, _)) if is_hook && !cut => command.to_owned(),
+        _ => redacted.clone(),
+    };
     CardText {
         title: title_line(&title),
         reason: one_line(reason),
-        preview: one_line(command),
+        preview,
         cut,
-        detail: redacted,
+        detail,
     }
 }
 
@@ -124,6 +130,9 @@ pub(crate) fn split_reason(detail: &str) -> Option<(&str, &str)> {
         .rsplit_once(" \u{2014} ")
         .filter(|(_, reason)| !reason.is_empty() && !reason.contains('\n'))
 }
+
+/// Lines of the risk reason on an opened card, more than a hook's reason takes.
+pub(crate) const OPEN_REASON_LINES: usize = 64;
 
 /// The risk reason on its own, cut after `lines` lines.
 pub(crate) fn render_reason(theme: &TermothTheme, item: &AsksHubAskItem, lines: usize) -> Div {
@@ -374,7 +383,7 @@ pub(crate) fn render_decision_bar(
     surface: ExactSurface,
     actions: Div,
     deny_input: Option<Div>,
-    // The window is too short for the reason here; the card then holds it.
+    // The window is too short for the bar's usual padding.
     short: bool,
 ) -> Div {
     let (label_font, label_size, label_lh) = ui_label_font(theme);
@@ -419,7 +428,7 @@ pub(crate) fn render_decision_bar(
             )
     });
     bar = bar.child(head);
-    if !short && !item.reason.is_empty() {
+    if !item.reason.is_empty() {
         bar = bar.child(render_reason(theme, item, 2));
     }
     bar.child(render_view_notice(theme, item, surface))

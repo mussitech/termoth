@@ -144,22 +144,30 @@ mod other {
                 // Linux lists each thread as a child of its process, with the memory of the whole
                 // process and CPU time that the process total already has.
                 .filter(|(_, process)| process.thread_kind() != Some(ThreadKind::Userland))
-                .map(|(pid, process)| ProcessRecord {
-                    pid: pid.as_u32(),
-                    parent_pid: process.parent().map(Pid::as_u32),
-                    name: process.name().to_string_lossy().into_owned(),
-                    start_time: process.start_time(),
-                    cpu_percent: process.cpu_usage(),
-                    rss_bytes: process.memory(),
+                .map(|(pid, process)| {
+                    let pid = pid.as_u32();
+                    let name = process.name().to_string_lossy().into_owned();
+                    // `sysinfo` gives the `comm`.
+                    #[cfg(target_os = "linux")]
+                    let name =
+                        termoth_pty::process_label_for(pid, Some(name.clone())).unwrap_or(name);
+                    ProcessRecord {
+                        pid,
+                        parent_pid: process.parent().map(Pid::as_u32),
+                        name,
+                        start_time: process.start_time(),
+                        cpu_percent: process.cpu_usage(),
+                        rss_bytes: process.memory(),
+                    }
                 })
                 .collect()
         }
 
         /// The name of `pid` now. `sysinfo` sets a name when it first sees a pid and keeps it
-        /// through `exec`. This names a symlink by the path given to `exec`, not by its target.
+        /// through `exec`.
         #[cfg(target_os = "linux")]
         pub(crate) fn current_name(&self, _system: &System, pid: u32) -> Option<String> {
-            std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+            termoth_pty::process_label(pid)
         }
 
         /// Windows has no `exec`: a process keeps its image for life.

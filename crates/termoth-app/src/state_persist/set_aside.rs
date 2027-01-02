@@ -32,11 +32,9 @@ impl Hold {
     /// What the person is told.
     pub(super) fn notice(self) -> &'static str {
         match self {
-            Self::Newer => "Tabs are not being saved: the saved layout is from a newer Termoth",
-            Self::Stuck => "Tabs are not being saved: the saved layout cannot be used or set aside",
-            Self::Folder => {
-                "Tabs are not being saved: the saved layout's folder has unsafe permissions"
-            }
+            Self::Newer => "Tabs are not being saved: newer layout file",
+            Self::Stuck => "Tabs are not being saved: unusable layout file",
+            Self::Folder => "Tabs are not being saved: unsafe folder",
         }
     }
 }

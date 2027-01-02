@@ -59,7 +59,7 @@ impl WorkspaceView {
             || self.win.inline_rename.is_some()
             || matches!(self.win.control_plane.surface_mode, SurfaceMode::AgentView)
         {
-            "Not pasted: close what is over the terminal first."
+            "Not pasted: close what covers the terminal."
         } else {
             return true;
         };
@@ -128,9 +128,19 @@ impl WorkspaceView {
         };
         self.sync_focus(window, cx);
         // A terminal that was closed or rebuilt since gets nothing.
-        if let Some(canvas) = dialog.canvas.upgrade() {
-            canvas.update(cx, |canvas, cx| canvas.send_paste(&dialog.text, cx));
+        let Some(canvas) = dialog.canvas.upgrade() else {
+            return;
+        };
+        // The program stopped taking bracketed paste: line breaks would now work as Enter, which
+        // the question on screen did not say. Without one the question stays the same.
+        if dialog.bracketed
+            && line_breaks(&dialog.text) > 0
+            && !canvas.read(cx).viewport().key_mode_state().bracketed_paste
+        {
+            self.ask_paste(&canvas, &dialog.text, window, cx);
+            return;
         }
+        canvas.update(cx, |canvas, cx| canvas.send_paste(&dialog.text, cx));
     }
 
     pub(super) fn render_paste_warning(

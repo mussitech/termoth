@@ -1,14 +1,15 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use termoth_monitor::{format_bytes_compact, format_cpu_compact};
 use termoth_protocol::PaneStatus;
 use termoth_redact::Redactor;
 use termoth_ui::TermothTheme;
 
+use crate::chrome::notice_panel::{dismiss_button, notice_color};
 use crate::chrome::{
     DEFAULT_MAX_DISPLAY_CHARS, SanitizedGitSummary, UiAction, chrome_hairline, footer_font,
     format_display_path, format_pane_status_label, is_compact_chrome, mono_metric_font,
@@ -16,6 +17,39 @@ use crate::chrome::{
     text_tooltip, text_tooltip_above,
 };
 use crate::monitor_bridge::{TelemetrySeverity, classify_pressure};
+
+/// Errors sort first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NoticeKind {
+    /// Something was lost or failed.
+    Error,
+    Information,
+}
+
+/// Where a notice comes from, which its `\u{d7}` clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeSlot {
+    Resume,
+    Update,
+    Restart,
+    Daemon,
+    Offline,
+    Layout,
+    ResumeSlow,
+    Kept,
+    Clipboard,
+}
+
+/// One thing the footer says until its `\u{d7}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub slot: NoticeSlot,
+    pub kind: NoticeKind,
+    pub text: SharedString,
+}
+
+/// Dismisses the one notice that was on screen.
+pub type DismissAction = Rc<dyn Fn(&Notice, &mut Window, &mut App)>;
 
 /// Daemon link state rendered on the left side of the status footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +89,8 @@ pub struct FooterModel {
     pub resumed_behind: bool,
     /// A confirmation is open: no tooltip from behind shows.
     pub dialog_open: bool,
-    /// Latest daemon error, shown in place of the working directory until dismissed.
-    pub error_notice: Option<SharedString>,
-    /// `error_notice` says something that failed, not only what happened.
-    pub notice_is_error: bool,
+    /// In the order they are said, errors first.
+    pub notices: Vec<Notice>,
 }
 
 /// Responsive viewport state passed into [`render_footer`].
@@ -73,7 +105,9 @@ pub struct FooterActions {
     pub on_reconnect: UiAction,
     pub on_toggle_monitor: UiAction,
     pub on_restart_daemon: UiAction,
-    pub on_dismiss_error: UiAction,
+    pub on_dismiss_error: DismissAction,
+    /// Opens the panel with the whole text of every notice.
+    pub on_open_notices: UiAction,
     pub on_go_to_resumed: UiAction,
 }
 
@@ -129,11 +163,11 @@ pub fn render_footer(
     };
 
     let on_reconnect = Rc::clone(&actions.on_reconnect);
-    // No room for all of the notice, the resumed tab and an error: words and the size give way.
-    let crowded = compact_chrome
-        && model.daemon_restart_offered
-        && model.resumed_behind
-        && model.error_notice.is_some();
+    // A narrow window gives a notice the room of the terminal size, and of the connection's word
+    // while connected: what happened must be readable. Any other word says that keys are dropped.
+    let noticed = compact_chrome && !model.notices.is_empty();
+    // No room for all of the daemon notice, the resumed tab and an error: its words give way.
+    let crowded = noticed && model.daemon_restart_offered && model.resumed_behind;
 
     let mut daemon_chip = div()
         .id("footer-daemon-status")
@@ -149,15 +183,17 @@ pub fn render_footer(
                 .rounded(theme.geometry.radius_pill)
                 .bg(daemon_dot_color),
         )
-        .children((!crowded || can_reconnect).then(|| {
-            div()
-                .text_color(if can_reconnect {
-                    theme.colors.papel
-                } else {
-                    theme.colors.texto
-                })
-                .child(daemon_label)
-        }));
+        .children(
+            (!noticed || model.daemon_state != DaemonConnectionState::Connected).then(|| {
+                div()
+                    .text_color(if can_reconnect {
+                        theme.colors.papel
+                    } else {
+                        theme.colors.texto
+                    })
+                    .child(daemon_label)
+            }),
+        );
 
     if can_reconnect {
         daemon_chip = daemon_chip.cursor_pointer().on_click(move |_, window, cx| {
@@ -235,10 +271,29 @@ pub fn render_footer(
         );
     }
 
-    if let Some(error) = model.error_notice.as_ref() {
-        let on_dismiss = Rc::clone(&actions.on_dismiss_error);
-        let hover_fg = theme.colors.papel;
-        let mut segment = div()
+    if let Some(first) = model.notices.first() {
+        // One notice and the count of the others, so that the `\u{d7}` clears only what is read.
+        let waiting = model.notices.len() - 1;
+        let on_open = Rc::clone(&actions.on_open_notices);
+        let mut said = div()
+            .id("footer-daemon-error-text")
+            .min_w(px(0.0))
+            .truncate()
+            .cursor_pointer()
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                // The second click of a double click on the `\u{d7}` can land here.
+                if event.click_count() < 2 {
+                    on_open(window, cx);
+                }
+            })
+            .child(first.text.clone());
+        if !model.dialog_open {
+            let height = theme.geometry.footer_height;
+            let all = model.notices.iter().map(|notice| notice.text.clone());
+            said = said.tooltip(text_tooltip_above(theme, all.collect(), height));
+        }
+        let segment = div()
             .id("footer-daemon-error")
             // Room for the dismiss control and some text at the narrowest window.
             .min_w(px(96.0))
@@ -246,30 +301,19 @@ pub fn render_footer(
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .text_color(if model.notice_is_error {
-                theme.colors.erro
-            } else {
-                theme.colors.papel
-            })
-            .child(div().min_w(px(0.0)).truncate().child(error.clone()))
-            .child(
-                // Only this dismisses: a click on a cut error must not lose it.
+            .text_color(notice_color(theme, first.kind))
+            .child(said)
+            .children((waiting > 0).then(|| {
                 div()
-                    .id("footer-daemon-error-dismiss")
                     .flex_shrink_0()
-                    .px(px(4.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.text_color(hover_fg))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_dismiss(window, cx);
-                    })
-                    .child("×"),
-            );
-        if !model.dialog_open {
-            let height = theme.geometry.footer_height;
-            segment = segment.tooltip(text_tooltip_above(theme, vec![error.clone()], height));
-        }
+                    .child(SharedString::from(format!("+{waiting}")))
+            }))
+            .child(dismiss_button(
+                theme,
+                "footer-notice-dismiss",
+                first,
+                &actions.on_dismiss_error,
+            ));
         left = left.child(sep()).child(segment);
     } else if !compact_chrome && !model.cwd_display.is_empty() {
         left = left.child(sep()).child(
@@ -288,7 +332,7 @@ pub fn render_footer(
     let git = model
         .git
         .as_ref()
-        .filter(|_| !compact_chrome || model.error_notice.is_none());
+        .filter(|_| !compact_chrome || model.notices.is_empty());
     if let Some(git) = git {
         left = left.child(sep());
         let mut git_seg = div()
@@ -442,7 +486,7 @@ pub fn render_footer(
         .gap(px(8.0))
         .child(telemetry_pill);
 
-    if let Some((cols, rows)) = model.size.filter(|_| !crowded) {
+    if let Some((cols, rows)) = model.size.filter(|_| !noticed) {
         right = right.child(v_sep()).child(
             div()
                 .font(metric_font)

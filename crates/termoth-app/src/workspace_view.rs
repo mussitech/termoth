@@ -12,6 +12,8 @@ mod held_keys;
 mod local_files;
 mod mthop_notice;
 mod new_terminals;
+mod notice_panel;
+mod notices;
 mod paste;
 mod path_drop;
 mod quota;
@@ -70,6 +72,7 @@ use self::agent_bar::AgentBar;
 use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
+use self::notices::{DaemonNotice, FooterNotices};
 use self::notifications::Notifications;
 use self::paste::Pastes;
 use self::reduced_motion::Motion;
@@ -451,98 +454,6 @@ impl fmt::Debug for LiveDragState {
             .field("kind", &self.kind)
             .field("mutated", &self.mutated)
             .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DaemonNotice {
-    text: String,
-    important: bool,
-}
-
-/// What the footer says until its `×`. Each kind has its own slot, so that none replaces another.
-#[derive(Default)]
-struct FooterNotices {
-    /// What a resume answered.
-    resume: Option<String>,
-    /// Why the layout is not being saved.
-    layout: Option<&'static str>,
-    /// The reason closed with the `×`, not said again while it lasts.
-    layout_closed: Option<&'static str>,
-    /// Where an earlier layout went when saving went on.
-    kept: Option<String>,
-    /// A resume is taking long; not true once it is answered.
-    resume_slow: bool,
-    /// Why a restart to update did not happen.
-    update: Option<String>,
-    /// A restart that failed.
-    restart: Option<DaemonNotice>,
-    /// Latest other daemon error; one slot, so repeats never pile up.
-    daemon: Option<DaemonNotice>,
-    /// An action was refused for lack of a daemon; not true once one answers.
-    offline: bool,
-    /// What happened to the clipboard; not an error.
-    clipboard: Option<String>,
-}
-
-impl FooterNotices {
-    /// The `×`.
-    fn dismiss(&mut self) {
-        *self = Self {
-            layout_closed: self.layout.or(self.layout_closed),
-            ..Self::default()
-        };
-    }
-
-    /// Takes why the layout is not being saved; `true` when what is said changed.
-    fn layout_held(&mut self, held: Option<&'static str>) -> bool {
-        self.layout_closed = self.layout_closed.filter(|closed| held == Some(*closed));
-        let said = held.filter(|_| self.layout_closed.is_none());
-        std::mem::replace(&mut self.layout, said) != said
-    }
-
-    /// A failed restart and a later error are both said.
-    fn daemon_failed(&mut self, notice: DaemonNotice) {
-        if notice.important {
-            self.restart = Some(notice);
-        } else {
-            self.daemon = Some(notice);
-        }
-    }
-
-    /// Errors stay across a lost connection.
-    fn connected(&mut self) {
-        self.offline = false;
-    }
-
-    /// Only the failure of the restart being retried goes.
-    fn retry_restart(&mut self) {
-        self.restart = None;
-    }
-
-    fn has_error(&self) -> bool {
-        self.resume.is_some()
-            || self.resume_slow
-            || self.update.is_some()
-            || self.restart.is_some()
-            || self.daemon.is_some()
-            || self.offline
-    }
-
-    fn text(&self) -> Option<String> {
-        let said = [
-            self.layout,
-            self.kept.as_deref(),
-            self.resume.as_deref(),
-            self.resume_slow.then_some(STILL_RESUMING),
-            self.update.as_deref(),
-            self.restart.as_ref().map(|notice| notice.text.as_str()),
-            self.daemon.as_ref().map(|notice| notice.text.as_str()),
-            self.offline.then_some(NOT_CONNECTED_NOTICE),
-            self.clipboard.as_deref(),
-        ];
-        let said: Vec<&str> = said.into_iter().flatten().collect();
-        (!said.is_empty()).then(|| said.join(" · "))
     }
 }
 
@@ -1647,6 +1558,7 @@ impl WorkspaceView {
                     .projects()
                     .iter()
                     .any(|p| p.id == project_id),
+                ContextMenuKind::Notices => true,
                 ContextMenuKind::Tab {
                     project_id, tab_id, ..
                 } => self
@@ -6103,6 +6015,7 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            PaletteCommand::ShowNotices => self.open_notices(window, cx),
             PaletteCommand::RefreshControlPlane => {
                 self.shared
                     .daemon
@@ -6327,6 +6240,12 @@ impl WorkspaceView {
                     return;
                 }
             }
+        }
+
+        if self.handle_notice_key(key, mods.shift, event.is_held, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
         // 2. Floating context menu captures Escape and blocks stray typing into terminal.
@@ -7799,9 +7718,9 @@ impl WorkspaceView {
                 || self.win.peer_forget.dialog.is_some()
                 || self.win.update.dialog_open()
                 || self.win.workspace_close.is_some()
-                || self.win.quota.sheet_open(),
-            error_notice: self.win.notices.text().map(SharedString::from),
-            notice_is_error: self.win.notices.has_error(),
+                || self.win.quota.sheet_open()
+                || self.notices_open(),
+            notices: self.win.notices.list(),
         }
     }
 
@@ -9149,6 +9068,8 @@ impl Render for WorkspaceView {
             .take_if(|pane| on_screen == Some(*pane) || !workspace.contains_pane(*pane));
 
         // Footer wiring.
+        // Focus moves only once the frame is done.
+        cx.defer_in(window, Self::close_empty_notices);
         let footer_model = self.build_footer_model(cx);
         let footer_state = FooterState {
             is_fullscreen,
@@ -9180,9 +9101,16 @@ impl Render for WorkspaceView {
             },
             on_dismiss_error: {
                 let view = view.clone();
-                Rc::new(move |_, cx| {
+                Rc::new(move |shown, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.dismiss_notice(shown, window, cx));
+                })
+            },
+            on_open_notices: {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.win.notices.dismiss();
+                        this.dismiss_inline_rename_if_active(window, cx);
+                        this.open_notices(window, cx);
                         cx.notify();
                     });
                 })
@@ -10171,7 +10099,10 @@ impl Render for WorkspaceView {
         }
 
         // Opaque floating context menu popover for workspaces, tabs, and panes (zero blur).
-        if let Some(menu_state) = self.win.context_menu.as_ref() {
+        root = root.children(self.render_notices(&theme, viewport_size, view.clone()));
+        if let Some(menu_state) = self.win.context_menu.as_ref()
+            && menu_state.kind != ContextMenuKind::Notices
+        {
             let menu_actions = self.build_context_menu_actions(view);
             let offer = match menu_state.kind {
                 ContextMenuKind::Pane { pane_id, .. } => {
@@ -10192,8 +10123,8 @@ impl Render for WorkspaceView {
     }
 }
 
-const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect, then try again.";
-const STILL_RESUMING: &str = "Still resuming: the tab appears when the daemon answers";
+const NOT_CONNECTED_NOTICE: &str = "Not connected to the daemon. Reconnect first.";
+const STILL_RESUMING: &str = "Still resuming: the tab appears when ready";
 
 /// What becomes of the composer draft's terminal after the terminals or the selection changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10500,25 +10431,6 @@ mod tests {
         let held = Selection::held(&tree).ok_or("no selection")?;
         assert_eq!(held.restore(&mut tree), None);
         Ok(())
-    }
-
-    #[test]
-    fn footer_errors_stay_until_dismissed_while_the_missing_daemon_does_not() {
-        let failed = |text: &str| super::DaemonNotice {
-            text: text.to_owned(),
-            important: false,
-        };
-        let mut notices = super::FooterNotices {
-            resume: Some("refused".to_owned()),
-            offline: true,
-            ..super::FooterNotices::default()
-        };
-        notices.daemon_failed(failed("spawn failed"));
-        notices.connected();
-        assert_eq!(notices.text().as_deref(), Some("refused · spawn failed"));
-        // A later error takes the daemon's slot, never the resume's.
-        notices.daemon_failed(failed("split failed"));
-        assert_eq!(notices.text().as_deref(), Some("refused · split failed"));
     }
 
     #[test]
