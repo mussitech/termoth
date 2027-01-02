@@ -1,5 +1,6 @@
 //! Which windows the process has, and which of them an effect of the daemon is for.
 
+use std::path::Path;
 use std::rc::Rc;
 
 use termoth_protocol::PaneId;
@@ -25,6 +26,8 @@ pub enum Audience {
     Every,
     /// One window, once for the process: the first one open.
     First,
+    /// Each window but that one.
+    AllButFirst,
     /// The window that holds the pane; with none, the first one.
     Holder(PaneId),
     /// The window that asked; closed since, nobody.
@@ -42,6 +45,8 @@ struct WindowEntry<A> {
     /// Its workspaces, tabs and splits. Shared only with who is reading it: a change made while
     /// someone does goes to a copy of its own.
     tree: Rc<WorkspaceTree>,
+    /// When it was last in front, as a count: the higher, the later.
+    last_active: u64,
 }
 
 /// The open windows, in the order they opened.
@@ -49,6 +54,7 @@ struct WindowEntry<A> {
 pub struct Windows<A> {
     open: Vec<WindowEntry<A>>,
     last: u64,
+    activations: u64,
 }
 
 impl<A> Default for Windows<A> {
@@ -56,6 +62,7 @@ impl<A> Default for Windows<A> {
         Self {
             open: Vec::new(),
             last: 0,
+            activations: 0,
         }
     }
 }
@@ -68,8 +75,44 @@ impl<A> Windows<A> {
             key,
             address,
             tree: Rc::new(WorkspaceTree::new()),
+            last_active: 0,
         });
+        // A window opens in front.
+        self.activated(key);
         key
+    }
+
+    /// The window `key` came to the front.
+    pub fn activated(&mut self, key: WindowKey) {
+        let next = self.activations.saturating_add(1);
+        if let Some(entry) = self.open.iter_mut().find(|entry| entry.key == key) {
+            entry.last_active = next;
+            self.activations = next;
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.open.len()
+    }
+
+    #[must_use]
+    pub fn is_open(&self, key: WindowKey) -> bool {
+        self.entry(key).is_some()
+    }
+
+    /// The window for a terminal of `folder` that no window asked for: one with a workspace of
+    /// that folder, else any; of those, the one last in front.
+    #[must_use]
+    pub fn home_of(&self, folder: &Path) -> Option<WindowKey> {
+        let has = |entry: &WindowEntry<A>| {
+            let projects = entry.tree.projects();
+            projects.iter().any(|project| project.root_path == folder)
+        };
+        self.open
+            .iter()
+            .max_by_key(|entry| (has(entry), entry.last_active))
+            .map(|entry| entry.key)
     }
 
     pub fn close(&mut self, key: WindowKey) {
@@ -130,11 +173,12 @@ impl<A> Windows<A> {
     /// Whether the window `key` is one an effect for `audience` is for.
     #[must_use]
     pub fn receives(&self, key: WindowKey, audience: Audience) -> bool {
-        let open = |key: &WindowKey| self.entry(*key).is_some();
+        let open = |key: &WindowKey| self.is_open(*key);
         let first = self.open.first().map(|entry| entry.key);
         let one = match audience {
             Audience::Every => return open(&key),
             Audience::First => first,
+            Audience::AllButFirst => return open(&key) && first != Some(key),
             Audience::Holder(pane) => self.holder(pane).or(first),
             Audience::Asker(asker) => Some(asker).filter(open),
             Audience::AskerOrFirst(asker) => Some(asker).filter(open).or(first),

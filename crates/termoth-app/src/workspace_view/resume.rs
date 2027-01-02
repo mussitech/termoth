@@ -674,7 +674,8 @@ impl WorkspaceView {
             let Some(workspace) = at.and_then(|at| saved.get_mut(at)).map(std::mem::take) else {
                 continue;
             };
-            let in_tree = |pane| tree.contains_pane(pane);
+            let model = self.app.model.read(cx);
+            let in_tree = |pane| model.windows().holder(pane).is_some();
             let tabs = self
                 .shared
                 .read(cx)
@@ -884,7 +885,7 @@ impl WorkspaceView {
             shared.resume.lists_after = Some(Instant::now());
             shared.resume.spawning.take()
         });
-        if self.tree(cx).contains_pane(pane_id) {
+        if self.is_placed(pane_id, cx) {
             // The same tag was asked for before: this terminal got its tab meanwhile.
             if let Some((serial, old)) = asked {
                 if let Some(title) = self.shared.update(cx, |shared, _| {
@@ -932,11 +933,16 @@ impl WorkspaceView {
         live: &HashMap<PaneId, PaneSummary>,
         cx: &mut App,
     ) -> BTreeSet<PaneId> {
-        let tree = &self.tree(cx);
+        let model = self.app.model.read(cx);
+        let placed: HashSet<PaneId> = live
+            .keys()
+            .copied()
+            .filter(|pane| model.windows().holder(*pane).is_some())
+            .collect();
         let free = |pane: PaneId| {
             live.get(&pane)
                 .is_some_and(|pane| !matches!(pane.status, PaneStatus::Exited { .. }))
-                && !tree.contains_pane(pane)
+                && !placed.contains(&pane)
         };
         self.shared.update(cx, |shared, _| {
             let recorded = shared.resume.settle(free);
@@ -999,7 +1005,7 @@ impl WorkspaceView {
                 continue;
             };
             let pane = PaneId(pane);
-            if self.tree(cx).contains_pane(pane) {
+            if self.is_placed(pane, cx) {
                 continue;
             }
             ids.insert(*old, pane);
@@ -1496,6 +1502,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Ok(MthopResumeOutcome::Started(new_pane)) = &outcome {
+            self.take_from_other_windows(*new_pane, cx);
+        }
         match outcome {
             Ok(MthopResumeOutcome::Started(new_pane))
             | Ok(MthopResumeOutcome::Refused(MthopResumeRefusal::AlreadyResuming(Some(

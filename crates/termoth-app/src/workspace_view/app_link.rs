@@ -7,7 +7,9 @@ use termoth_protocol::PaneId;
 use termoth_ui::layout::{LayoutError, ProjectId, TabId};
 
 use super::WorkspaceView;
-use crate::app_model::{AppLink, AppModel, ChoiceFields, Choices, ModelEvent, ShowsChoices};
+use crate::app_model::{
+    AppLink, AppModel, ChoiceFields, Choices, ModelEvent, ShowsChoices, WindowKey,
+};
 
 impl ShowsChoices for WorkspaceView {
     fn link(&mut self) -> &mut AppLink {
@@ -59,6 +61,15 @@ impl WorkspaceView {
         match event {
             ModelEvent::Choices => self.take_choices(model.read(cx).choices().clone(), cx),
             ModelEvent::Git => cx.notify(),
+            ModelEvent::Placed {
+                window: home,
+                keyless,
+            } => {
+                if *home == self.win.key {
+                    self.show_placed(*keyless, window, cx);
+                }
+            }
+            ModelEvent::PaneMoved => self.release_moved_canvases(window, cx),
             ModelEvent::Asks { from, before } => self.follow_asks(*from, before, cx),
             ModelEvent::ConnectionReset { from } => self.follow_connection_reset(*from, window, cx),
             ModelEvent::Monitor => {
@@ -77,9 +88,11 @@ impl WorkspaceView {
         self.ids.tab()
     }
 
-    /// Adds a workspace with one tab. An id the tree already holds is passed over.
+    /// Adds a workspace with one tab to the window `key`. An id the tree already holds is passed
+    /// over.
     pub(super) fn add_workspace(
         &mut self,
+        key: WindowKey,
         name: &str,
         root: &Path,
         title: &str,
@@ -88,7 +101,7 @@ impl WorkspaceView {
     ) -> Option<ProjectId> {
         loop {
             let (project, tab) = (self.alloc_project_id(), self.alloc_tab_id());
-            match self.edit_tree(cx, |tree| {
+            match self.edit_tree_of(key, cx, |tree| {
                 tree.add_project(project, name, root, tab, title, pane)
             }) {
                 Ok(()) => return Some(project),
@@ -123,9 +136,11 @@ impl WorkspaceView {
         }
     }
 
-    /// Adds a tab to `project`. `false` when it could not be, as when the workspace has gone.
+    /// Adds a tab to `project` of the window `key`. `false` when it could not be, as when the
+    /// workspace has gone.
     pub(super) fn add_tab_to(
         &mut self,
+        key: WindowKey,
         project: ProjectId,
         title: &str,
         pane: PaneId,
@@ -133,7 +148,7 @@ impl WorkspaceView {
     ) -> bool {
         loop {
             let tab = self.alloc_tab_id();
-            match self.edit_tree(cx, |tree| tree.add_tab(project, tab, title, pane)) {
+            match self.edit_tree_of(key, cx, |tree| tree.add_tab(project, tab, title, pane)) {
                 Ok(()) => return true,
                 Err(LayoutError::DuplicateTab(_)) => {}
                 Err(err) => {

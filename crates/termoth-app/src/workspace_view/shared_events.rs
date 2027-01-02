@@ -14,7 +14,7 @@ use super::{DaemonNotice, daemon_error_notice, path_drop, quota, watch_path};
 use crate::chrome::footer::DaemonConnectionState;
 use crate::control_plane_state::DEFAULT_TIMELINE_LIMIT;
 use crate::control_plane_state::PaneAttentionState;
-use crate::runtime::{DaemonBuild, DaemonUiEvent};
+use crate::runtime::{DaemonBuild, DaemonUiEvent, same_daemon};
 
 impl SharedState {
     /// Takes a daemon event into the shared state and lists, in order, what it asks of the
@@ -64,6 +64,11 @@ impl SharedState {
                 self.agent_bar.panes.forget_reports();
                 self.reset_connection_tracking(cx);
                 self.quota = quota::QuotaState::default();
+                // Before the rest, as another daemon may give the same ids to other terminals.
+                if existing_panes.is_empty() || !same_daemon(self.layout_daemon, daemon, restarted)
+                {
+                    effects.push(WindowEffect::DropTree);
+                }
                 effects.push(WindowEffect::Connected(Box::new(Connection {
                     existing_panes,
                     pane_tags,

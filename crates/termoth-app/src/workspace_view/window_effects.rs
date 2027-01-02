@@ -70,6 +70,8 @@ pub(super) enum WindowEffect {
         /// `false` for a failed attempt of a connection that was never the active one.
         reset: bool,
     },
+    /// The terminals a window held are of a daemon that is gone.
+    DropTree,
     /// The saved layout and the live terminals become the tree.
     Connected(Box<Connection>),
     /// Terminals listed again, to find those that have no tab.
@@ -156,6 +158,8 @@ impl WindowEffect {
             | Self::TimelineChanged
             | Self::HookRows
             | Self::Redraw => Audience::Every,
+            // The first window drops its own while it rebuilds.
+            Self::DropTree => Audience::AllButFirst,
             // Handled once: the first window places what other windows do not hold.
             // shortcut: it alone rebuilds from the saved layout, autosaves and opens saved
             // tabs; step 4c does that for every window.
@@ -204,6 +208,7 @@ impl WindowEffect {
                 reset: *reset,
             },
             Self::DropPane(dropped) => Self::DropPane(dropped.clone()),
+            Self::DropTree => Self::DropTree,
             Self::SessionsChanged => Self::SessionsChanged,
             Self::AsksChanged { before, resolved } => Self::AsksChanged {
                 before: before.clone(),
@@ -304,6 +309,7 @@ impl WorkspaceView {
                     self.find_disconnected(cx);
                 }
             }
+            WindowEffect::DropTree => self.drop_tree(window, cx),
             WindowEffect::Connected(connection) => self.show_connection(*connection, window, cx),
             WindowEffect::ListedPanes { panes, live } => {
                 self.show_listed_panes(panes, &live, window, cx);
@@ -344,6 +350,11 @@ impl WorkspaceView {
                     self.win
                         .control_plane
                         .asks_changed(&self.shared.read(cx).control_plane);
+                }
+                // shortcut: only with a second window, so that one window is as before.
+                if self.app.model.read(cx).windows().len() > 1 {
+                    let pending = &self.shared.read(cx).control_plane.pending_asks;
+                    self.win.question_dismiss.close_stale_dialog(pending);
                 }
                 self.prune_agent_view_expanded_ask(cx);
                 self.arm_asks_hub_action_guard_if_shifted(Some(&before), cx);
