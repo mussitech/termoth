@@ -8,12 +8,12 @@ use gpui::{AnyWindowHandle, App, Context, Modifiers, ScrollHandle, Task, WeakEnt
 use termoth_protocol::PaneId;
 
 use super::reduced_motion::Motion;
-use super::{DaemonConnectionState, JumpTrigger, WorkspaceView, unix_now_ms};
+use super::{DaemonConnectionState, JumpTrigger, WorkspaceView};
 use crate::chrome::attention_rows::{AttentionCommand, AttentionControl, AttentionModel};
 use crate::chrome::scroll_hint::FADE_DEPTH_PX;
 use crate::chrome::terminal_font_rows::TerminalControl;
 use crate::control_plane_state::SettingsSection;
-use crate::notify::{Clicked, Notice, Notifier, Now, clicked, waits};
+use crate::notify::{Clicked, Notice, Notifier, clicked, waits};
 use crate::notify_windows::SharedWindows;
 use crate::reduced_motion::MotionChoice;
 use crate::state_persist::default_ui_state_path;
@@ -223,11 +223,12 @@ impl WorkspaceView {
         let Some(connection) = self.control_plane.active_connection_generation() else {
             return;
         };
-        let answering: Vec<PaneId> = self
+        let answering: Vec<(PaneId, Option<u64>)> = self
             .panes
             .keys()
             .copied()
             .filter(|&pane| self.agent_kind(pane).is_some() && self.pane_needs_you(pane).is_some())
+            .map(|pane| (pane, self.agent_bar.panes.waiting_at(pane)))
             .collect();
         let waits = waits(&self.control_plane.pending_asks, &answering, |pane| {
             let workspace = pane.and_then(|pane| {
@@ -243,10 +244,7 @@ impl WorkspaceView {
         });
         let run = self.daemon_run();
         let notices = self.notifications.notifier.update(
-            Now {
-                at: Instant::now(),
-                unix_ms: unix_now_ms(),
-            },
+            Instant::now(),
             run,
             connection,
             &waits,

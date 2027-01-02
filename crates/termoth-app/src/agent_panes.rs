@@ -195,11 +195,22 @@ impl AgentPanes {
     /// What the agent now in the terminal reported: nothing from before its process started.
     #[must_use]
     pub fn reported(&self, pane: PaneId) -> Option<Reported> {
+        self.report(pane).map(|report| report.reported)
+    }
+
+    /// When the agent last said it waits, by the daemon's clock, so the same in every window.
+    #[must_use]
+    pub fn waiting_at(&self, pane: PaneId) -> Option<u64> {
+        self.report(pane)
+            .filter(|report| report.reported == Reported::Waiting)
+            .map(|report| report.at_ms)
+    }
+
+    fn report(&self, pane: PaneId) -> Option<&Report> {
         let started_ms = self.panes.get(&pane)?.started_ms?;
         self.reports
             .get(&pane)
             .filter(|report| report.at_ms >= started_ms)
-            .map(|report| report.reported)
     }
 }
 
