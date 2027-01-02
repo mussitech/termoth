@@ -52,6 +52,8 @@ pub enum SelectionMode {
     Word,
     /// Triple-click full-row selection.
     Line,
+    /// A rectangle of cells, each row its own line.
+    Block,
 }
 
 /// Active viewport selection bounded by an anchor and head [`GridPoint`].
@@ -79,6 +81,12 @@ impl TerminalSelection {
         }
     }
 
+    /// The columns of a rectangle, whichever corner it was drawn from.
+    fn block_columns(&self) -> (u16, u16) {
+        let (a, b) = (self.anchor.col, self.head.col);
+        (a.min(b), a.max(b))
+    }
+
     /// Returns `true` when the cell at `(row, col)` falls inside this selection.
     #[must_use]
     pub fn contains(&self, row: u16, col: u16) -> bool {
@@ -88,6 +96,10 @@ impl TerminalSelection {
         }
         if self.mode == SelectionMode::Line {
             return true;
+        }
+        if self.mode == SelectionMode::Block {
+            let (left, right) = self.block_columns();
+            return col >= left && col <= right;
         }
         if start.row == end.row {
             col >= start.col && col <= end.col
@@ -107,6 +119,10 @@ impl TerminalSelection {
             return None;
         }
         let max_col = cols.checked_sub(1)?;
+        if self.mode == SelectionMode::Block {
+            let (left, right) = self.block_columns();
+            return Some((left.min(max_col), right.min(max_col)));
+        }
         let whole = self.mode == SelectionMode::Line;
         let low = if !whole && row == start.row {
             start.col.min(max_col)
@@ -253,7 +269,8 @@ impl TerminalSelection {
                 cursor_col = cursor_col.max(cell.col_end);
             }
 
-            let join_wrapped = row.soft_wrapped && row_idx < end_row;
+            let join_wrapped =
+                row.soft_wrapped && row_idx < end_row && self.mode != SelectionMode::Block;
             let piece = if join_wrapped {
                 line.as_str()
             } else {

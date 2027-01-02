@@ -1328,7 +1328,7 @@ impl TerminalCanvas {
             return;
         };
 
-        self.press_selection(grid_pt, event.click_count, event.modifiers.shift);
+        self.press_selection(grid_pt, event.click_count, event.modifiers);
         self.scrolling.pointer = event.position;
         cx.notify();
     }
@@ -1343,18 +1343,24 @@ impl TerminalCanvas {
         }
     }
 
-    fn press_selection(&mut self, at: GridPoint, clicks: usize, extend: bool) {
+    /// `Shift` extends what is selected; `Alt` (`Option`) starts a rectangle.
+    fn press_selection(&mut self, at: GridPoint, clicks: usize, mods: Modifiers) {
         let screen = self.screen();
         let next = match clicks {
             0 | 1 => {
                 let at = screen.point(at);
-                if extend
+                if mods.shift
                     && let Some(mut held) = self.selection.clone().filter(|held| held.active)
                     && held.set(held.anchor, at, screen)
                 {
                     Some(held)
                 } else {
-                    HeldSelection::new(at, at, SelectionMode::Normal, screen)
+                    let mode = if mods.alt {
+                        SelectionMode::Block
+                    } else {
+                        SelectionMode::Normal
+                    };
+                    HeldSelection::new(at, at, mode, screen)
                 }
             }
             clicks => {
@@ -1393,7 +1399,7 @@ impl TerminalCanvas {
         let screen = self.screen();
         let at = screen.point(grid_pt);
         let (anchor, head) = match held.mode {
-            SelectionMode::Normal => (held.anchor, at),
+            SelectionMode::Normal | SelectionMode::Block => (held.anchor, at),
             SelectionMode::Word => {
                 let (start, end) = TerminalSelection::word_at(&self.viewport, grid_pt).normalized();
                 let word = held.word.unwrap_or((held.anchor, held.head));
