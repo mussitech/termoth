@@ -228,7 +228,7 @@ impl fmt::Debug for WindowEffect {
 
 /// What a connection change does to a window's place in Pending Asks. The field keeps a reason
 /// typed there, for when its approval is listed again.
-fn leave_connection(view: &mut ControlPlaneView, deny: &mut DenyField, reset: bool) {
+pub(super) fn leave_connection(view: &mut ControlPlaneView, deny: &mut DenyField, reset: bool) {
     deny.close(&view.asks_hub.deny_reason_draft);
     view.asks_hub.clear_deny_reason_draft();
     if reset {

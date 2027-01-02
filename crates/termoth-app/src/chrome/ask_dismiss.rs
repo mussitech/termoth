@@ -161,6 +161,17 @@ impl DismissDialog {
         Some(dialog)
     }
 
+    /// Whether every question it can list is still one of `asks`.
+    #[must_use]
+    pub fn all_pending(&self, asks: &[PendingAskSummary]) -> bool {
+        self.targets.iter().all(|target| {
+            asks.iter().any(|ask| {
+                ask.ask_id == target.request.ask_id
+                    && ask.created_at_ms == target.request.created_at_ms
+            })
+        })
+    }
+
     /// The ages that take any question, each with how many.
     #[must_use]
     pub fn choices(&self) -> Vec<(ForgetAge, usize)> {

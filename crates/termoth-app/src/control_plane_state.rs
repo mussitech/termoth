@@ -13,8 +13,11 @@ use termoth_protocol::{
 use termoth_redact::Redactor;
 use termoth_theme::CursorState;
 
+use crate::app_model::WindowKey;
+
 mod view;
 pub use view::ControlPlaneView;
+mod windows;
 
 /// Transparent alias for [`PendingAskPriority`] used across control-plane state helpers.
 pub type AskPriority = PendingAskPriority;
@@ -206,6 +209,8 @@ pub struct Resolution {
     /// Shown or answered here.
     tracked: bool,
     applied_before: bool,
+    /// The window the person answered it in; `None` when it ended some other way.
+    answered_in: Option<WindowKey>,
 }
 
 impl fmt::Debug for Resolution {
@@ -368,6 +373,10 @@ pub struct ControlPlaneState {
     pub hook_events_failed: bool,
     pub in_flight_resolutions: BTreeSet<ApprovalId>,
     pub snapshot_generation: u64,
+    /// Which window sent the latest answer to each approval, for its result to be shown there.
+    /// In the order they were sent.
+    answered: VecDeque<(ApprovalId, WindowKey)>,
+    windows: BTreeMap<WindowKey, windows::WindowShows>,
     active_connection_generation: Option<u64>,
     latest_event_seq: u64,
     last_snapshot_seq: Option<u64>,
@@ -800,7 +809,11 @@ impl ControlPlaneState {
     }
 
     /// Locks `ask_id` for one resolution, with the digest it is to be resolved against.
-    fn lock_resolution(&mut self, ask_id: &str) -> Option<(ApprovalId, [u8; 32])> {
+    fn lock_resolution(
+        &mut self,
+        ask_id: &str,
+        window: WindowKey,
+    ) -> Option<(ApprovalId, [u8; 32])> {
         let ask = self.pending_asks.iter().find(|ask| ask.ask_id == ask_id)?;
         if !is_ask_resolvable(ask) {
             return None;
@@ -809,6 +822,11 @@ impl ControlPlaneState {
         let expected_payload_sha256 = ask.payload_sha256?;
         if !self.in_flight_resolutions.insert(approval_id) {
             return None;
+        }
+        self.answered.retain(|&(id, _)| id != approval_id);
+        self.answered.push_back((approval_id, window));
+        while self.answered.len() > MAX_PENDING_ASKS {
+            self.answered.pop_front();
         }
         self.bump_generation();
         Some((approval_id, expected_payload_sha256))
@@ -900,6 +918,11 @@ impl ControlPlaneState {
             detail,
             tracked: true,
             applied_before,
+            answered_in: self
+                .answered
+                .iter()
+                .find(|&&(id, _)| id == approval_id)
+                .map(|&(_, window)| window),
         }
     }
 
@@ -932,6 +955,9 @@ impl ControlPlaneState {
         }
 
         self.bump_generation();
+        for window in self.windows.values_mut() {
+            window.timeline.take_if(|filter| *filter == pane_id);
+        }
         let of_pane = self.timeline_pane == Some(pane_id);
         if of_pane {
             self.set_timeline_pane(None);
@@ -953,6 +979,10 @@ impl ControlPlaneState {
         self.mthop_bus = None;
         self.timeline.clear();
         self.timeline_pane = None;
+        for window in self.windows.values_mut() {
+            window.timeline = None;
+        }
+        self.answered.clear();
         self.hook_events.clear();
         self.hook_deciders.clear();
         self.hook_instance = None;
@@ -1411,6 +1441,94 @@ mod tests {
         );
         state.apply_pending_asks(Vec::new(), 4);
         assert_eq!(state.view.asks_hub.selected_ask_id, None);
+    }
+
+    #[test]
+    fn one_answer_for_two_windows() {
+        use crate::chrome::ask_dismiss::{DismissDialog, DismissTarget, dismiss_targets};
+        use crate::chrome::daemon_restart::PressGuard;
+
+        let mut windows = crate::app_model::Windows::default();
+        let mut plane = ControlPlaneState::default();
+        let [mut first, mut second] =
+            [windows.open(()), windows.open(())].map(ControlPlaneView::for_window);
+        plane.apply_pending_asks(
+            vec![make_ask(
+                "approval-1",
+                PendingAskPriority::P1Approval,
+                PendingAskSource::HookApproval,
+                Some(PaneId(1)),
+                Some(ApprovalId(1)),
+                Some(sample_digest(1)),
+                1,
+            )],
+            1,
+        );
+        first.open_asks_hub(&plane);
+        second.open_asks_hub(&plane);
+
+        let sent = first.begin_resolution(&mut plane, "approval-1", ApprovalDecision::Approve);
+        assert!(sent.is_some());
+        let again = second.begin_resolution(&mut plane, "approval-1", ApprovalDecision::Deny);
+        assert!(again.is_none());
+
+        let resolved = plane.on_approval_resolved(ApprovalId(1), true, None, Some(2));
+        first.resolved(&plane, resolved.clone());
+        second.resolved(&plane, resolved);
+        assert_eq!(first.applied_feedback(), Some(ApprovalId(1)));
+        assert_eq!(second.asks_hub.last_feedback, None);
+        assert_eq!(second.asks_hub.selected_ask_id, None);
+
+        // The first window's failed answer is not turned into the second one's result.
+        let approval = make_ask(
+            "approval-2",
+            PendingAskPriority::P1Approval,
+            PendingAskSource::HookApproval,
+            Some(PaneId(1)),
+            Some(ApprovalId(2)),
+            Some(sample_digest(2)),
+            2,
+        );
+        let question = make_ask(
+            "mthop-1",
+            PendingAskPriority::P2Reply,
+            PendingAskSource::MthopMessage,
+            None,
+            None,
+            None,
+            3,
+        );
+        plane.apply_pending_asks(vec![approval, question.clone()], 3);
+        first.asks_changed(&plane);
+        second.asks_changed(&plane);
+        let sent = first.begin_resolution(&mut plane, "approval-2", ApprovalDecision::Approve);
+        assert!(sent.is_some());
+        let failed = plane.on_approval_resolution_outcome(
+            ApprovalId(2),
+            ResolutionFeedbackKind::Failed,
+            None,
+            None,
+        );
+        first.resolved(&plane, failed);
+        let sent = second.begin_resolution(&mut plane, "approval-2", ApprovalDecision::Deny);
+        assert!(sent.is_some());
+        let denied = plane.on_approval_resolved(ApprovalId(2), true, None, Some(4));
+        first.resolved(&plane, denied);
+        assert_eq!(first.asks_hub.last_feedback, None);
+
+        // A confirmation about a question the other window dismissed goes.
+        let targets = dismiss_targets(&plane.pending_asks, |ask| {
+            DismissTarget::new(ask, String::new(), None, "")
+        });
+        let presses = PressGuard::new(std::time::Instant::now());
+        let dialog = DismissDialog::one(targets, "mthop-1", 3, 0, presses);
+        assert!(
+            dialog
+                .as_ref()
+                .is_some_and(|d| d.all_pending(&plane.pending_asks))
+        );
+        second.drop_dismissed_questions(&mut plane, &[(question.ask_id, question.created_at_ms)]);
+        assert!(dialog.is_some_and(|d| !d.all_pending(&plane.pending_asks)));
     }
 
     #[test]

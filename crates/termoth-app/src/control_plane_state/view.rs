@@ -10,11 +10,14 @@ use super::{
     Resolution, ResolutionFeedback, ResolutionFeedbackKind, SettingsSection, SurfaceMode,
     is_ask_resolvable, truncate_utf8,
 };
+use crate::app_model::WindowKey;
 use crate::chrome::card_preview::hides_text;
 use crate::exact_view::ExactTarget;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ControlPlaneView {
+    /// The window this is the view of.
+    window: WindowKey,
     pub surface_mode: SurfaceMode,
     pub asks_hub: PendingAsksHubState,
     /// Settings has a tab.
@@ -27,6 +30,14 @@ pub struct ControlPlaneView {
 }
 
 impl ControlPlaneView {
+    #[must_use]
+    pub fn for_window(window: WindowKey) -> Self {
+        Self {
+            window,
+            ..Self::default()
+        }
+    }
+
     /// Lets go of what was of the connection that ended or was replaced.
     pub fn connection_reset(&mut self) {
         self.timeline_filter_pane = None;
@@ -46,13 +57,21 @@ impl ControlPlaneView {
             detail,
             tracked,
             applied_before,
+            answered_in,
         } = resolution;
+        // An answer given in another window has its result there.
+        let mine = answered_in.is_none_or(|window| window == self.window);
         let shown = self
             .asks_hub
             .last_feedback
             .as_ref()
             .filter(|fb| fb.approval_id == approval_id);
-        if tracked || shown.is_some() {
+        if !mine {
+            // A band of an earlier answer here would take the other window's result.
+            if shown.is_some() {
+                self.asks_hub.last_feedback = None;
+            }
+        } else if tracked || shown.is_some() {
             let already_applied = applied_before
                 || shown.is_some_and(|fb| fb.kind == ResolutionFeedbackKind::Applied);
             let detail = match kind {
@@ -72,7 +91,7 @@ impl ControlPlaneView {
                 });
             }
         }
-        if kind == ResolutionFeedbackKind::Failed {
+        if mine && kind == ResolutionFeedbackKind::Failed {
             // The card is still there to be decided.
             self.asks_hub.follow = None;
         }
@@ -188,7 +207,7 @@ impl ControlPlaneView {
             return false;
         }
         self.timeline_filter_pane = pane_id;
-        plane.set_timeline_pane(pane_id);
+        plane.set_window_timeline(self.window, pane_id);
         true
     }
 
@@ -204,7 +223,7 @@ impl ControlPlaneView {
         ask_id: &str,
         decision: ApprovalDecision,
     ) -> Option<PendingResolutionRequest> {
-        let (approval_id, expected_payload_sha256) = plane.lock_resolution(ask_id)?;
+        let (approval_id, expected_payload_sha256) = plane.lock_resolution(ask_id, self.window)?;
         let selected = self.asks_hub.selected_ask_id.as_deref() == Some(ask_id);
         self.asks_hub.follow = plane
             .pending_asks
