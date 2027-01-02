@@ -3254,12 +3254,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_where_held(pane_id, cx) {
-            return;
-        }
         // Judged before the tab is added, which may make it the active one.
         let follow =
             resume_takes_focus(asked, self.person_at(cx), self.has_modal_or_inline_focus());
+        if self.is_held_elsewhere(pane_id, cx) {
+            // Raising it takes the keyboard from whatever window the person is in.
+            if follow && window.is_window_active() {
+                self.show_where_held(pane_id, cx);
+            }
+            return;
+        }
         if !self.tree(cx).contains_pane(pane_id) {
             let summary = match pane {
                 ResumedPane::Listed(summary) => summary,

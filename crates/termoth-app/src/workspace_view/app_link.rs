@@ -72,7 +72,12 @@ impl WorkspaceView {
             ModelEvent::Show { window: home, pane } => {
                 if *home == self.win.key {
                     window.activate_window();
+                    // Asked for from another window: what is being written here stays.
+                    let draft = std::mem::take(&mut self.win.agent_composer_draft);
+                    let target = self.win.agent_composer_target;
                     self.jump_to_pane(*pane, JumpTrigger::Pointer, window, cx);
+                    self.win.agent_composer_draft = draft;
+                    self.win.agent_composer_target = target;
                 }
             }
             ModelEvent::PaneMoved => self.release_moved_canvases(window, cx),

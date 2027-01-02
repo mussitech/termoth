@@ -1572,7 +1572,10 @@ impl WorkspaceView {
         let now = self.person_at(cx);
         let follow = resume_takes_focus(pending.asked, now, self.has_modal_or_inline_focus());
         // One another window holds stays there, and the shell here stays too.
-        let elsewhere = self.show_where_held(new_pane, cx);
+        let elsewhere = self.is_held_elsewhere(new_pane, cx);
+        if elsewhere && follow && window.is_window_active() {
+            self.show_where_held(new_pane, cx);
+        }
         // A list of terminals may have been faster and given it a tab. One the person has named,
         // pinned or split stays, and is gone to instead.
         let arranged = self
