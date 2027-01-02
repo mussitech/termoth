@@ -19,6 +19,7 @@ mod widgets;
 use std::fmt;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle,
     Size, StatefulInteractiveElement, Styled, WindowTextSystem, div, px,
@@ -228,7 +229,11 @@ pub fn render_agent_view(
                 .bg(theme.colors.carvao)
                 .border_t_1()
                 .border_color(chrome_hairline(theme))
-                .child(bar.w(px(width)).border_t_0())
+                // A narrow bar keeps the whole column, so that its buttons stay on one row.
+                .child(
+                    bar.border_t_0()
+                        .when(width >= NARROW_PX, |bar| bar.w(px(width))),
+                )
         }))
         .child(composer_bar::composer_bar(theme, model, column, actions));
 
