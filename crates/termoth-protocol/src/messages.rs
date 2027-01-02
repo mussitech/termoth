@@ -77,6 +77,13 @@ pub const CLEAR_PANE_MIN_MINOR: u16 = 24;
 /// [`ClientMessage::AcceptClipboardWrites`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
 pub const CLIPBOARD_WRITE_MIN_MINOR: u16 = 24;
 
+/// First [`DaemonMessage::Pong`] `proto_minor` of a daemon that answers
+/// [`ClientMessage::ReadPaneText`]. Same rule as [`DAEMON_INFO_MIN_MINOR`].
+pub const PANE_TEXT_MIN_MINOR: u16 = 24;
+
+/// Most text one [`DaemonMessage::PaneText`] holds; older history is left out.
+pub const MAX_PANE_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Largest text a program may put on the clipboard.
 pub const MAX_CLIPBOARD_WRITE_BYTES: usize = 256 * 1024;
 
@@ -1303,6 +1310,12 @@ pub enum ClientMessage {
     /// This connection takes [`DaemonMessage::ClipboardWrite`] for the panes it is attached to.
     /// Send only when the daemon's `Pong` reports at least [`CLIPBOARD_WRITE_MIN_MINOR`].
     AcceptClipboardWrites,
+    /// Asks an attached pane for its history and screen as text, answered by
+    /// [`DaemonMessage::PaneText`]. Send only when the daemon's `Pong` reports at least
+    /// [`PANE_TEXT_MIN_MINOR`].
+    ReadPaneText {
+        pane_id: PaneId,
+    },
 }
 
 impl fmt::Debug for ClientMessage {
@@ -1395,6 +1408,10 @@ impl fmt::Debug for ClientMessage {
             Self::ReadAgentReports => f.write_str("ReadAgentReports"),
             Self::ReadAgentStates => f.write_str("ReadAgentStates"),
             Self::AcceptClipboardWrites => f.write_str("AcceptClipboardWrites"),
+            Self::ReadPaneText { pane_id } => f
+                .debug_struct("ReadPaneText")
+                .field("pane_id", pane_id)
+                .finish(),
             Self::ClearPane { pane_id } => f
                 .debug_struct("ClearPane")
                 .field("pane_id", pane_id)
@@ -1518,6 +1535,7 @@ impl ClientMessage {
             | Self::ReadAgentStates
             | Self::ClearPane { .. }
             | Self::AcceptClipboardWrites
+            | Self::ReadPaneText { .. }
             | Self::ListMthopSessionAccounts
             | Self::SetDaemonSettings(_)
             | Self::GetDaemonSettings
@@ -1691,6 +1709,13 @@ pub enum DaemonMessage {
         pane_id: PaneId,
         text: String,
     },
+    /// Reply to [`ClientMessage::ReadPaneText`].
+    PaneText {
+        pane_id: PaneId,
+        text: String,
+        /// The oldest of the history did not fit in [`MAX_PANE_TEXT_BYTES`].
+        truncated: bool,
+    },
 }
 
 impl fmt::Debug for DaemonMessage {
@@ -1701,6 +1726,16 @@ impl fmt::Debug for DaemonMessage {
                 .debug_struct("ClipboardWrite")
                 .field("pane_id", pane_id)
                 .field("bytes", &text.len())
+                .finish(),
+            Self::PaneText {
+                pane_id,
+                text,
+                truncated,
+            } => f
+                .debug_struct("PaneText")
+                .field("pane_id", pane_id)
+                .field("bytes", &text.len())
+                .field("truncated", truncated)
                 .finish(),
             Self::FindResult { pane_id, .. } => f
                 .debug_struct("FindResult")
@@ -1893,14 +1928,17 @@ impl DaemonMessage {
     /// Returns the recommended IPC [`Lane`] for this daemon message.
     pub const fn default_lane(&self) -> Lane {
         match self {
-            Self::PaneAttached { .. } | Self::TimelineList { .. } => Lane::Snapshot,
+            // Clipboard text too: it must not go ahead of control messages nor fill their queue.
+            Self::PaneAttached { .. }
+            | Self::TimelineList { .. }
+            | Self::ClipboardWrite { .. }
+            | Self::PaneText { .. } => Lane::Snapshot,
             Self::RenderDelta(_) => Lane::RenderDelta,
             Self::PaneStatusUpdate(_)
             | Self::ApprovalRequest(_)
             | Self::ApprovalResolved { .. }
             | Self::ApprovalSubmissionOutcome { .. }
             | Self::HookEventNotice(_)
-            | Self::ClipboardWrite { .. }
             | Self::HookEventsList { .. }
             | Self::HookHistoryList(_)
             | Self::ExactCommand { .. }

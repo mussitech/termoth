@@ -1158,6 +1158,24 @@ async fn dispatch_client_message(
                 Err(err) => optional_reply(req_id, error_reply("clear_failed", &err)),
             }
         }
+        ClientMessage::ReadPaneText { pane_id } => {
+            // Only who sees the pane reads it.
+            let handle = state.get_pane(pane_id);
+            let Some(handle) = handle.filter(|_| panes.attached.contains(&pane_id)) else {
+                return optional_reply(req_id, pane_not_found_reply(pane_id));
+            };
+            match handle.text().await {
+                Ok((text, truncated)) => optional_reply(
+                    req_id,
+                    DaemonMessage::PaneText {
+                        pane_id,
+                        text,
+                        truncated,
+                    },
+                ),
+                Err(err) => optional_reply(req_id, error_reply("read_text_failed", &err)),
+            }
+        }
         ClientMessage::FindInPane {
             pane_id,
             query,

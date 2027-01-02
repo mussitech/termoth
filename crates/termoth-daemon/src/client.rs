@@ -14,9 +14,9 @@ use termoth_protocol::{
     MthopBusState, MthopDismissReply, MthopDismissRequest, MthopDismissSupport, MthopForgetRequest,
     MthopForgetResult, MthopPeerLocated, MthopPeerSummary, MthopQuota, MthopResumable,
     MthopResumeOutcome, MthopResumeRequest, MthopSessionAccount, PANE_TAGS_MIN_MINOR,
-    PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary, PaneWait,
-    PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest, SubmitApprovalRequest,
-    TerminalSize, TimelineEventSummary, encode_frame,
+    PANE_TEXT_MIN_MINOR, PANE_WAITS_MIN_MINOR, PackSummary, PaneId, PanePidInfo, PaneSummary,
+    PaneWait, PendingAskSummary, SCROLL_MIN_MINOR, ScrollTo, SpawnPaneRequest,
+    SubmitApprovalRequest, TerminalSize, TimelineEventSummary, encode_frame,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -618,6 +618,31 @@ impl DaemonClient {
         Ok(true)
     }
 
+    /// Whether the daemon is known to answer [`Self::pane_text`].
+    #[must_use]
+    pub fn takes_pane_text(&self) -> bool {
+        self.daemon_minor
+            .get()
+            .is_some_and(|minor| *minor >= PANE_TEXT_MIN_MINOR)
+    }
+
+    /// An attached pane's history and screen as text, and whether the oldest was left out.
+    /// `None` from a daemon too old to read it.
+    pub async fn pane_text(&self, pane_id: PaneId) -> Result<Option<(String, bool)>, DaemonError> {
+        if self.daemon_minor().await? < PANE_TEXT_MIN_MINOR {
+            return Ok(None);
+        }
+        match self
+            .request(ClientMessage::ReadPaneText { pane_id })
+            .await?
+        {
+            DaemonMessage::PaneText {
+                text, truncated, ..
+            } => Ok(Some((text, truncated))),
+            other => Err(unexpected_reply("PaneText", &other)),
+        }
+    }
+
     /// Tells an attached pane what the person did with the mouse, without waiting for a reply.
     /// `false` from a daemon too old to take it.
     pub async fn mouse_input(
@@ -1119,6 +1144,7 @@ fn daemon_message_to_event(msg: DaemonMessage) -> Option<DaemonEvent> {
         | DaemonMessage::AgentStates { .. }
         | DaemonMessage::MthopSessionAccounts { .. }
         | DaemonMessage::FindResult { .. }
+        | DaemonMessage::PaneText { .. }
         | DaemonMessage::DaemonSettings(_) => None,
     }
 }
@@ -1135,6 +1161,7 @@ fn unexpected_reply(expected: &'static str, msg: &DaemonMessage) -> DaemonError 
         DaemonMessage::ApprovalResolved { .. } => "ApprovalResolved",
         DaemonMessage::HookEventNotice(_) => "HookEventNotice",
         DaemonMessage::ClipboardWrite { .. } => "ClipboardWrite",
+        DaemonMessage::PaneText { .. } => "PaneText",
         DaemonMessage::Error { .. } => "Error",
         DaemonMessage::Pong { .. } => "Pong",
         DaemonMessage::PaneList { .. } => "PaneList",

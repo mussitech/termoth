@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use termoth_protocol::{
     AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice,
-    MAX_CLIPBOARD_WRITE_BYTES, MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus, PaneStatusUpdate,
-    PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
+    MAX_CLIPBOARD_WRITE_BYTES, MAX_FRAME_BYTES, MAX_PANE_TEXT_BYTES, MouseInput, PaneId,
+    PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo, SpawnPaneRequest,
+    TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -140,6 +141,10 @@ enum ResizeOutcome {
 
 pub(crate) enum PaneCmd {
     Clear,
+    /// The history and screen as text, for the person to copy.
+    ReadText {
+        reply: oneshot::Sender<Result<(String, bool), DaemonError>>,
+    },
     Attach {
         req_id: u64,
         client_id: ClientId,
@@ -375,6 +380,7 @@ impl PaneHandle {
             mouse,
             bottom_after_alt: false,
             find: None,
+            clipboard: ClipboardPace::default(),
         };
 
         tokio::spawn(actor.run());
@@ -515,6 +521,17 @@ impl PaneHandle {
             .send(PaneCmd::Clear)
             .await
             .map_err(|_| DaemonError::PaneNotFound(self.pane_id))
+    }
+
+    /// The history and screen as text, and whether the oldest of it was left out.
+    pub(crate) async fn text(&self) -> Result<(String, bool), DaemonError> {
+        let gone = || DaemonError::PaneNotFound(self.pane_id);
+        let (reply, answer) = oneshot::channel();
+        self.cmd_tx
+            .send(PaneCmd::ReadText { reply })
+            .await
+            .map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())?
     }
 
     /// Asks for a search of the history. The receiver fails once it will not be answered.
@@ -971,6 +988,27 @@ struct PaneActor {
     /// The one search of the pane: its client, and the request still to answer. The engine holds
     /// that client's search and its mark, and no copy is kept: [`Self::end_find`] drops both.
     find: Option<FindJob>,
+    clipboard: ClipboardPace,
+}
+
+/// Between two clipboard writes of one pane.
+const CLIPBOARD_WRITE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The program's clipboard writes: only the latest waits, and they leave a few a second.
+#[derive(Default)]
+struct ClipboardPace {
+    waiting: Option<ClipboardText>,
+    sent_at: Option<Instant>,
+}
+
+impl ClipboardPace {
+    fn due(&self) -> Option<Instant> {
+        self.waiting.as_ref()?;
+        Some(
+            self.sent_at
+                .map_or_else(Instant::now, |at| at + CLIPBOARD_WRITE_INTERVAL),
+        )
+    }
 }
 
 struct FindJob {
@@ -1029,6 +1067,8 @@ impl PaneActor {
             let pointer_first = !std::mem::take(&mut pointer_last);
             let finding = self.find.as_ref().is_some_and(|job| job.waiting.is_some());
 
+            let clipboard_deadline = self.clipboard.due();
+
             tokio::select! {
                 biased;
 
@@ -1047,6 +1087,11 @@ impl PaneActor {
                             break;
                         }
                     }
+                }
+
+                // Before the output, which must not hold it back.
+                () = sleep_until_optional(clipboard_deadline), if clipboard_deadline.is_some() => {
+                    self.send_clipboard_write();
                 }
 
                 work = pointer_work(&scrolls, &mouse), if pointer_first => {
@@ -1102,6 +1147,9 @@ impl PaneActor {
                 () = tokio::task::yield_now(), if finding => self.find_slice(),
             }
         }
+
+        // A program may end right after its write.
+        self.send_clipboard_write();
 
         // In this order: who registers the pane and sees it not done is told of the exit later.
         let _ = self.done_tx.send(true);
@@ -1252,8 +1300,8 @@ impl PaneActor {
             }
         }
 
-        if let Some(ClipboardText(text)) = outcome.clipboard_write {
-            self.send_clipboard_write(text);
+        if outcome.clipboard_write.is_some() {
+            self.clipboard.waiting = outcome.clipboard_write.take();
         }
 
         for notice in outcome.hook_notices {
@@ -1304,6 +1352,11 @@ impl PaneActor {
             }
             PaneCmd::Clear => {
                 self.handle_clear();
+                None
+            }
+            PaneCmd::ReadText { reply } => {
+                let text = self.vt.all_text(MAX_PANE_TEXT_BYTES);
+                let _ = reply.send(text.map_err(DaemonError::from));
                 None
             }
             PaneCmd::Resize { size, reply } => {
@@ -1984,8 +2037,13 @@ impl PaneActor {
         }
     }
 
-    /// To the clients that asked for it. One that cannot take it now loses it.
-    fn send_clipboard_write(&self, text: String) {
+    /// Sends the waiting write to the clients that asked for it. It goes behind the control
+    /// messages, which it can so never push out; a client that cannot take it now loses it.
+    fn send_clipboard_write(&mut self) {
+        let Some(ClipboardText(text)) = self.clipboard.waiting.take() else {
+            return;
+        };
+        self.clipboard.sent_at = Some(Instant::now());
         let message = DaemonMessage::ClipboardWrite {
             pane_id: self.pane_id,
             text,
