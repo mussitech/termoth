@@ -271,6 +271,8 @@ impl DaemonState {
         let handle = reg.live.remove(&pane_id)?;
         reg.tags.remove(&pane_id);
         reg.closing.insert(pane_id, handle.clone());
+        // Under the panes' lock, so no client sees the pane closing and still approves.
+        self.control_plane.refuse_approvals_for(pane_id);
         Some(handle)
     }
 
@@ -481,7 +483,10 @@ impl DaemonServer {
                             biased;
                             _ = &mut shutdown_rx => self.state.request_shutdown(),
                             () = &mut shutdown_notified => {}
-                            () = &mut superseded => continue,
+                            () = &mut superseded => {
+                                control_plane.forget_closing_pane(pane_id);
+                                continue;
+                            }
                         }
                         // While the wait still holds its claims, so that none is released.
                         control_plane.refuse_all_pending();
