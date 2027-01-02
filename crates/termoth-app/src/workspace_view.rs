@@ -72,7 +72,7 @@ use termoth_ui::{
 };
 
 use self::agent_bar::AgentBar;
-pub(crate) use self::daemon_pump::{WindowAddress, pump_daemon_events};
+pub(crate) use self::daemon_pump::{WindowAddress, poll_pane_processes, pump_daemon_events};
 use self::deny_field::{DenyField, HubShortcut};
 use self::mthop_notice::MthopNotice;
 use self::new_terminals::NewTerminals;
@@ -666,10 +666,6 @@ impl WorkspaceView {
                         view.shared.read(cx).daemon_state,
                         DaemonConnectionState::Connected
                     ) {
-                        view.shared.read(cx).daemon.list_pane_pids();
-                        if view.shared.read(cx).agent_bar.panes.any() {
-                            view.shared.read(cx).daemon.read_agent_reports();
-                        }
                         let unsaved = view
                             .ui_state_saver
                             .as_deref()

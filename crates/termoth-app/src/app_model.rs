@@ -23,7 +23,7 @@ use crate::new_terminals::NewTerminalChoice;
 use crate::reduced_motion::MotionChoice;
 use crate::state_persist::{PersistedUiState, UiStateSaver, default_ui_state_path};
 use crate::terminal_font::TerminalFontChoice;
-use crate::workspace_view::{SharedState, WindowAddress, pump_daemon_events};
+use crate::workspace_view::{SharedState, WindowAddress, poll_pane_processes, pump_daemon_events};
 
 mod daemon_settings;
 mod live;
@@ -156,6 +156,7 @@ pub struct AppModel {
 struct Connected {
     shared: Entity<SharedState>,
     _pump: Task<()>,
+    _process_poll: Task<()>,
 }
 
 impl EventEmitter<ModelEvent> for AppModel {}
@@ -264,6 +265,7 @@ impl AppModel {
         self.connected = Some(Connected {
             shared: shared.clone(),
             _pump: pump,
+            _process_poll: poll_pane_processes(shared.downgrade(), cx),
         });
         shared
     }
