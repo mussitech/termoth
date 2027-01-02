@@ -35,6 +35,9 @@ pub use window_layout::{MAX_PERSISTED_WINDOWS, PersistedWindow};
 /// Maximum persisted `workspace-ui.json` payload size in bytes (`256 KiB`).
 pub const MAX_UI_STATE_BYTES: usize = 256 * 1024;
 
+/// Where a layout file that cannot be read is copied, beside it, before a save replaces it.
+const DAMAGED_UI_STATE_FILE: &str = "workspace-ui.damaged.json";
+
 /// Current JSON schema version for persisted workspace UI state.
 pub const UI_STATE_SCHEMA_VERSION: u32 = 1;
 
@@ -851,15 +854,24 @@ pub fn save_ui_state(path: &Path, state: &PersistedUiState) -> Result<(), StateP
 /// [`save_ui_state`], returning the bytes now in the file.
 fn write_state_file(path: &Path, state: &PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
     let redactor = shared_redactor()?;
-    let normalized = state.clone().normalized_with_redactor(redactor);
-    let payload = serde_json::to_vec_pretty(&normalized)?;
+    let payload = encode_ui_state(state.clone().normalized_with_redactor(redactor))?;
+
+    write_private_file(path, &payload)?;
+    Ok(payload)
+}
+
+/// The bytes of the file. The window layout is given up before a save is refused.
+fn encode_ui_state(mut state: PersistedUiState) -> Result<Vec<u8>, StatePersistError> {
+    let mut payload = serde_json::to_vec_pretty(&state)?;
+    if payload.len() > MAX_UI_STATE_BYTES && !state.windows.is_empty() {
+        state.drop_windows();
+        payload = serde_json::to_vec_pretty(&state)?;
+    }
     if payload.len() > MAX_UI_STATE_BYTES {
         return Err(StatePersistError::FileTooLarge {
             max: MAX_UI_STATE_BYTES,
         });
     }
-
-    write_private_file(path, &payload)?;
     Ok(payload)
 }
 
@@ -1169,8 +1181,12 @@ impl UiStateSaver {
     }
 
     fn without_worker(path: PathBuf) -> Self {
+        let found = read_state_file_if_present(&path).unwrap_or_default();
+        if let Some(raw) = &found {
+            keep_if_damaged(&path, raw);
+        }
         let shared = SaverShared {
-            file: Mutex::new(read_state_file_if_present(&path).unwrap_or_default()),
+            file: Mutex::new(found),
             ..SaverShared::default()
         };
         Self {
@@ -1351,6 +1367,17 @@ impl UiStateSaver {
 impl Drop for UiStateSaver {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// Copies a file that cannot be parsed, which would be read as defaults and then saved over.
+fn keep_if_damaged(path: &Path, raw: &[u8]) {
+    if parse_ui_state(raw).is_ok() {
+        return;
+    }
+    match write_private_file(&path.with_file_name(DAMAGED_UI_STATE_FILE), raw) {
+        Ok(()) => tracing::warn!("kept a copy of the unreadable workspace-ui.json"),
+        Err(err) => tracing::warn!(kind = err.kind(), "could not keep the unreadable layout"),
     }
 }
 
@@ -1993,6 +2020,69 @@ mod tests {
         assert_eq!(latest.state, Some(other));
         assert!(!saver.has_unsaved());
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_layout_is_kept_aside_before_any_save() -> Result<(), StatePersistError> {
+        let dir = env::temp_dir().join(format!("termoth-ui-damaged-{}", std::process::id()));
+        let path = dir.join("workspace-ui.json");
+        // One number out of range makes the whole file unreadable.
+        let damaged = br#"{"version":1,"sidebar_width":1e999,"workspaces":[]}"#;
+        write_private_file(&path, damaged)?;
+        let saver = UiStateSaver::without_worker(path.clone());
+        saver.schedule(PersistedUiState::default());
+        write_unsaved(&path, &saver.shared, false);
+        assert_eq!(load_ui_state(&path)?, PersistedUiState::default());
+        let aside = read_state_file(&dir.join(DAMAGED_UI_STATE_FILE))?;
+        assert_eq!(aside, damaged);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn window_data_never_costs_the_save_of_the_workspaces() -> Result<(), StatePersistError> {
+        let tab = PersistedTab {
+            custom_title: Some("t".repeat(MAX_WORKSPACE_NAME_CHARS)),
+            ..PersistedTab::default()
+        };
+        let mut state = PersistedUiState {
+            workspaces: vec![PersistedWorkspace::default(); 8],
+            ..PersistedUiState::default()
+        };
+        let size = |state: &PersistedUiState| serde_json::to_vec_pretty(state).map(|raw| raw.len());
+        // Sixteen tabs are less than what the windows below add.
+        let mut next = state.clone();
+        for at in 0.. {
+            if let Some(workspace) = next.workspaces.get_mut(at % 8) {
+                workspace.tabs.extend(vec![tab.clone(); 16]);
+            }
+            if size(&next)? > MAX_UI_STATE_BYTES {
+                break;
+            }
+            state = next.clone();
+        }
+        let mut windowed = state.clone();
+        for (id, workspace) in (0..).zip(&mut windowed.workspaces) {
+            workspace.window = Some(id);
+            windowed.windows.push(PersistedWindow {
+                id,
+                display: Some("0".repeat(64)),
+                frame: Some([i32::MAX; 4].into()),
+                ..PersistedWindow::default()
+            });
+        }
+        for id in 8..32 {
+            windowed.windows.push(PersistedWindow {
+                id,
+                display: Some("0".repeat(64)),
+                frame: Some([i32::MAX; 4].into()),
+                ..PersistedWindow::default()
+            });
+        }
+        assert!(size(&windowed)? > MAX_UI_STATE_BYTES);
+        let written: PersistedUiState = serde_json::from_slice(&encode_ui_state(windowed)?)?;
+        assert_eq!(written, state);
         Ok(())
     }
 }

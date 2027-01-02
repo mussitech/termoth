@@ -3,7 +3,7 @@
 //!
 //! Whatever is wrong here costs only the window layout, never a workspace.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -62,7 +62,8 @@ impl PersistedWindow {
             .frame
             .filter(|frame| frame.width > 0 && frame.height > 0);
         self.display = self.display.take().filter(|uuid| {
-            uuid.len() <= MAX_DISPLAY_CHARS
+            !uuid.is_empty()
+                && uuid.len() <= MAX_DISPLAY_CHARS
                 && uuid
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
@@ -94,19 +95,32 @@ impl PersistedUiState {
     pub(super) fn settle_windows(&mut self) {
         let mut seen = BTreeSet::new();
         self.windows.retain(|window| seen.insert(window.id));
-        let beyond: BTreeSet<u32> = self
-            .windows
-            .split_off(self.windows.len().min(MAX_PERSISTED_WINDOWS))
-            .iter()
-            .map(|window| window.id)
-            .collect();
+        // The front ones stay; the sort is stable, as the choice of the front one is.
+        let mut ranked: Vec<(u32, u32)> = self.windows.iter().map(|w| (w.order, w.id)).collect();
+        ranked.sort_by_key(|&(order, _)| order);
+        let over = ranked.split_off(ranked.len().min(MAX_PERSISTED_WINDOWS));
+        let beyond: BTreeSet<u32> = over.into_iter().map(|(_, id)| id).collect();
+        self.windows.retain(|window| !beyond.contains(&window.id));
         self.windows
             .iter_mut()
             .for_each(PersistedWindow::keep_usable);
 
+        // `active_workspace` counts the window's own workspaces, so it is read before others
+        // join them.
+        let shown: BTreeMap<u32, usize> = self
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let own = self.workspaces.iter().enumerate();
+                let mut own = own.filter(|(_, ws)| ws.window == Some(window.id));
+                let (at, _) = own.nth(window.active_workspace?)?;
+                Some((window.id, at))
+            })
+            .collect();
+
         let kept: BTreeSet<u32> = self.windows.iter().map(|window| window.id).collect();
         let front = self.front_window().map(|window| window.id);
-        let last = self.windows.last().map(|window| window.id);
+        let last = ranked.last().map(|&(_, id)| id);
         for workspace in &mut self.workspaces {
             workspace.window = match workspace.window {
                 Some(id) if kept.contains(&id) => Some(id),
@@ -121,33 +135,49 @@ impl PersistedUiState {
         self.windows.retain(|window| {
             used.contains(&window.id) || (used.is_empty() && front == Some(window.id))
         });
+        // The positions, now that every workspace is where it stays.
+        for window in &mut self.windows {
+            window.active_workspace = shown.get(&window.id).map(|&shown| {
+                let before = self.workspaces.iter().take(shown);
+                before.filter(|ws| ws.window == Some(window.id)).count()
+            });
+        }
         self.keep_one_active();
     }
 
     /// An app that knows nothing of windows expects one active workspace: the front window's.
+    /// It is the one the window says, else one already active, else its first.
     fn keep_one_active(&mut self) {
-        let Some((front, wanted)) = self
-            .front_window()
-            .map(|window| (window.id, window.active_workspace))
-        else {
+        let Some(front) = self.front_window().map(|window| window.id) else {
             return;
         };
-        let count = self
+        let own: Vec<bool> = self
             .workspaces
             .iter()
             .filter(|ws| ws.window == Some(front))
-            .count();
-        let wanted = wanted.filter(|&at| at < count);
+            .map(|ws| ws.active)
+            .collect();
+        let said = self.front_window().and_then(|w| w.active_workspace);
+        let shown = said.or_else(|| own.iter().position(|&active| active));
+        let shown = shown.or_else(|| (!own.is_empty()).then_some(0));
         let mut at = 0;
         for workspace in &mut self.workspaces {
-            if workspace.window != Some(front) {
-                workspace.active = false;
-                continue;
+            let in_front = workspace.window == Some(front);
+            workspace.active = in_front && shown == Some(at);
+            at += usize::from(in_front);
+        }
+        for window in &mut self.windows {
+            if window.id == front {
+                window.active_workspace = shown;
             }
-            if let Some(wanted) = wanted {
-                workspace.active = at == wanted;
-            }
-            at += 1;
+        }
+    }
+
+    /// Forgets the window layout, leaving every workspace.
+    pub(super) fn drop_windows(&mut self) {
+        self.windows.clear();
+        for workspace in &mut self.workspaces {
+            workspace.window = None;
         }
     }
 }
@@ -262,10 +292,40 @@ mod tests {
                     ..crate::state_persist::PersistedWorkspace::default()
                 });
         }
+        let mut front_last = crowded.clone();
+        for (at, window) in front_last.windows.iter_mut().enumerate() {
+            window.order = u32::try_from(40 - at).unwrap_or_default();
+        }
+        let front_last = front_last.normalized();
+        assert_eq!(front_last.windows.len(), MAX_PERSISTED_WINDOWS);
+        let front = front_last.front_window().map(|window| window.id);
+        assert_eq!(front, Some(39));
         let crowded = crowded.normalized();
         assert_eq!(crowded.windows.len(), MAX_PERSISTED_WINDOWS);
         let in_last = crowded.workspaces.iter().filter(|ws| ws.window == Some(31));
         assert_eq!((crowded.workspaces.len(), in_last.count()), (40, 9));
+        Ok(())
+    }
+
+    #[test]
+    fn the_front_window_shows_its_own_choice_and_always_has_one()
+    -> Result<(), crate::state_persist::StatePersistError> {
+        let shown = |said: &str| -> Result<Vec<String>, crate::state_persist::StatePersistError> {
+            // "a" names a window that is not there, and joins the front one ahead of its own.
+            let raw = format!(
+                r#"{{"version":1,"windows":[{{"id":1{said}}}],"workspaces":[
+                    {{"name":"a","root_path":"/a","window":9}},
+                    {{"name":"b","root_path":"/b","window":1}},
+                    {{"name":"c","root_path":"/c","window":1}}]}}"#
+            );
+            let state = parse_ui_state(raw.as_bytes())?;
+            assert_eq!(parse_ui_state(&serde_json::to_vec(&state)?)?, state);
+            let active = state.workspaces.into_iter().filter(|ws| ws.active);
+            Ok(active.map(|ws| ws.name).collect())
+        };
+        assert_eq!(shown(r#","active_workspace":1"#)?, ["c"]);
+        assert_eq!(shown("")?, ["a"]);
+        assert_eq!(shown(r#","active_workspace":7"#)?, ["a"]);
         Ok(())
     }
 }
