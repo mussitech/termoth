@@ -13,7 +13,7 @@ use termoth_ui::TermothTheme;
 use super::registry::{SettingId, SettingsSection};
 use super::row::{caption, card, setting_row, settings_row};
 use super::{SettingsActions, SettingsScreenModel, about, agents, keyboard};
-use crate::chrome::scroll_hint::scroll_fade;
+use crate::chrome::scroll_hint::{FADE_DEPTH_PX, scroll_fade};
 use crate::chrome::{
     chrome_hairline, format_primary_shortcut, keycap_badge, ui_body_font, ui_label_font,
     ui_semibold_font,
@@ -137,18 +137,22 @@ fn section_button(
     }
 }
 
-/// The sections: a column, or wrapping lines where the window is narrow.
+/// The title, the search and the sections: a column beside the page, or two lines above it where
+/// the window is narrow.
 fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActions) -> Div {
     let (title_font, _, _) = ui_semibold_font(theme);
     let chosen = model.query.is_empty().then_some(model.section);
     let sections = SettingsSection::listed()
         .map(|section| section_button(theme, section, chosen == Some(section), actions));
-    let list = div().flex().gap(px(2.0));
-    let list = if model.compact {
-        list.flex_row().flex_wrap()
-    } else {
-        list.flex_col()
-    };
+    let title = div()
+        .flex_shrink_0()
+        .px(px(2.0))
+        .font(title_font)
+        .text_size(px(15.0))
+        .line_height(px(20.0))
+        .text_color(theme.colors.papel)
+        .child("Settings");
+    let search = search_field(theme, model, actions);
     let nav = div()
         .flex_shrink_0()
         .flex()
@@ -156,22 +160,38 @@ fn nav(theme: &TermothTheme, model: &SettingsScreenModel, actions: &SettingsActi
         .gap(px(8.0))
         .p(theme.geometry.spacing_sm)
         .bg(theme.colors.carvao)
-        .border_color(chrome_hairline(theme))
-        .child(
-            div()
-                .px(px(2.0))
-                .font(title_font)
-                .text_size(px(15.0))
-                .line_height(px(20.0))
-                .text_color(theme.colors.papel)
-                .child("Settings"),
-        )
-        .child(search_field(theme, model, actions))
-        .child(list.children(sections));
+        .border_color(chrome_hairline(theme));
     if model.compact {
-        nav.w_full().border_b_1()
+        nav.w_full()
+            .border_b_1()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme.geometry.spacing_sm)
+                    .child(title)
+                    .child(div().flex_1().min_w(px(0.0)).child(search)),
+            )
+            .child(
+                div()
+                    .id("settings-sections")
+                    .track_scroll(&model.sections_scroll)
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .overflow_x_scroll()
+                    .children(sections),
+            )
     } else {
-        nav.w(px(NAV_WIDTH)).h_full().border_r_1()
+        nav.w(px(NAV_WIDTH))
+            .h_full()
+            .border_r_1()
+            .child(title)
+            .child(search)
+            .child(div().flex().flex_col().gap(px(2.0)).children(sections))
     }
 }
 
@@ -255,13 +275,31 @@ pub fn render_settings_screen(
     model: &SettingsScreenModel,
     actions: &SettingsActions,
 ) -> AnyElement {
-    let children = page(theme, model, actions).into_iter().map(|child| {
-        div()
-            .w_full()
-            .max_w(px(PAGE_MAX_WIDTH))
-            .flex_shrink_0()
-            .child(child)
-    });
+    // The child the keyboard brings into view; the page starts with its title.
+    let target = if model.query.is_empty() {
+        model
+            .focus
+            .and_then(|id| model.rows.iter().position(|(setting, _)| setting.id == id))
+    } else {
+        Some(model.cursor)
+    }
+    .map(|at| at + 1);
+    let children = page(theme, model, actions)
+        .into_iter()
+        .enumerate()
+        .map(|(index, child)| {
+            let item = div()
+                .w_full()
+                .max_w(px(PAGE_MAX_WIDTH))
+                .flex_shrink_0()
+                .child(child);
+            if Some(index) == target {
+                // Scrolled into view with room to spare, so that neither fade covers it.
+                item.py(px(FADE_DEPTH_PX)).my(px(-FADE_DEPTH_PX))
+            } else {
+                item
+            }
+        });
     let body = div()
         .id("settings-page")
         .track_scroll(&model.scroll)

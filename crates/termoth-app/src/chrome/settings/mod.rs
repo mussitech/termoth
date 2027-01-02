@@ -131,6 +131,8 @@ pub struct SettingsScreenModel {
     pub about: AboutModel,
     /// Scroll position of the section.
     pub scroll: ScrollHandle,
+    /// The row of sections of a narrow window.
+    pub sections_scroll: ScrollHandle,
 }
 
 /// Callbacks from the screen into the view.

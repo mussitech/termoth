@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
+use crate::before_save::Before;
 use crate::state_persist::{UpdateChoice, read_update_choice, write_update_choice};
 
 /// Wait after launch before the first scheduled check.
@@ -295,10 +296,9 @@ pub fn fetch_latest(cancel: &CancelHandle) -> Result<Option<Release>, CheckFaile
 pub struct CheckSwitch {
     path: Option<PathBuf>,
     choice: UpdateChoice,
-    /// Turning off could not be saved: it holds while this window lives.
-    held_off: bool,
-    /// What could not be saved, with what was saved at that moment.
-    failed: Option<(bool, UpdateChoice)>,
+    /// The person's last choice when it could not be saved: it holds in this window. With it,
+    /// what was saved then, `None` with nowhere to save.
+    failed: Option<(bool, Option<Before>)>,
 }
 
 impl CheckSwitch {
@@ -308,15 +308,17 @@ impl CheckSwitch {
         let mut switch = Self {
             path,
             choice: UpdateChoice::On,
-            held_off: false,
             failed: None,
         };
         switch.refresh();
         switch
     }
 
-    /// Takes what another window or process saved.
+    /// Takes what another window or process saved: saved since a failed save, it is the later
+    /// choice.
     pub fn refresh(&mut self) {
+        self.failed
+            .take_if(|(_, before)| before.as_ref().and_then(Before::replaced) == Some(true));
         self.choice = self
             .path
             .as_deref()
@@ -325,7 +327,10 @@ impl CheckSwitch {
 
     #[must_use]
     pub fn enabled(&self) -> bool {
-        !self.held_off && self.choice == UpdateChoice::On
+        match &self.failed {
+            Some((on, _)) => *on,
+            None => self.choice == UpdateChoice::On,
+        }
     }
 
     /// Saves at once.
@@ -340,27 +345,20 @@ impl CheckSwitch {
                     false
                 }
             });
-        if saved {
-            self.held_off = false;
-        } else if !on {
-            self.held_off = true;
-        }
+        self.failed = (!saved).then(|| (on, self.path.clone().map(Before::of)));
         self.refresh();
-        self.failed = (!saved).then_some((on, self.choice));
     }
 
-    /// Tries a failed save again. What another window saved since is a later choice and stands.
-    /// `true` when what the switch says has changed.
+    /// Tries a failed save again. `true` when nothing waits any more.
     pub fn retry(&mut self) -> bool {
-        let Some((on, then)) = self.failed else {
+        if self.failed.is_none() {
             return false;
-        };
+        }
         self.refresh();
-        if self.choice == then {
-            self.set(on);
-        } else {
-            self.failed = None;
-            self.held_off = false;
+        if let Some((on, Some(before))) = &self.failed
+            && before.replaced() == Some(false)
+        {
+            self.set(*on);
         }
         self.failed.is_none()
     }
@@ -368,16 +366,17 @@ impl CheckSwitch {
     /// What to say beside the switch when it is not the saved choice.
     #[must_use]
     pub fn problem(&self) -> Option<&'static str> {
-        if self.held_off {
-            Some("Could not save. Off until you quit; the next launch may check again.")
-        } else if self.enabled() {
-            None
-        } else if self.failed.is_some() {
-            Some("Could not save the choice. Checks stay off.")
-        } else if self.choice == UpdateChoice::Unreadable {
-            Some("The saved choice cannot be read, so nothing is sent on its own.")
-        } else {
-            None
+        match &self.failed {
+            Some((true, Some(_))) => Some("Could not save. On until you quit; trying again."),
+            Some((false, Some(_))) => Some("Could not save. Off until you quit; trying again."),
+            Some((true, None)) => Some("No folder to save to. On until you quit."),
+            Some((false, None)) => {
+                Some("No folder to save to. Off until you quit; the next launch may check again.")
+            }
+            None if self.choice == UpdateChoice::Unreadable => {
+                Some("The saved choice cannot be read, so nothing is sent on its own.")
+            }
+            None => None,
         }
     }
 }

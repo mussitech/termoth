@@ -18,6 +18,7 @@ use termoth_theme::WorkspaceColor;
 use termoth_ui::layout::{MAX_WORKSPACE_NAME_CHARS, WorkspaceTree};
 use thiserror::Error;
 
+use crate::before_save::Before;
 use crate::chrome::panel_resize::PanelWidths;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::{sanitize_display_text, sanitize_display_text_opt};
@@ -1098,8 +1099,7 @@ pub struct UiStateSaver {
 struct FailedChoice {
     choice: Choice,
     payload: Vec<u8>,
-    /// What its file held then.
-    on_disk: Option<Vec<u8>>,
+    before: Before,
 }
 
 impl fmt::Debug for UiStateSaver {
@@ -1241,7 +1241,7 @@ impl UiStateSaver {
                 failed.push(FailedChoice {
                     choice,
                     payload,
-                    on_disk: read_state_file_if_present(&path).ok().flatten(),
+                    before: Before::of(path),
                 });
                 false
             }
@@ -1263,10 +1263,10 @@ impl UiStateSaver {
         let before = failed.len();
         failed.retain(|waiting| {
             let path = waiting.choice.path(&self.path);
-            match read_state_file_if_present(&path) {
-                Ok(now) if now != waiting.on_disk => false,
-                Ok(_) => write_private_file(&path, &waiting.payload).is_err(),
-                Err(_) => true,
+            match waiting.before.replaced() {
+                Some(true) => false,
+                Some(false) => write_private_file(&path, &waiting.payload).is_err(),
+                None => true,
             }
         });
         failed.len() != before
@@ -1906,7 +1906,7 @@ mod tests {
         assert!(!saver.save_choice(Choice::FontSize, &20_u8));
         fs::remove_dir(&file)?;
         // Another window saves before the next try.
-        fs::write(&file, b"24")?;
+        write_private_file(&file, b"24").map_err(std::io::Error::other)?;
         assert!(saver.retry_choices());
         assert_eq!(fs::read(&file)?, b"24");
         let _ = fs::remove_dir_all(dir);

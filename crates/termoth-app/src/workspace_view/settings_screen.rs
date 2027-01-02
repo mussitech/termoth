@@ -1,5 +1,6 @@
 //! The view's side of the Settings screen: opening it, its model and what its rows ask for.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
@@ -10,6 +11,7 @@ use termoth_protocol::HookDetailKind;
 use termoth_ui::TermothTheme;
 
 use super::WorkspaceView;
+use crate::chrome::palette::PaletteCommand;
 use crate::chrome::settings::entry::render_settings_entry;
 use crate::chrome::settings::keyboard::shortcut_groups;
 use crate::chrome::settings::registry::{SETTINGS, Setting, matches_query};
@@ -34,6 +36,10 @@ pub(super) struct SettingsScreen {
     /// The search result the keyboard is on.
     pub(super) cursor: usize,
     pub(super) scroll: ScrollHandle,
+    /// The row of sections of a narrow window.
+    sections: ScrollHandle,
+    /// The section and width it was last brought to, so that the wheel is not undone.
+    sections_shown: Cell<Option<(SettingsSection, u32)>>,
     generation: u64,
     pub(super) animate: bool,
 }
@@ -46,11 +52,16 @@ impl SettingsScreen {
 
     pub(super) fn type_text(&mut self, text: &str) {
         let room = MAX_QUERY_CHARS.saturating_sub(self.query.chars().count());
-        self.query.extend(
-            text.chars()
-                .filter(|&ch| !ch.is_control() && !is_disallowed_ui_char(ch))
-                .take(room),
-        );
+        let added: String = text
+            .chars()
+            .filter(|&ch| !ch.is_control() && !is_disallowed_ui_char(ch))
+            .take(room)
+            .collect();
+        // A space alone starts no search: it belongs to the control the keyboard is on.
+        if added.is_empty() || (self.query.is_empty() && added.trim().is_empty()) {
+            return;
+        }
+        self.query.push_str(&added);
         self.focus = None;
         self.cursor = 0;
         self.scroll = ScrollHandle::new();
@@ -119,12 +130,39 @@ impl WorkspaceView {
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings();
+        self.sync_focus(window, cx);
+    }
+
+    /// Closes Settings, if open, for an action that shows a terminal; the caller moves the focus.
+    /// What opens over Settings leaves it open.
+    pub(super) fn leave_settings(&mut self) {
+        if !self.control_plane.settings_open {
+            return;
+        }
         self.control_plane.close_settings();
         self.settings.animate = false;
         self.copied_command = None;
         self._copy_reset_task = None;
         self.sync_control_plane_active();
-        self.sync_focus(window, cx);
+    }
+
+    /// The palette commands that act on a terminal Settings covers.
+    pub(super) fn leave_settings_for(&mut self, command: &PaletteCommand) {
+        if matches!(
+            command,
+            PaletteCommand::TogglePaneZoom
+                | PaletteCommand::ClosePane
+                | PaletteCommand::FocusLeft
+                | PaletteCommand::FocusRight
+                | PaletteCommand::FocusUp
+                | PaletteCommand::FocusDown
+                | PaletteCommand::RestartShell
+                | PaletteCommand::ResumeHere
+                | PaletteCommand::ResumeAll
+        ) {
+            self.leave_settings();
+        }
     }
 
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -217,27 +255,30 @@ impl WorkspaceView {
             .as_ref()
             .is_some_and(|saver| saver.retry_choices());
         // Reads files, so only while something waits.
-        if (self.daemon_unsaved.history() || self.daemon_unsaved.approval_wait())
-            && let Some(on_disk) = self.daemon.saved_daemon_settings()
-        {
-            let before = (
-                self.daemon_unsaved.history(),
-                self.daemon_unsaved.approval_wait(),
-            );
-            for command in self.daemon_unsaved.due(on_disk) {
+        let waiting = |view: &Self| {
+            (
+                view.daemon_unsaved.history(),
+                view.daemon_unsaved.approval_wait(),
+            )
+        };
+        let before = waiting(self);
+        if before != (None, None) {
+            for command in self.daemon_unsaved.due() {
                 self.run_daemon_settings_command(command, cx);
             }
-            changed |= before
-                != (
-                    self.daemon_unsaved.history(),
-                    self.daemon_unsaved.approval_wait(),
-                );
+            if before != waiting(self) {
+                self.read_daemon_settings();
+                changed = true;
+            }
         }
+        let was = self.update_checks_enabled();
         if self.update.switch.retry() {
-            if self.update_checks_enabled() {
-                self.check_for_updates(false, cx);
-            } else {
-                self.update.updates.switched_off();
+            if was != self.update_checks_enabled() {
+                if was {
+                    self.update.updates.switched_off();
+                } else {
+                    self.check_for_updates(false, cx);
+                }
             }
             changed = true;
         }
@@ -315,6 +356,7 @@ impl WorkspaceView {
                 update_checking: self.update.updates.is_checking(),
             },
             scroll: self.settings.scroll.clone(),
+            sections_scroll: self.settings.sections.clone(),
         }
     }
 
@@ -440,6 +482,19 @@ impl WorkspaceView {
                 })
             },
         };
+        self.show_chosen_section(content_width);
         render_settings_screen(theme, &self.settings_model(content_width, cx), &actions)
+    }
+
+    /// Keeps the chosen section of a narrow window in view.
+    fn show_chosen_section(&self, content_width: f32) {
+        let section = self.control_plane.settings_section;
+        let shown = (content_width < COMPACT_BELOW).then(|| (section, content_width.to_bits()));
+        if self.settings.sections_shown.replace(shown) != shown
+            && shown.is_some()
+            && let Some(at) = SettingsSection::listed().position(|other| other == section)
+        {
+            self.settings.sections.scroll_to_item(at);
+        }
     }
 }

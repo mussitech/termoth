@@ -38,6 +38,7 @@ use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runt
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::before_save::Before;
 use crate::chrome::REDACTOR_UNAVAILABLE_PLACEHOLDER;
 use crate::control_plane_state::{
     DEFAULT_HOOK_EVENTS_LIMIT, DEFAULT_TIMELINE_LIMIT, HistoryCut, HookHistoryUpdate, PeerPlace,
@@ -1432,19 +1433,24 @@ impl DaemonBridge {
             .is_some_and(|task| !task.is_finished())
     }
 
-    /// The daemon settings in force, `None` when there is nowhere to save them.
+    /// The daemon settings in force, over what the reader last `known`; `None` when there is
+    /// nowhere to save them.
     #[must_use]
-    pub fn saved_daemon_settings(&self) -> Option<DaemonSettingsChoice> {
-        self.settings.saved()
+    pub fn saved_daemon_settings(
+        &self,
+        known: DaemonSettingsChoice,
+    ) -> Option<DaemonSettingsChoice> {
+        self.settings.saved(known)
     }
 
-    /// Saves one setting and tells the daemon, now or on the next connection. `false` when it
-    /// could not be saved.
-    pub fn choose_daemon_setting(&self, command: DaemonSettingsCommand) -> bool {
+    /// Saves one setting and tells the daemon, now or on the next connection.
+    ///
+    /// # Errors
+    ///
+    /// It could not be saved, and the daemon is not told: what was saved then.
+    pub fn choose_daemon_setting(&self, command: DaemonSettingsCommand) -> Result<(), Before> {
         // Held before the client is looked for: a connection made in between sends it.
-        if !self.settings.choose(command) {
-            return false;
-        }
+        self.settings.choose(command)?;
         let client = self
             .state
             .lock()
@@ -1456,7 +1462,13 @@ impl DaemonBridge {
             self.rt
                 .spawn(async move { link.send_changed(&client).await });
         }
-        true
+        Ok(())
+    }
+
+    /// Whether the daemon settings have somewhere to be saved.
+    #[must_use]
+    pub fn saves_settings(&self) -> bool {
+        self.settings.saves()
     }
 
     /// Whether the daemon takes the settings; `None` while no daemon has said.

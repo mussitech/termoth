@@ -16,8 +16,9 @@ use crate::terminal_font::FontCommand;
 fn next_option(key: &str, at: Option<usize>, count: usize) -> usize {
     let last = count.saturating_sub(1);
     match (key, at) {
-        ("home", _) | (_, None) => 0,
+        ("home", _) => 0,
         ("end", _) => last,
+        (_, None) => 0,
         ("left" | "up", Some(at)) => at.saturating_sub(1),
         (_, Some(at)) => at.saturating_add(1).min(last),
     }
@@ -55,21 +56,12 @@ impl WorkspaceView {
             self.run_font_command(command, cx);
             return true;
         }
-        // These show a terminal or another surface, so Settings gives way to them.
-        let leaves = (primary
-            && (parse_tab_shortcut_index(key).is_some()
-                || ["n", "t", "k", "j"]
-                    .iter()
-                    .any(|other| key.eq_ignore_ascii_case(other))))
-            || (is_chrome_secondary_shift_modifier(&mods)
-                && ["n", "v", "u", "m"]
-                    .iter()
-                    .any(|other| key.eq_ignore_ascii_case(other)));
-        if leaves {
-            self.close_settings(window, cx);
-            return false;
-        }
-        if primary && key.eq_ignore_ascii_case("b") {
+        // The window's own shortcuts. One that opens over Settings leaves it open, and one that
+        // shows a terminal closes it itself, so a tab number with no tab does nothing.
+        let any = |keys: &[&str]| keys.iter().any(|other| key.eq_ignore_ascii_case(other));
+        if (primary && (parse_tab_shortcut_index(key).is_some() || any(&["n", "t", "k", "j", "b"])))
+            || (is_chrome_secondary_shift_modifier(&mods) && any(&["n", "v", "u", "m"]))
+        {
             return false;
         }
         if primary && key.eq_ignore_ascii_case("f") {
@@ -127,8 +119,9 @@ impl WorkspaceView {
                     .scroll_to_item(self.settings.cursor + 1);
                 return;
             }
-        } else if matches!(key, "up" | "down") {
-            let by = if key == "up" { -1 } else { 1 };
+        } else if matches!(key, "up" | "down" | "left" | "right") {
+            // The sections are a column, or a row in a narrow window.
+            let by = if matches!(key, "up" | "left") { -1 } else { 1 };
             let next = self.control_plane.settings_section.step(by);
             if next != self.control_plane.settings_section {
                 self.select_settings_section(next, cx);

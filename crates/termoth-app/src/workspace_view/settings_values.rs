@@ -1,5 +1,6 @@
 //! What each row of Settings shows now.
 
+use std::fmt::Display;
 use std::path::Path;
 
 use gpui::{App, SharedString};
@@ -9,12 +10,12 @@ use super::WorkspaceView;
 use super::new_terminals::shown_path;
 use super::terminal_font::found_fonts;
 use crate::chrome::footer::DaemonConnectionState;
-use crate::chrome::is_disallowed_ui_char;
 use crate::chrome::peer_actions::ForgetAge;
 use crate::chrome::settings::registry::Setting;
 use crate::chrome::settings::{
     AttentionCommand, RowState, SettingId, SettingOption, SettingsCommand,
 };
+use crate::chrome::{collapse_home_prefix, current_home_dir, is_disallowed_ui_char};
 use crate::daemon_settings::{APPROVAL_WAITS, DaemonSettingsCommand, HISTORY_SIZES};
 use crate::new_terminals::{NewTerminalCommand, ShellChoice, StartFolder};
 use crate::reduced_motion::MotionChoice;
@@ -26,6 +27,7 @@ use crate::terminal_font::{FontCommand, MAX_TERMINAL_TEXT_SIZE, MIN_TERMINAL_TEX
 const LIST_ROWS: usize = 5;
 
 const UNSAVED: &str = "Could not save. Holds in this window; trying again.";
+const NOWHERE: &str = "No folder to save to. Lasts until you quit.";
 const OLD_DAEMON: &str = "Needs a restart of the daemon, which closes every terminal.";
 
 fn history_lines(mib: u16) -> &'static str {
@@ -79,6 +81,13 @@ fn on_off(on: bool, command: impl Fn(bool) -> SettingsCommand) -> RowState {
     )
 }
 
+/// A value the daemon applies that was not saved is not in force: say which one is.
+fn not_saved<T: Copy + Display>(chosen: Option<T>, now: T, unit: &str) -> Option<SharedString> {
+    chosen.map(|chosen| {
+        format!("Could not save {chosen} {unit}. Still {now} {unit}; trying again.").into()
+    })
+}
+
 /// The folder Termoth keeps its files in.
 fn state_folder() -> SharedString {
     default_ui_state_path()
@@ -88,12 +97,11 @@ fn state_folder() -> SharedString {
         .map_or_else(
             || "Not found".into(),
             |dir| {
-                let shown: String = dir
-                    .display()
-                    .to_string()
-                    .chars()
-                    .filter(|&ch| !is_disallowed_ui_char(ch))
-                    .collect();
+                let shown: String =
+                    collapse_home_prefix(&dir.to_string_lossy(), current_home_dir().as_deref())
+                        .chars()
+                        .filter(|&ch| !is_disallowed_ui_char(ch))
+                        .collect();
                 shown.into()
             },
         )
@@ -101,10 +109,10 @@ fn state_folder() -> SharedString {
 
 impl WorkspaceView {
     fn unsaved(&self, choice: Choice) -> Option<SharedString> {
-        self.ui_state_saver
-            .as_ref()
-            .is_some_and(|saver| saver.choice_unsaved(choice))
-            .then(|| UNSAVED.into())
+        match &self.ui_state_saver {
+            Some(saver) => saver.choice_unsaved(choice).then(|| UNSAVED.into()),
+            None => Some(NOWHERE.into()),
+        }
     }
 
     /// The row of `setting`. `Reset` is offered while what it shows is not the default.
@@ -150,7 +158,7 @@ impl WorkspaceView {
                             |size| format!("{size} MB").into(),
                             |size| SettingsCommand::Daemon(DaemonSettingsCommand::History(size)),
                         ),
-                        self.daemon_unsaved.history(),
+                        not_saved(self.daemon_unsaved.history(), mib, "MB"),
                     )
                 }
             }
@@ -167,7 +175,14 @@ impl WorkspaceView {
                         wait_label,
                         |secs| SettingsCommand::Daemon(DaemonSettingsCommand::ApprovalWait(secs)),
                     ),
-                    self.daemon_unsaved.approval_wait(),
+                    self.daemon_unsaved.approval_wait().map(|chosen| {
+                        let now = wait_label(self.daemon_settings.approval_wait());
+                        format!(
+                            "Could not save {}. Still {now}; trying again.",
+                            wait_label(chosen)
+                        )
+                        .into()
+                    }),
                 )
             },
             SettingId::ForgetAge => RowState {
@@ -198,6 +213,10 @@ impl WorkspaceView {
             (_, SettingId::ReducedMotion) if self.reduced_motion.system.is_none() => {
                 let off = SettingsCommand::Attention(AttentionCommand::Motion(MotionChoice::Off));
                 (shown != Some(&off)).then_some(off)
+            }
+            // A saved font that is not installed shows as the default, and is still saved.
+            (Some(default), SettingId::Font) if self.terminal_font.missing.is_some() => {
+                Some(default.clone())
             }
             (Some(default), _) => (shown != Some(default)).then(|| default.clone()),
             (None, _) => None,
@@ -378,9 +397,10 @@ impl WorkspaceView {
     }
 
     /// Adds what a setting the daemon applies has to say.
-    fn daemon_state_of(&self, state: RowState, unsaved: bool) -> RowState {
+    fn daemon_state_of(&self, state: RowState, unsaved: Option<SharedString>) -> RowState {
+        let nowhere = (!self.daemon.saves_settings()).then(|| NOWHERE.into());
         RowState {
-            problem: unsaved.then(|| UNSAVED.into()),
+            problem: unsaved.or(nowhere),
             warning: (self.daemon.daemon_takes_settings() == Some(false))
                 .then(|| OLD_DAEMON.into()),
             ..state
