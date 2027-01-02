@@ -1184,6 +1184,12 @@ impl PaneActor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .observe(effects, std::time::Instant::now(), now_ms, foreground_group);
+        let before = (
+            self.title.clone(),
+            self.cwd.clone(),
+            self.status,
+            self.last_exit_code,
+        );
         let mut state = PaneEffectState {
             title: &mut self.title,
             cwd: &mut self.cwd,
@@ -1221,8 +1227,12 @@ impl PaneActor {
             )
         {
             self.status = PaneStatus::NeedsYou;
-            outcome.metadata_changed = true;
         }
+        // Against the pane as it was: a status that left and came back is no change.
+        outcome.metadata_changed = before.0 != self.title
+            || before.1 != self.cwd
+            || before.2 != self.status
+            || before.3 != self.last_exit_code;
 
         for reply_bytes in outcome.write_pty_replies {
             if let Some(input) = &self.input
