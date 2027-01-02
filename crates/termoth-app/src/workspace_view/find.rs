@@ -76,6 +76,11 @@ impl FindSearch {
         self.steps = 0;
     }
 
+    /// What is typed or pressed has no answer yet.
+    pub(super) const fn awaits_answer(&self) -> bool {
+        self.unsent.is_some() || self.wanted.out
+    }
+
     fn queue(&mut self, step: FindStep) {
         let by = if step == FindStep::Previous { -1 } else { 1 };
         self.steps = (self.steps + by).clamp(-MAX_QUEUED_STEPS, MAX_QUEUED_STEPS);
@@ -326,8 +331,8 @@ impl WorkspaceView {
         }
     }
 
-    /// After a frame of `pane_id`, which may move the selected match under or from under the
-    /// bar. The daemon's count is not pushed on new output.
+    /// After a frame of `pane_id`, which may change the screen's own count or move the selected
+    /// match under the bar. The daemon's count is not pushed on new output.
     pub(super) fn sync_find_summary_from_active_canvas(
         &mut self,
         pane_id: PaneId,
@@ -337,11 +342,17 @@ impl WorkspaceView {
             && self.workspace.active_pane() == Some(pane_id)
             && let Some(canvas) = self.active_canvas()
         {
+            let before = self.find_bar.status;
             if self.find_bar.screen_only {
                 let summary = canvas.read(cx).search_match_summary();
                 self.find_bar.show_screen_summary(summary);
             }
-            cx.notify();
+            let (chosen, height) = canvas.read(cx).chosen_match_area();
+            if self.find_bar.status != before
+                || self.find_bar.position.moves_for(chosen, height.as_f32())
+            {
+                cx.notify();
+            }
         }
     }
 
@@ -356,6 +367,7 @@ impl WorkspaceView {
         if let Some(old_canvas) = self.canvas_of(prev_pane) {
             old_canvas.update(cx, |canvas, cx| canvas.set_search_query("", false, cx));
         }
+        self.find_bar.position.reset();
         self.find_changed(When::Now, cx);
     }
 

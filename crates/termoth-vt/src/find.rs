@@ -35,6 +35,11 @@ const LINE_SLICES: u32 = 3;
 /// Slices one request spends on rows that arrive while it reads, and on starting over. Output
 /// that never stops is answered then, as not complete.
 const MAX_EXTRA_SLICES: u32 = 256;
+/// Slices one request reads at all, some `64` million cells. A longer history is answered as not
+/// complete, and the next request reads on.
+const MAX_REQUEST_SLICES: u32 = 4096;
+/// Matches one request finds gone and drops before it answers.
+const MAX_STALE_DROPS: u32 = 64;
 
 /// A match, on rows numbered from where the search began.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +110,8 @@ pub(crate) struct Search {
     hi: u64,
     /// Spent of [`MAX_EXTRA_SLICES`] by this request.
     extra_slices: u32,
+    /// Spent of [`MAX_REQUEST_SLICES`] by this request.
+    slices: u32,
     hits: VecDeque<Hit>,
     /// Row of the newest match left out by [`MAX_FIND_MATCHES`]: older history is not read while
     /// it is retained.
@@ -202,6 +209,7 @@ impl GhosttyPane {
         match &mut self.search {
             Some(search) if search.needle == needle && search.case_sensitive == case_sensitive => {
                 search.extra_slices = 0;
+                search.slices = 0;
             }
             _ => self.search = Some(Search::new(needle, case_sensitive)),
         }
@@ -232,9 +240,9 @@ impl GhosttyPane {
         self.search = None;
     }
 
-    /// Where the selected match is now, for the frame being rendered. `None` without one, on the
-    /// other screen, or once its rows are gone.
-    pub(crate) fn find_mark(&self) -> Result<Option<FindMatch>, VtError> {
+    /// Where the selected match of the open search is now. `None` without one, on the other
+    /// screen, or once its rows are gone.
+    pub fn find_mark(&self) -> Result<Option<FindMatch>, VtError> {
         let Some(mark) = self.search.as_ref().and_then(|search| search.mark.as_ref()) else {
             return Ok(None);
         };
@@ -347,8 +355,14 @@ impl GhosttyPane {
                 _ => 1,
             };
             if tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME {
-                for ch in read_grid_ref_grapheme_string(&at, codepoints)?.chars() {
-                    each(col, span, ch);
+                match read_grid_ref_grapheme_string(&at, codepoints) {
+                    Ok(cluster) => cluster.chars().for_each(|ch| each(col, span, ch)),
+                    // More marks on one cell than are read: any program can print one, so the
+                    // cell keeps only its first character and the search goes on.
+                    Err(VtError::LimitExceeded { .. }) => {
+                        each(col, span, char::from_u32(codepoint).unwrap_or(' '));
+                    }
+                    Err(err) => return Err(err),
                 }
             } else {
                 let ch = char::from_u32(codepoint).filter(|ch| *ch != '\0');
@@ -370,6 +384,7 @@ impl Search {
             lo: 0,
             hi: 0,
             extra_slices: 0,
+            slices: 0,
             hits: VecDeque::new(),
             dropped: None,
             selected: None,
@@ -442,9 +457,10 @@ impl Search {
 
     fn step(&mut self, pane: &GhosttyPane) -> Result<bool, VtError> {
         let view = self.sync(pane)?;
-        if self.extra_slices >= MAX_EXTRA_SLICES {
+        if self.extra_slices >= MAX_EXTRA_SLICES || self.slices >= MAX_REQUEST_SLICES {
             return Ok(true);
         }
+        self.slices += 1;
         // Both fit: every number here is at most `base + settled`.
         let row_of = |number: u64, base: u64| u32::try_from(number - base).unwrap_or(u32::MAX);
         if self.lo > self.base && self.dropped.is_none() {
@@ -537,6 +553,7 @@ impl Search {
             .saturating_sub(rows)
             .saturating_sub(position.offset_from_bottom);
         let top_number = self.base + u64::from(top);
+        let mut stale = 0;
         let (index, hit) = loop {
             let key = |hit: &Hit| (hit.row, hit.col);
             let picked = match (step, self.selected) {
@@ -564,6 +581,16 @@ impl Search {
             }
             all.remove(index);
             self.hits.retain(|other| *other != hit);
+            stale += 1;
+            // The next request goes on dropping them. The rest are counted but not yet read.
+            if stale >= MAX_STALE_DROPS {
+                self.mark = None;
+                return Ok(FindOutcome::Found {
+                    total: u32::try_from(all.len()).unwrap_or(MAX_FIND_MATCHES),
+                    more: true,
+                    selected: None,
+                });
+            }
         };
         self.selected = Some((hit.row, hit.col));
 

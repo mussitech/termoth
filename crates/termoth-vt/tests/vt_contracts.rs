@@ -782,3 +782,12 @@ fn vt_find_past_the_cap_keeps_the_newest_and_says_there_are_more() -> Result<(),
     assert!(!pane.find_start(&"x".repeat(4097), false));
     Ok(())
 }
+
+/// Any program can print one such cell, and a search must not be switched off by it.
+#[test]
+fn vt_find_goes_past_a_cell_with_more_marks_than_are_read() -> Result<(), Box<dyn Error>> {
+    let mut pane = GhosttyPane::new(default_grid())?;
+    pane.feed(format!("a{}\r\nneedle\r\n", "\u{301}".repeat(1100)).as_bytes())?;
+    assert_eq!(find(&mut pane, "needle", true, FindStep::Nearest)?.0, 1);
+    Ok(())
+}

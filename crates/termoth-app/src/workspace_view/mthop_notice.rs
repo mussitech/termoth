@@ -1,0 +1,436 @@
+//! The view's side of [`crate::mthop_notice`] and of its card.
+
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui::{AnyElement, Bounds, Context, Pixels, Task, WeakEntity, Window};
+use termoth_protocol::{MthopPeerLocation, MthopPeerStatus, PaneId, PendingAskSummary};
+use termoth_ui::TermothTheme;
+
+use super::{JumpTrigger, WorkspaceView, unix_now_ms};
+use crate::chrome::UiAction;
+use crate::chrome::mthop_notice::{
+    MTHOP_NOTICE_GAP_PX, MTHOP_NOTICE_HEIGHT_PX, MTHOP_NOTICE_WIDTH_PX, MthopNoticeModel,
+    MthopNoticeWords, render_mthop_notice,
+};
+use crate::chrome::titlebar::COMMAND_HEADER_HEIGHT_PX;
+use crate::control_plane_state::{SurfaceMode, agent_question_parties};
+use crate::mthop_notice::{Asked, Place, QuestionNotices, Why};
+
+/// Keeps the card under the Agent View's own header buttons.
+const AGENT_VIEW_HEADER_PX: f32 = 48.0;
+
+/// What a corner hides, from the least to the most worth keeping in sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hides {
+    Nothing,
+    TypedLine,
+    FindBar,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MthopNotice {
+    pub(super) questions: QuestionNotices,
+    /// `None` until a card is first drawn.
+    corner: Option<Corner>,
+    /// Where the last frame with a card painted the terminal.
+    painted: Option<Painted>,
+    /// Draws the frame the time in view is due at; dropping it cancels.
+    wake: Option<(Instant, Task<()>)>,
+}
+
+/// Which corner the card is in. Once chosen it moves at most once, whatever the program does
+/// with the cursor.
+#[derive(Debug, Clone, Copy)]
+struct Corner {
+    /// Which card it is for.
+    card: u64,
+    bottom: bool,
+    /// Chosen on a settled layout. Until then it is only where the card is drawn meanwhile.
+    chosen: bool,
+    moved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Painted {
+    /// The workspace, beside the sidebar.
+    area: Bounds<Pixels>,
+    pane: Option<PaneId>,
+    canvas: Option<Bounds<Pixels>>,
+}
+
+impl WorkspaceView {
+    /// Takes in the latest pending and peer lists.
+    pub(super) fn observe_mthop_questions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Before the first pending list, an empty one would make all that it holds look new.
+        if !self.control_plane.has_snapshot() {
+            return;
+        }
+        let mut questions = std::mem::take(&mut self.mthop_notice.questions);
+        let joined = questions.observe(&self.control_plane.pending_asks, unix_now_ms(), |ask| {
+            self.question_texts
+                .contains_key(&ask.ask_id)
+                .then(|| self.asked_state(ask))
+        });
+        self.mthop_notice.questions = questions;
+        if joined {
+            // Says where the asked session runs, for the card's action.
+            self.daemon.list_mthop_peers();
+        }
+        self.unsee_mthop_notice(window);
+        cx.notify();
+    }
+
+    /// Ends the time in view when the window is behind or off screen, which may draw nothing
+    /// to say so.
+    pub(super) fn unsee_mthop_notice(&mut self, window: &Window) {
+        if !in_front(window) {
+            self.count_mthop_view(window);
+            self.mthop_notice.wake = None;
+        }
+    }
+
+    /// Only a frame built in front is left to count: on screen, it was there until now.
+    fn count_mthop_view(&mut self, window: &Window) {
+        if window.is_visible() {
+            let questions = &mut self.mthop_notice.questions;
+            questions.count(Instant::now(), unix_now_ms());
+        } else {
+            self.mthop_notice.questions.looked_away();
+        }
+    }
+
+    /// For each frame, and only there, before the card is built: counts the time in view, and
+    /// gives a new card a corner to be drawn in until [`Self::settle_mthop_notice`] chooses.
+    pub(super) fn place_mthop_notice(
+        &mut self,
+        theme: &TermothTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.count_mthop_view(window);
+        if self.mthop_notice.questions.is_empty() {
+            self.mthop_notice.corner = None;
+            self.mthop_notice.painted = None;
+            return;
+        }
+        let card = self.mthop_notice.questions.card();
+        if self
+            .mthop_notice
+            .corner
+            .is_none_or(|corner| corner.card != card)
+        {
+            let hides = |bottom| self.mthop_notice_hides(bottom, theme, window, cx);
+            self.mthop_notice.corner = Some(Corner {
+                card,
+                bottom: hides(true) < hides(false),
+                chosen: false,
+                moved: false,
+            });
+        }
+    }
+
+    /// After each paint of the workspace: chooses the card's corner, or moves it, only when
+    /// the terminal is where it was the frame before. The find bar and the typed line are
+    /// placed from the paint before, so right after a change of layout they can be where
+    /// neither ever was.
+    pub(super) fn settle_mthop_notice(
+        &mut self,
+        area: Bounds<Pixels>,
+        theme: &TermothTheme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let Some(mut corner) = self.mthop_notice.corner else {
+            return;
+        };
+        let pane = self.workspace.active_pane();
+        let canvas = pane
+            .and_then(|pane_id| self.panes.get(&pane_id))
+            .and_then(|pane| pane.canvas.read(cx).painted_bounds());
+        let painted = Painted { area, pane, canvas };
+        if self.mthop_notice.painted.replace(painted) != Some(painted) {
+            // One more frame, to see whether this one stays.
+            window.request_animation_frame();
+            return;
+        }
+        // A sliding sidebar has not arrived, even where two frames agree. It draws its own.
+        let sidebar = if self.sidebar_open {
+            f32::from(theme.geometry.sidebar_width)
+        } else {
+            0.0
+        };
+        let settled_width = f32::from(window.viewport_size().width) - sidebar;
+        if (f32::from(area.size.width) - settled_width).abs() >= 1.0 || corner.moved {
+            return;
+        }
+        let hides = |bottom| self.mthop_notice_hides(bottom, theme, window, cx);
+        let bottom = if !corner.chosen {
+            hides(true) < hides(false)
+        } else if hides(!corner.bottom) < hides(corner.bottom) {
+            // A move to a corner that is no better would only use up the one move.
+            !corner.bottom
+        } else {
+            return;
+        };
+        if bottom != corner.bottom {
+            window.request_animation_frame();
+        }
+        corner.moved = corner.chosen;
+        corner.chosen = true;
+        corner.bottom = bottom;
+        self.mthop_notice.corner = Some(corner);
+    }
+
+    /// For the frame that builds the rows of Pending Asks.
+    pub(super) fn see_mthop_rows(&mut self, window: &Window) {
+        // The confirmation over the list covers its rows.
+        if in_front(window) && self.dismiss_dialog().is_none() {
+            let asks = &self.control_plane.pending_asks;
+            let questions = &mut self.mthop_notice.questions;
+            questions.built(Place::List, asks, Instant::now());
+        }
+    }
+
+    /// After all that reports what it built: one frame at the time due, so that nothing is
+    /// drawn in between.
+    pub(super) fn wake_for_mthop_notice(&mut self, cx: &mut Context<Self>) {
+        let due = self.mthop_notice.questions.due();
+        if self.mthop_notice.wake.as_ref().map(|(at, _)| *at) == due {
+            return;
+        }
+        self.mthop_notice.wake = due.map(|due| {
+            let wait = due.saturating_duration_since(Instant::now());
+            let task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.mthop_notice.wake = None;
+                    cx.notify();
+                });
+            });
+            (due, task)
+        });
+    }
+
+    /// What the card in that corner would cover. Only the terminal has anything to keep clear.
+    fn mthop_notice_hides(
+        &self,
+        bottom: bool,
+        theme: &TermothTheme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Hides {
+        if !matches!(self.control_plane.surface_mode, SurfaceMode::Terminal) {
+            return Hides::Nothing;
+        }
+        let (left, width) = mthop_notice_span(window);
+        let top = mthop_notice_top(bottom, true, theme, window);
+        let under_card = |area: Bounds<Pixels>| {
+            f32::from(area.top()) < top + MTHOP_NOTICE_HEIGHT_PX
+                && f32::from(area.bottom()) > top
+                && f32::from(area.left()) < left + width
+                && f32::from(area.right()) > left
+        };
+        if self.find_bar_area(cx).is_some_and(under_card) {
+            return Hides::FindBar;
+        }
+        let line = self
+            .workspace
+            .active_pane()
+            .and_then(|pane_id| self.panes.get(&pane_id))
+            .and_then(|pane| pane.canvas.read(cx).cursor_line());
+        if line.is_some_and(under_card) {
+            Hides::TypedLine
+        } else {
+            Hides::Nothing
+        }
+    }
+
+    /// Where the find bar is drawn, in the window.
+    fn find_bar_area(&self, cx: &Context<Self>) -> Option<Bounds<Pixels>> {
+        if !self.find_bar.open {
+            return None;
+        }
+        let area = self.find_bar.position.drawn_area()?;
+        let corner = match self.workspace.active_pane() {
+            Some(pane_id) => {
+                let canvas = self.panes.get(&pane_id)?.canvas.read(cx);
+                canvas.painted_bounds()?.origin
+            }
+            // With no terminal, the bar is at the corner of the workspace.
+            None => self.mthop_notice.painted?.area.origin,
+        };
+        Some(Bounds::new(corner + area.origin, area.size))
+    }
+
+    /// Where the session asked is in the peer list.
+    fn asked_peer(&self, ask: &PendingAskSummary) -> Option<usize> {
+        let peers = &self.control_plane.mthop_peers;
+        let (_, asked) = agent_question_parties(ask, peers)?;
+        let mut named = peers
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| peer.name == asked);
+        let (index, _) = named.next()?;
+        // Two names that read the same could be either.
+        named.next().is_none().then_some(index)
+    }
+
+    /// The pane of this window that the session asked runs in.
+    fn asked_pane(&self, ask: &PendingAskSummary) -> Option<PaneId> {
+        let index = self.asked_peer(ask)?;
+        match self.control_plane.mthop_places.get(index)?.location {
+            MthopPeerLocation::InPane(pane_id) if self.workspace.contains_pane(pane_id) => {
+                Some(pane_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the session asked can answer, as far as this window knows.
+    fn asked_state(&self, ask: &PendingAskSummary) -> Asked {
+        let Some(peer) = self
+            .asked_peer(ask)
+            .and_then(|index| self.control_plane.mthop_peers.get(index))
+        else {
+            return Asked::Unknown;
+        };
+        match peer.status {
+            MthopPeerStatus::Offline => Asked::Cannot(Why::Closed),
+            MthopPeerStatus::Limited => Asked::Cannot(Why::LimitReached),
+            MthopPeerStatus::Online | MthopPeerStatus::Listening => {
+                // A terminal with two sessions does not say which of them waits.
+                let waits = self.asked_pane(ask).is_some_and(|pane_id| {
+                    let here = MthopPeerLocation::InPane(pane_id);
+                    let places = &self.control_plane.mthop_places;
+                    places.iter().filter(|place| place.location == here).count() == 1
+                        && self.pane_waiting(pane_id).is_some()
+                });
+                if waits {
+                    Asked::Cannot(Why::WaitingForYou)
+                } else {
+                    Asked::CanAnswer
+                }
+            }
+        }
+    }
+
+    /// Goes to the pane of the one question, else to its row in Pending Asks.
+    fn open_mthop_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self
+            .mthop_notice
+            .questions
+            .shown(&self.control_plane.pending_asks);
+        let Some(&(first, _)) = shown.first() else {
+            return;
+        };
+        let ask_id = first.ask_id.clone();
+        let pane = (shown.len() == 1).then(|| self.asked_pane(first)).flatten();
+        self.mthop_notice.questions.put_away(unix_now_ms());
+        // The second click of a double click is not for what comes next.
+        self.swallow_repeat_clicks = true;
+        self.dismiss_inline_rename_if_active(window, cx);
+        self.blur_agent_composer();
+        if let Some(pane_id) = pane {
+            self.jump_to_waiting(pane_id, JumpTrigger::Pointer, window, cx);
+        } else {
+            self.open_asks_hub(window, cx);
+            self.control_plane.select_ask(&ask_id);
+            self.scroll_asks_hub_to_selected();
+        }
+        cx.notify();
+    }
+
+    /// The card, in the corner chosen by [`Self::place_mthop_notice`].
+    pub(super) fn render_mthop_notice(
+        &mut self,
+        theme: &TermothTheme,
+        window: &Window,
+        view: WeakEntity<Self>,
+    ) -> Option<AnyElement> {
+        let shown = self
+            .mthop_notice
+            .questions
+            .shown(&self.control_plane.pending_asks);
+        let &(first, why) = shown.first()?;
+        let text = self.question_texts.get(&first.ask_id)?;
+        let more = shown.len() - 1;
+
+        let terminal = matches!(self.control_plane.surface_mode, SurfaceMode::Terminal);
+        let bottom = self.mthop_notice.corner.is_some_and(|corner| corner.bottom);
+        let (_, width) = mthop_notice_span(window);
+        // What "Go and see" does now: a button that comes to do something else starts over.
+        let pane = (more == 0).then(|| self.asked_pane(first)).flatten();
+        let serial = self.mthop_notice.questions.card();
+        let card = format!("{serial}-{}", first.ask_id);
+        let target = format!("{card}-{}-{pane:?}", more > 0);
+
+        let open: UiAction = {
+            let view = view.clone();
+            Rc::new(move |window, cx| {
+                let _ = view.update(cx, |this, cx| this.open_mthop_notice(window, cx));
+            })
+        };
+        let close: UiAction = Rc::new(move |_, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.mthop_notice.questions.put_away(unix_now_ms());
+                this.swallow_repeat_clicks = true;
+                cx.notify();
+            });
+        });
+        if in_front(window) && !self.has_overlay() {
+            let asks = shown.iter().map(|(ask, _)| *ask);
+            let questions = &mut self.mthop_notice.questions;
+            questions.built(Place::Card, asks, Instant::now());
+        }
+        Some(render_mthop_notice(
+            theme,
+            MthopNoticeModel {
+                count: (more > 0).then(|| format!("{} questions", shown.len()).into()),
+                asker: text.asker.clone(),
+                asked: text.asked.clone(),
+                words: if more > 0 {
+                    MthopNoticeWords::More(format!("and {more} more").into())
+                } else {
+                    MthopNoticeWords::Quoted(text.first_line.clone())
+                },
+                why: why.words(unix_now_ms(), first.created_at_ms).into(),
+                top: mthop_notice_top(bottom && terminal, terminal, theme, window),
+                width,
+                open_id: format!("mthop-notice-open-{target}").into(),
+                close_id: format!("mthop-notice-close-{card}").into(),
+                serial,
+            },
+            &open,
+            &close,
+        ))
+    }
+}
+
+/// Whether the person can be looking at this window.
+fn in_front(window: &Window) -> bool {
+    window.is_window_active() && window.is_visible()
+}
+
+/// The card's left edge and width.
+fn mthop_notice_span(window: &Window) -> (f32, f32) {
+    let viewport = f32::from(window.viewport_size().width);
+    let width = MTHOP_NOTICE_WIDTH_PX
+        .min(viewport - 2.0 * MTHOP_NOTICE_GAP_PX)
+        .max(0.0);
+    (viewport - MTHOP_NOTICE_GAP_PX - width, width)
+}
+
+/// The card's top edge: under the header, or above the footer.
+fn mthop_notice_top(bottom: bool, terminal: bool, theme: &TermothTheme, window: &Window) -> f32 {
+    if bottom {
+        f32::from(window.viewport_size().height)
+            - f32::from(theme.geometry.footer_height)
+            - MTHOP_NOTICE_GAP_PX
+            - MTHOP_NOTICE_HEIGHT_PX
+    } else if terminal {
+        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX
+    } else {
+        COMMAND_HEADER_HEIGHT_PX + MTHOP_NOTICE_GAP_PX + AGENT_VIEW_HEADER_PX
+    }
+}

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use termoth_protocol::{
-    AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice, MouseInput,
-    PaneId, PaneStatus, PaneStatusUpdate, PaneSummary, RenderDeltaPayload, ScrollTo,
-    SpawnPaneRequest, TerminalSize,
+    AgentActivity, DaemonMessage, FindMatch, FindOutcome, FindStep, HookEventNotice,
+    MAX_FRAME_BYTES, MouseInput, PaneId, PaneStatus, PaneStatusUpdate, PaneSummary,
+    RenderDeltaPayload, ScrollTo, SpawnPaneRequest, TerminalSize,
 };
 use termoth_pty::{PtyConfig, PtyError, PtySession, PtySize, PtyWriter};
 use termoth_redact::Redactor;
@@ -18,8 +18,8 @@ use termoth_store::{
 use termoth_vt::{
     CompressionMode, CursorSnapshot, DirtyRow, GhosttyPane, GridSizePx, KeyModeState, KittyDelta,
     KittyImageData, KittyPlacement, PaneConfig, ProgramStatusState, PromptExitCode, RenderColors,
-    RenderDirtyKind, RenderFrameDelta, ScrollPosition, SemanticEventKind, VtEffect, VtEngine,
-    VtError,
+    RenderDirtyKind, RenderFrameDelta, RunCells, ScrollPosition, SemanticEventKind, VtEffect,
+    VtEngine, VtError,
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -41,6 +41,12 @@ use crate::{
 /// Unique identifier for a connected IPC client session.
 pub(crate) type ClientId = u64;
 
+/// Kept free in a frame beside its rows and images: the message header, the row numbers, the exit
+/// codes and, in a snapshot, the title and folder.
+const FRAME_RESERVE_BYTES: usize = 32 * 1024;
+/// Upper bounds of the encoded size of an image without its pixels, and of the mark of one run.
+const IMAGE_WIRE_BYTES: usize = 48;
+const MARK_WIRE_BYTES: usize = 6;
 const CMD_QUEUE_CAPACITY: usize = 256;
 const PTY_BRIDGE_CAPACITY: usize = 32;
 const MAX_PTY_BATCH_BYTES: usize = 64 * 1024;
@@ -641,7 +647,6 @@ struct FrameMeta {
     colors: RenderColors,
     scroll: Option<ScrollPosition>,
     exit_codes: Vec<PromptExitCode>,
-    find: Option<FindMatch>,
 }
 
 impl FrameMeta {
@@ -655,7 +660,6 @@ impl FrameMeta {
             colors: RenderColors::default(),
             scroll: None,
             exit_codes: Vec::new(),
-            find: None,
         }
     }
 
@@ -668,24 +672,30 @@ impl FrameMeta {
         self.colors = delta.colors;
         self.scroll = delta.scroll;
         self.exit_codes.clone_from(&delta.exit_codes);
-        self.find = delta.find;
     }
 }
 
 /// Bounded coalescing state for pending Kitty graphics payloads.
 ///
-/// Prunes unreferenced images, enforces [`MAX_KITTY_PLACEMENTS`] on placements, filters out
-/// placements whose images were evicted or skipped, and strictly caps retained RGBA bytes at
-/// [`MAX_PENDING_KITTY_BYTES`] (12 MiB) so queued frames cannot OOM the daemon or exceed
-/// `MAX_FRAME_BYTES` (16 MiB).
+/// Prunes unreferenced images, enforces [`MAX_KITTY_PLACEMENTS`] on placements and strictly caps
+/// retained RGBA bytes at [`MAX_PENDING_KITTY_BYTES`] (12 MiB) so queued frames cannot OOM the
+/// daemon. A frame takes only what its rows leave room for; the rest stays owed to the client.
 #[derive(Debug, Default)]
 struct PendingKittyState {
     storage_generation: u64,
     placements_generation: u64,
     placements: Vec<KittyPlacement>,
-    images: BTreeMap<u32, KittyImageData>,
-    images_bytes: usize,
-    dropped_image_ids: HashSet<u32>,
+    /// Placed images the client has not got, the longest owed first.
+    owed: Vec<OwedImage>,
+}
+
+#[derive(Debug)]
+struct OwedImage {
+    image_id: u32,
+    /// Size of its pixels.
+    bytes: usize,
+    /// `None` where it is not held: it is read again from the terminal once there is room.
+    image: Option<KittyImageData>,
 }
 
 impl PendingKittyState {
@@ -696,73 +706,116 @@ impl PendingKittyState {
         self.placements = incoming.placements[..capped_len].to_vec();
 
         let referenced_ids: HashSet<u32> = self.placements.iter().map(|p| p.image_id).collect();
-        self.images
-            .retain(|image_id, _| referenced_ids.contains(image_id));
-        self.dropped_image_ids
-            .retain(|image_id| referenced_ids.contains(image_id));
-        self.images_bytes = self.images.values().map(|img| img.rgba_pixels.len()).sum();
+        self.owed
+            .retain(|owed| referenced_ids.contains(&owed.image_id));
 
         for img in &incoming.images {
             if !referenced_ids.contains(&img.image_id) {
                 continue;
             }
-            let img_bytes = img.rgba_pixels.len();
-            if img_bytes > MAX_PENDING_KITTY_BYTES {
-                if let Some(prev) = self.images.remove(&img.image_id) {
-                    self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
-                }
-                self.dropped_image_ids.insert(img.image_id);
-                continue;
-            }
-            if let Some(prev) = self.images.remove(&img.image_id) {
-                self.images_bytes = self.images_bytes.saturating_sub(prev.rgba_pixels.len());
-            }
-            while self.images_bytes.saturating_add(img_bytes) > MAX_PENDING_KITTY_BYTES {
-                let Some((evicted_id, evicted)) = self.images.pop_first() else {
-                    break;
-                };
-                self.images_bytes = self.images_bytes.saturating_sub(evicted.rgba_pixels.len());
-                self.dropped_image_ids.insert(evicted_id);
-            }
-            if self.images_bytes.saturating_add(img_bytes) <= MAX_PENDING_KITTY_BYTES {
-                self.images_bytes = self.images_bytes.saturating_add(img_bytes);
-                self.images.insert(img.image_id, img.clone());
-                self.dropped_image_ids.remove(&img.image_id);
-            } else {
-                self.dropped_image_ids.insert(img.image_id);
+            let bytes = img.rgba_pixels.len();
+            let next = OwedImage {
+                image_id: img.image_id,
+                bytes,
+                image: (bytes <= MAX_PENDING_KITTY_BYTES).then(|| img.clone()),
+            };
+            // One that changes while owed keeps its turn.
+            match self.owed.iter_mut().find(|o| o.image_id == img.image_id) {
+                Some(owed) => *owed = next,
+                None => self.owed.push(next),
             }
         }
 
-        if !self.dropped_image_ids.is_empty() {
-            self.placements
-                .retain(|p| !self.dropped_image_ids.contains(&p.image_id));
+        let mut space = MAX_PENDING_KITTY_BYTES;
+        for owed in &mut self.owed {
+            let held = owed.image.as_ref().map_or(0, |img| img.rgba_pixels.len());
+            match space.checked_sub(held) {
+                Some(left) => space = left,
+                None => owed.image = None,
+            }
         }
     }
 
-    fn to_kitty_delta(&self) -> KittyDelta {
-        KittyDelta {
+    /// The images of a frame with `room` bytes left beside its rows: every placement whose image
+    /// the client has or gets now. `None` where not even the placements fit, so that the client
+    /// keeps what it shows.
+    fn next_delta(&mut self, room: usize, vt: &GhosttyPane) -> Option<KittyDelta> {
+        let placements_bytes: usize = self.placements.iter().map(wire_size).sum();
+        let mut room = room.checked_sub(placements_bytes)?;
+        let mut space = MAX_PENDING_KITTY_BYTES;
+        let mut images = Vec::new();
+        let mut unsent = HashSet::new();
+        let mut gone = HashSet::new();
+        // Oldest first, so that one that changes all the time cannot starve the others.
+        self.owed.retain_mut(|owed| {
+            let limit = space.min(room.saturating_sub(IMAGE_WIRE_BYTES));
+            let held = owed.image.take();
+            // The recorded size spares reading an image that cannot go.
+            if owed.bytes <= limit {
+                let Some(img) = held.or_else(|| vt.kitty_image(owed.image_id).ok().flatten())
+                else {
+                    gone.insert(owed.image_id);
+                    return false;
+                };
+                owed.bytes = img.rgba_pixels.len();
+                if owed.bytes <= limit {
+                    space -= owed.bytes;
+                    room -= owed.bytes + IMAGE_WIRE_BYTES;
+                    images.push(img.clone());
+                    owed.image = Some(img);
+                    return true;
+                }
+            }
+            unsent.insert(owed.image_id);
+            true
+        });
+        self.placements.retain(|p| !gone.contains(&p.image_id));
+        let placements = self
+            .placements
+            .iter()
+            .filter(|p| !unsent.contains(&p.image_id))
+            .cloned()
+            .collect();
+        Some(KittyDelta {
             storage_generation: self.storage_generation,
             placements_generation: self.placements_generation,
             changed: true,
-            images: self.images.values().cloned().collect(),
-            placements: self.placements.clone(),
-        }
+            images,
+            placements,
+        })
+    }
+
+    /// Forgets the images `frame` took to the client.
+    fn sent(&mut self, frame: &KittyDelta) {
+        let sent: HashSet<u32> = frame.images.iter().map(|img| img.image_id).collect();
+        self.owed.retain(|owed| !sent.contains(&owed.image_id));
+    }
+
+    /// Whether a later frame can take an image still owed.
+    fn has_sendable(&self) -> bool {
+        self.owed
+            .iter()
+            .any(|owed| owed.bytes <= MAX_PENDING_KITTY_BYTES)
     }
 }
 
-fn cap_kitty_delta(kitty: &mut KittyDelta) {
-    if !kitty.changed && kitty.images.is_empty() && kitty.placements.is_empty() {
-        return;
-    }
-    let mut state = PendingKittyState::default();
-    state.merge(kitty);
-    // Full snapshots carry all visible image payloads; drop any placement whose image is absent.
-    state
-        .placements
-        .retain(|p| state.images.contains_key(&p.image_id));
-    let was_changed = kitty.changed;
-    *kitty = state.to_kitty_delta();
-    kitty.changed = was_changed;
+/// Bytes `value` takes on the wire.
+fn wire_size<T: serde::Serialize>(value: &T) -> usize {
+    postcard::experimental::serialized_size(value).unwrap_or(MAX_FRAME_BYTES)
+}
+
+/// What the images of `frame`, which has none yet, may take of the IPC frame.
+fn kitty_room(frame: &RenderFrameDelta) -> usize {
+    let marks = frame
+        .dirty_rows
+        .iter()
+        .flat_map(|row| &row.runs)
+        .filter(|run| run.cells != RunCells::Narrow)
+        .count();
+    MAX_FRAME_BYTES
+        .saturating_sub(FRAME_RESERVE_BYTES)
+        .saturating_sub(wire_size(frame))
+        .saturating_sub(marks.saturating_mul(MARK_WIRE_BYTES))
 }
 
 struct SubscriberState {
@@ -772,7 +825,11 @@ struct SubscriberState {
     pending_full: bool,
     pending_rows: BTreeMap<i32, DirtyRow>,
     pending_kitty: Option<PendingKittyState>,
+    /// The last frame was refused: the next one goes without images.
+    text_only: bool,
     last_acked_seq: u64,
+    /// The selected match this client was last told of: only who searches has one.
+    sent_find: Option<FindMatch>,
 }
 
 impl SubscriberState {
@@ -784,15 +841,49 @@ impl SubscriberState {
             pending_full: false,
             pending_rows: BTreeMap::new(),
             pending_kitty: None,
+            text_only: false,
             last_acked_seq: initial_seq,
+            sent_find: None,
         }
     }
 
-    fn clear_pending(&mut self) {
+    fn clear_rows(&mut self) {
         self.dirty = false;
         self.pending_full = false;
         self.pending_rows.clear();
-        self.pending_kitty = None;
+    }
+
+    /// Records the `mark` a frame that went carried, clears what it took with it, and keeps what
+    /// is still owed of the images.
+    ///
+    /// shortcut: after a frame without images that replaced a refused one, they wait for the next
+    /// change of the screen; sending them at once could be refused again, without end.
+    fn frame_sent(&mut self, kitty: &KittyDelta, mark: Option<FindMatch>) {
+        self.sent_find = mark;
+        self.clear_rows();
+        let text_only = std::mem::take(&mut self.text_only);
+        let Some(pending) = &mut self.pending_kitty else {
+            return;
+        };
+        pending.sent(kitty);
+        if kitty.changed && pending.owed.is_empty() {
+            self.pending_kitty = None;
+        } else {
+            // A frame with no room even for the placements leaves them to the next one.
+            self.dirty = !text_only && (!kitty.changed || pending.has_sendable());
+        }
+    }
+
+    /// Drops the rows of a frame that could not be sent; its images stay owed. `true` where a
+    /// whole frame without images is to take its place, which `retry` allows. With no retry the
+    /// `mark` is given up too, so that it alone asks for no further frame.
+    fn frame_refused(&mut self, retry: bool, mark: Option<FindMatch>) -> bool {
+        if !retry {
+            self.sent_find = mark;
+        }
+        self.clear_rows();
+        self.text_only = retry;
+        retry
     }
 
     fn merge_delta(&mut self, delta: &RenderFrameDelta) {
@@ -858,7 +949,8 @@ struct PaneActor {
     mouse: MouseReporter,
     /// The primary screen must return to the bottom once the alternate one closes.
     bottom_after_alt: bool,
-    /// The one search of the pane: its client, and the request still to answer.
+    /// The one search of the pane: its client, and the request still to answer. The engine holds
+    /// that client's search and its mark, and no copy is kept: [`Self::end_find`] drops both.
     find: Option<FindJob>,
 }
 
@@ -1157,6 +1249,7 @@ impl PaneActor {
                 batch.deferred_cmd
             }
             PaneCmd::FrameAck { client_id, seq } => {
+                let mark = self.find_mark_of(client_id);
                 let should_flush = if let Some(sub) = self.subscribers.get_mut(&client_id) {
                     if let Some(in_flight) = sub.in_flight_seq {
                         if seq == in_flight {
@@ -1164,7 +1257,10 @@ impl PaneActor {
                             sub.in_flight_seq = None;
                             self.sync_hold_deadline.is_none()
                                 && self.post_resize_hold_deadline.is_none()
-                                && (sub.dirty || self.has_vt_dirty || self.force_full_next_render)
+                                && (sub.dirty
+                                    || sub.sent_find != mark
+                                    || self.has_vt_dirty
+                                    || self.force_full_next_render)
                         } else {
                             // Ignore stale, duplicate, or out-of-order FrameAck.
                             false
@@ -1246,9 +1342,19 @@ impl PaneActor {
             extracted_existing = true;
         }
 
-        let attach_res = (|| -> Result<(u64, FrameMeta, KeyModeState), DaemonError> {
+        let searches = self
+            .find
+            .as_ref()
+            .is_some_and(|job| job.client_id == client_id);
+        let attach_res = (|| {
             let mut full_frame = self.vt.render_full_delta()?;
-            cap_kitty_delta(&mut full_frame.kitty);
+            // Before the images are given their room, which the mark takes part of.
+            full_frame.find = full_frame.find.filter(|_| searches);
+            let mut pending = PendingKittyState::default();
+            pending.merge(&std::mem::take(&mut full_frame.kitty));
+            full_frame.kitty = pending
+                .next_delta(kitty_room(&full_frame), &self.vt)
+                .unwrap_or_default();
             let mut next_meta = self.last_frame_meta.clone();
             next_meta.update_from(&full_frame);
 
@@ -1270,13 +1376,13 @@ impl PaneActor {
                 seq,
             };
             match outbound.try_send_message(req_id, attached_msg)? {
-                OutboundStatus::Sent => Ok((seq, next_meta, key_mode)),
+                OutboundStatus::Sent => Ok((seq, next_meta, key_mode, pending, payload.frame)),
                 OutboundStatus::Full => Err(DaemonError::ClientBackpressure),
                 OutboundStatus::Closed => Err(DaemonError::Disconnected),
             }
         })();
 
-        let (seq, next_meta, key_mode) = match attach_res {
+        let (seq, next_meta, key_mode, pending, sent_frame) = match attach_res {
             Ok(ok) => ok,
             Err(err) => {
                 // If this failed attach already resized or extracted dirty rows for existing
@@ -1299,10 +1405,13 @@ impl PaneActor {
         self.frame_seq = seq;
 
         let had_post_resize_hold = self.post_resize_hold_deadline.take().is_some();
-        self.subscribers
-            .insert(client_id, SubscriberState::new(outbound, seq));
+        let mut subscriber = SubscriberState::new(outbound, seq);
+        subscriber.pending_kitty = Some(pending);
+        subscriber.frame_sent(&sent_frame.kitty, sent_frame.find);
+        let owes_images = subscriber.dirty;
+        self.subscribers.insert(client_id, subscriber);
 
-        if (resized_existing || had_post_resize_hold || extracted_existing)
+        if (resized_existing || had_post_resize_hold || extracted_existing || owes_images)
             && self.sync_hold_deadline.is_none()
         {
             self.flush_render_deltas();
@@ -1375,8 +1484,7 @@ impl PaneActor {
             .as_ref()
             .is_some_and(|job| job.client_id == client_id)
         {
-            self.find = None;
-            self.vt.find_close();
+            self.end_find();
         }
         self.subscribers.remove(&client_id);
         self.pending_mouse.take_from(client_id);
@@ -1458,10 +1566,39 @@ impl PaneActor {
         if query.is_empty() && self.find.as_ref().is_some_and(others) {
             return;
         }
+        // Nothing of another window's search, its query or selection, goes on in the new one.
+        if self.find.as_ref().is_some_and(others) {
+            self.end_find();
+        }
         self.find = self.vt.find_start(query, case_sensitive).then(|| FindJob {
             client_id,
             waiting: Some((step, reply)),
         });
+        // A window that searched until now loses the mark without waiting for the answer.
+        self.flush_if_ready();
+    }
+
+    fn end_find(&mut self) {
+        self.find = None;
+        self.vt.find_close();
+    }
+
+    /// The selected match and the one client that is to see it, read from the engine each time.
+    fn find_mark(&self) -> Option<(ClientId, FindMatch)> {
+        let job = self.find.as_ref()?;
+        match self.vt.find_mark() {
+            Ok(mark) => Some((job.client_id, mark?)),
+            Err(err) => {
+                tracing::warn!(pane_id = %self.pane_id, error = %err, "VT search mark error");
+                None
+            }
+        }
+    }
+
+    fn find_mark_of(&self, client_id: ClientId) -> Option<FindMatch> {
+        self.find_mark()
+            .filter(|(searcher, _)| *searcher == client_id)
+            .map(|(_, mark)| mark)
     }
 
     fn find_slice(&mut self) {
@@ -1481,6 +1618,7 @@ impl PaneActor {
         let Some((step, reply)) = job.waiting.take() else {
             return;
         };
+        let searcher = job.client_id;
         let before = self.vt.scroll_position().ok();
         match ready.and_then(|_| self.vt.find_select(step)) {
             Ok(outcome) => {
@@ -1489,7 +1627,11 @@ impl PaneActor {
                 if !self.vt.alt_screen_active().unwrap_or(true) {
                     self.viewport_may_have_moved(before);
                 }
-                // The selected match may be another one on the same view.
+                // The selected match may be another one on the same view, and an answered search
+                // always reaches its client, whatever it was told before.
+                if let Some(sub) = self.subscribers.get_mut(&searcher) {
+                    sub.dirty = true;
+                }
                 self.has_vt_dirty = true;
                 self.flush_if_ready();
             }
@@ -1585,10 +1727,7 @@ impl PaneActor {
             return;
         }
         let delta_res = if self.force_full_next_render {
-            self.vt.render_full_delta().map(|mut delta| {
-                cap_kitty_delta(&mut delta.kitty);
-                delta
-            })
+            self.vt.render_full_delta()
         } else {
             self.vt.render_delta()
         };
@@ -1596,11 +1735,11 @@ impl PaneActor {
             Ok(delta) => {
                 self.has_vt_dirty = false;
                 self.force_full_next_render = false;
-                // Output under a scrolled viewport changes no visible row, only the position, the
-                // end of a command only its code, and a search only its selected match.
+                // Output under a scrolled viewport changes no visible row, only the position, and
+                // the end of a command only its code. The selected match is compared for each
+                // client when it is sent.
                 let annotated = delta.scroll != self.last_frame_meta.scroll
-                    || delta.exit_codes != self.last_frame_meta.exit_codes
-                    || delta.find != self.last_frame_meta.find;
+                    || delta.exit_codes != self.last_frame_meta.exit_codes;
                 self.last_frame_meta.update_from(&delta);
                 if delta.dirty != RenderDirtyKind::Clean || delta.kitty.changed || annotated {
                     for sub in self.subscribers.values_mut() {
@@ -1615,29 +1754,30 @@ impl PaneActor {
     }
 
     fn flush_render_deltas(&mut self) {
-        self.flush_render_deltas_inner(false);
+        self.flush_render_deltas_inner(false, true);
     }
 
-    fn flush_render_deltas_inner(&mut self, force_flush: bool) {
+    fn flush_render_deltas_inner(&mut self, force_flush: bool, retry_refused: bool) {
         if self.subscribers.is_empty() {
             return;
         }
 
         self.extract_dirty_into_subscribers();
 
-        let searcher = self.find.as_ref().map(|job| job.client_id);
+        let chosen = self.find_mark();
         let mut closed_clients = Vec::new();
+        let mut resync = false;
         for (&client_id, sub) in &mut self.subscribers {
-            if (!force_flush && sub.in_flight_seq.is_some()) || !sub.dirty {
+            let mark = chosen
+                .filter(|(searcher, _)| *searcher == client_id)
+                .map(|(_, mark)| mark);
+            if (!force_flush && sub.in_flight_seq.is_some())
+                || (!sub.dirty && sub.sent_find == mark)
+            {
                 continue;
             }
 
             let dirty_rows_vec: Vec<DirtyRow> = sub.pending_rows.values().cloned().collect();
-            let kitty = sub
-                .pending_kitty
-                .as_ref()
-                .map(PendingKittyState::to_kitty_delta)
-                .unwrap_or_default();
             let dirty_kind = if sub.pending_full {
                 RenderDirtyKind::Full
             } else if !dirty_rows_vec.is_empty() {
@@ -1646,7 +1786,7 @@ impl PaneActor {
                 RenderDirtyKind::Clean
             };
 
-            let frame_delta = RenderFrameDelta {
+            let mut frame_delta = RenderFrameDelta {
                 cols: self.last_frame_meta.cols,
                 rows: self.last_frame_meta.rows,
                 dirty: dirty_kind,
@@ -1655,18 +1795,21 @@ impl PaneActor {
                 cursor: self.last_frame_meta.cursor,
                 colors: self.last_frame_meta.colors,
                 dirty_rows: dirty_rows_vec,
-                kitty,
+                kitty: KittyDelta::default(),
                 scroll: self.last_frame_meta.scroll,
                 exit_codes: self.last_frame_meta.exit_codes.clone(),
-                find: self
-                    .last_frame_meta
-                    .find
-                    .filter(|_| searcher == Some(client_id)),
+                find: mark,
             };
+            if !sub.text_only && sub.pending_kitty.is_some() {
+                let room = kitty_room(&frame_delta);
+                if let Some(pending) = &mut sub.pending_kitty {
+                    frame_delta.kitty = pending.next_delta(room, &self.vt).unwrap_or_default();
+                }
+            }
 
             let Ok(encoded_cells) = encode_render_delta(&frame_delta) else {
                 tracing::warn!(pane_id = %self.pane_id, client_id, "failed to encode RenderFrameDelta; clearing pending delta");
-                sub.clear_pending();
+                resync |= sub.frame_refused(retry_refused, mark);
                 if matches!(
                     sub.outbound.try_send_message(
                         0,
@@ -1706,7 +1849,7 @@ impl PaneActor {
             {
                 Ok(OutboundStatus::Sent) => {
                     sub.in_flight_seq = Some(seq);
-                    sub.clear_pending();
+                    sub.frame_sent(&frame_delta.kitty, mark);
                 }
                 Ok(OutboundStatus::Full) => {
                     // Stalled client: leave pending rows intact and never block the pane actor.
@@ -1728,7 +1871,7 @@ impl PaneActor {
                         error = %err,
                         "failed to frame RenderDelta for client; clearing pending delta"
                     );
-                    sub.clear_pending();
+                    resync |= sub.frame_refused(retry_refused, mark);
                     if matches!(
                         sub.outbound.try_send_message(
                             0,
@@ -1757,6 +1900,12 @@ impl PaneActor {
                 self.compress_scrollback();
                 self.compressed_since_activity = true;
             }
+        }
+
+        // The rows of a refused frame are gone, so the client gets every row again, once.
+        if resync {
+            self.force_full_next_render = true;
+            self.flush_render_deltas_inner(force_flush, false);
         }
     }
 
@@ -1807,7 +1956,7 @@ impl PaneActor {
         // so short-lived commands never lose their final lines before `PaneClosed` is sent.
         self.sync_hold_deadline = None;
         self.post_resize_hold_deadline = None;
-        self.flush_render_deltas_inner(true);
+        self.flush_render_deltas_inner(true, true);
         let _ = self.close_and_reap(false).await;
     }
 

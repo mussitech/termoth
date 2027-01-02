@@ -242,6 +242,19 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
         Duration::from_secs(10),
     )?;
 
+    // While it draws a prompt, bash reads the terminal size and writes it back, which can
+    // undo a resize made in between. Keep it in `read` until the size is checked.
+    #[cfg(unix)]
+    {
+        writer.write_all(b"printf 'TERMOTH_%s\\n' WAITING; read -r go; exit 0\n")?;
+        let _ = read_until_contains(
+            &session,
+            &mut captured,
+            "TERMOTH_WAITING",
+            Duration::from_secs(10),
+        )?;
+    }
+
     // Resize validation & live resize contract.
     assert!(matches!(
         writer.resize(PtySize::new(0, 24)),
@@ -254,7 +267,7 @@ fn pty_roundtrip_utf8_resize_and_exit_status_contract() -> Result<(), Box<dyn Er
 
     // Graceful exit status 0.
     #[cfg(unix)]
-    writer.write_all(b"exit 0\n")?;
+    writer.write_all(b"\n")?;
     #[cfg(windows)]
     writer.write_all(b"exit 0\r")?;
 
